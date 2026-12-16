@@ -492,7 +492,7 @@ def build_site(out_dir: str | None = None, agent: str | None = None, key=None, c
     ua = user_agent(base_ua, agent)
     with open(PAGE_TEMPLATE) as f:
         page = f.read()
-    page = (page.replace("{{AGENT}}", agent).replace("{{UA}}", ua).replace("{{TOKEN}}", ua.split("/", 1)[0])
+    page = (page.replace("{{AGENT}}", agent).replace("{{BASEUA}}", base_ua).replace("{{UA}}", ua).replace("{{TOKEN}}", ua.split("/", 1)[0])
             .replace("{{KEYID}}", thumbprint(key)).replace("{{CONTACT}}", contact)
             .replace("{{DIRECTORY}}", directory_url(agent)))
     with open(os.path.join(out_dir, BOT_PAGE_PATH.strip("/") + ".html"), "w") as f:

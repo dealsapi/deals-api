@@ -133,6 +133,17 @@ if (( last_rc == 2 )); then
   exit 2
 fi
 step chains watch --chains --due --extract
+# (2026-12-15, docs/DECISIONS.md "Chain promos from their marketing emails") the chains' marketing emails: pull new
+# messages from the promos-inbox Worker (Keychain promos-inbox-token; no Gmail connector) into the private inbox
+# folder, then propose their offers to the chain table, so chain-review below settles them. Non-fatal; no site is
+# fetched. ATLAS_CHAIN_EMAIL=0 skips it
+if [[ "${ATLAS_CHAIN_EMAIL:-1}" != "0" ]]; then
+  say "start chain-email: pull + ingest"
+  "$PY" -m dealfinder.atlas.chain_email morning
+  rc=$?
+  say "end chain-email (exit $rc)"
+  (( rc != 0 )) && failed=1
+fi
 step chain-review chain-review "${REVIEW_ARGS[@]}"
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 step tiers tiers --no-fetch

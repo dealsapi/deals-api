@@ -15,7 +15,7 @@ POLICY_VERSION = "2026-12-15"    # the version date shown on the pages; change i
 # never link to an empty repo. Anyone running a modified version sets it to their own source.
 import os as _os
 
-SOURCE_URL_DEFAULT = ""          # set to "https://github.com/dealsapi/deals-api" in the commit that publishes it
+SOURCE_URL_DEFAULT = "https://github.com/dealsapi/deals-api"   # public since 2026-12-16
 SOURCE_URL = (_os.environ.get("DEALSAPI_SOURCE_URL") or SOURCE_URL_DEFAULT).strip()
 
 

@@ -327,7 +327,8 @@ def test_app_page_has_its_own_narrow_csp():
     assert not re.search(r"\son[a-z]+\s*=", page) and "<style" not in page and " style=" not in page, "inline handler or style"
     srcs = re.findall(r'(?:src|href)="([^"]+)"', page)
     # links only: our own origin, OpenStreetMap's licence page and our privacy page on dealsapi.dev
-    assert all(u.startswith(("/", "#", "https://www.openstreetmap.org/", "https://dealsapi.dev/")) for u in srcs), srcs
+    assert all(u.startswith(("/", "#", "https://www.openstreetmap.org/", "https://dealsapi.dev/",
+                                  "https://github.com/dealsapi/deals-api")) for u in srcs), srcs
     assert "Nothing is stored about you" not in page and "https://dealsapi.dev/privacy" in page
     assert all(u.startswith("/app/static/") for u in re.findall(r'<script[^>]*src="([^"]+)"', page))
     for label in ("Use my location", "Happy hour", "Breakfast", "Late night", "Show me different ones", 'for="place"', 'for="q"',

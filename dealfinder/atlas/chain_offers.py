@@ -93,7 +93,8 @@ def confidence_of(sources: list[dict]) -> str:
         if own and not arch and s.get("page_confirmed") and age <= CONF_HIGH_DAYS:
             return "high"
         if (own and s.get("page_confirmed") and age <= CONF_MED_DAYS) or \
-                (s.get("kind") == "press" and _age_days(s.get("source_date")) <= CONF_MED_DAYS):
+                (s.get("kind") in ("press", "email") and _age_days(s.get("source_date")) <= CONF_MED_DAYS):
+            # (2026-12-15) a chain's own marketing email (atlas/chain_email.py) is dated like a release
             best = "medium"
     return best
 
@@ -921,6 +922,7 @@ def _fetched(con, urls: list[str]) -> dict[str, str]:
     a script-rendered page's embedded data read as its text (verify.with_embedded), as the brand job reads it.
     (2026-12-06) Each page's text is stored (store_pages, job 'chain_check')."""
     from . import watch
+    urls = [u for u in urls if not str(u).startswith("email:")]   # (2026-12-15) an email source id is never fetched
     got = watch.fetch([watch.brand_item(u) for u in urls], skip=watch.rest_skip(con)) if urls else {}
     out = {u: verify.with_embedded(g["text"]) for u, g in got.items() if g.get("status") == 200 and g.get("text")}
     store_pages(con, out, None, "chain_check")
@@ -1820,6 +1822,10 @@ def review(con, model: str = REVIEW_MODEL, max_items: int | None = None, usd: fl
         own = [s["url"] for s in _jl(c["sources"]) if s.get("url")]
         urls[c["change_id"]] = [u for u in dict.fromkeys(cited + own) if u][:3]
     texts = dict(page_texts or {})
+    for u in {u for us in urls.values() for u in us if str(u).startswith("email:") and u not in texts}:
+        t = chain_page_text(con, u)      # (2026-12-15) an email's stored text (atlas/chain_email.py): never fetched
+        if t:
+            texts[u] = t[0]
     if fetch:
         texts.update(_fetched(con, sorted({u for us in urls.values() for u in us if u not in texts})))
     plain = {u: "\n".join(watch.normalise(t)) for u, t in texts.items()}      # main text, chrome dropped
@@ -2361,6 +2367,38 @@ def law_at_branch(d: dict, venue: dict, default_state: str | None = None) -> dic
 UNCERTAIN_LABEL = "Not confirmed on the chain's own page recently; check before you go"
 
 
+def email_source(o: dict) -> dict | None:
+    """(2026-12-15, atlas/chain_email.py) The newest marketing-email source of an offer none of whose sources is the
+    chain's page or release, else None."""
+    src = [s for s in _jl(o.get("sources")) if isinstance(s, dict)]
+    if any(s.get("kind") in ("brand_site", "press") for s in src):
+        return None
+    em = [s for s in src if s.get("kind") == "email"]
+    return max(em, key=lambda s: str(s.get("source_date") or "")) if em else None
+
+
+def _long_date(iso: str | None) -> str | None:
+    try:
+        x = datetime.strptime(str(iso or "")[:10], "%Y-%m-%d")
+    except ValueError:
+        return None
+    return f"{x.strftime('%b')} {x.day}, {x.year}"
+
+
+def email_label(o: dict, src: dict) -> str:
+    """"From <Chain>'s marketing email of Dec 15, 2026; check the chain's app or site before you go; ends Dec 31,
+    2026" (the end only when the email states one)."""
+    bk = o.get("brand_key")
+    info = verify.brand_info(bk)
+    name = (info.get("name") if info.get("known") else None) or \
+        (seed_chains().get(verify.alias_key(bk)) or {}).get("name") if bk else None
+    name = name or str(bk or "the chain").title()
+    when = _long_date(src.get("source_date"))
+    out = f"From {name}'s marketing email{' of ' + when if when else ''}; check the chain's app or site before you go"
+    end = _long_date(o.get("valid_to"))
+    return f"{out}; ends {end}" if end else out
+
+
 def spend_note(o: dict) -> str | None:
     """(2026-11-23) "needs a $25+ power card purchase": a purchase minimum on a chain offer, from the hand-read terms
     (ontology.json chain_offer_terms `condition`) or the page's fine print (tags limit_note, page_limits); None when
@@ -2467,6 +2505,9 @@ def as_deal(o: dict) -> dict:
         d["trust_label"] = NEWS_LABEL.format(host=urlparse(news.get("url") or "").netloc.removeprefix("www."),
                                              date=news.get("source_date") or "undated")
         d["source_url"] = news.get("url")
+    em = email_source(o)
+    if em:
+        d["trust_label"] = email_label(o, em)
     lab = hh_label(d)
     if lab:
         d["hh_alt"] = lab                # served among the labelled alternatives, never as the answer (search)
@@ -2522,7 +2563,8 @@ def served(con, brand_keys, with_holds: bool = True) -> list[dict]:
 # (e5eea7f8789f2e0d: sources a news release on finviz.com and an nrn.com editorial) was expired in `deals` by
 # expire_brand_stale's third_party_rule and still served from chain_offer (status uncertain): that rule never reached
 # the chain table, and recheck reads only `brand_site` sources, so nothing ended it.
-OWN_SOURCE_KINDS = ("brand_site", "press")       # the chain's own page or its own newsroom release
+# (2026-12-15) and the chain's own marketing email to our business inbox (atlas/chain_email.py; kind 'email')
+OWN_SOURCE_KINDS = ("brand_site", "press", "email")  # the chain's own page, newsroom release or marketing email
 
 
 def third_party_only(o: dict, today: str | None = None) -> bool:

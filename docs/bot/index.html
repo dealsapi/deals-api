@@ -24,15 +24,17 @@ pages where a restaurant or bar posts its own deals, so that people and AI assis
 near me?" get an answer that links back to the venue's own page.</p>
 
 <h2>How to recognise it</h2>
-<p>User-Agent (exact):</p>
-<pre>{{UA}}</pre>
+<p>User-Agent (exact), today:</p>
+<pre>{{BASEUA}}</pre>
 <p>The robots.txt product token is <code>{{TOKEN}}</code>.</p>
-<p>Every request is signed with <a href="https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/">Web
-Bot Auth</a> (HTTP Message Signatures, RFC 9421). The <code>Signature-Agent</code> header carries the URL of
-our key directory; our public key is published there, at
-<a href="{{DIRECTORY}}"><code>{{DIRECTORY}}</code></a>
-(key id <code>{{KEYID}}</code>). A request that claims to be dealfinder-live without a valid signature from that key is
-not ours.</p>
+<p>Request signing with <a href="https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/">Web
+Bot Auth</a> (HTTP Message Signatures, RFC 9421) is built but <strong>switched off for now</strong>, while we wait for
+Cloudflare's verified-bot review, so today's requests are unsigned. Once it is on, the User-Agent becomes</p>
+<pre>{{UA}}</pre>
+<p>and every request carries a <code>Signature-Agent</code> header with the URL of our key directory, where our public key
+is published: <a href="{{DIRECTORY}}"><code>{{DIRECTORY}}</code></a> (key id <code>{{KEYID}}</code>). From then on, a
+request that claims to be dealfinder-live without a valid signature from that key is not ours. We will update this
+page the day signing goes on.</p>
 
 <h2>What it fetches</h2>
 <ul>
