@@ -1,0 +1,2052 @@
+{
+"about": "Fixed list of place strings an agent might send (tests/atlas/test_places.py and the before/after table in docs/DECISIONS.md 'US cities and towns offline'). lat/lon: a known centre (a city's downtown, a neighbourhood's middle, a landmark's own point, a ZIP's middle), from public maps, good to well inside tol_km; city: the honest fallback for 'X, City, ST' when X cannot be placed.",
+"rows": [
+{
+"text": "New York, NY",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 40.7128,
+"lon": -74.006,
+"tol_km": 6.0
+},
+{
+"text": "Los Angeles, CA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 34.0522,
+"lon": -118.2437,
+"tol_km": 6.0
+},
+{
+"text": "Chicago, IL",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 41.8781,
+"lon": -87.6298,
+"tol_km": 6.0
+},
+{
+"text": "Houston, TX",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 29.7604,
+"lon": -95.3698,
+"tol_km": 6.0
+},
+{
+"text": "Phoenix, AZ",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 33.4484,
+"lon": -112.074,
+"tol_km": 6.0
+},
+{
+"text": "Philadelphia, PA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 39.9526,
+"lon": -75.1652,
+"tol_km": 6.0
+},
+{
+"text": "San Antonio, TX",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 29.4241,
+"lon": -98.4936,
+"tol_km": 6.0
+},
+{
+"text": "San Diego, CA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 32.7157,
+"lon": -117.1611,
+"tol_km": 6.0
+},
+{
+"text": "Dallas, TX",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 32.7767,
+"lon": -96.797,
+"tol_km": 6.0
+},
+{
+"text": "Jacksonville, FL",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 30.3322,
+"lon": -81.6557,
+"tol_km": 6.0
+},
+{
+"text": "Fort Worth, TX",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 32.7555,
+"lon": -97.3308,
+"tol_km": 6.0
+},
+{
+"text": "San Jose, CA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 37.3382,
+"lon": -121.8863,
+"tol_km": 6.0
+},
+{
+"text": "Austin, TX",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 30.2672,
+"lon": -97.7431,
+"tol_km": 6.0
+},
+{
+"text": "Charlotte, NC",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 35.2271,
+"lon": -80.8431,
+"tol_km": 6.0
+},
+{
+"text": "Columbus, OH",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 39.9612,
+"lon": -82.9988,
+"tol_km": 6.0
+},
+{
+"text": "Indianapolis, IN",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 39.7684,
+"lon": -86.1581,
+"tol_km": 6.0
+},
+{
+"text": "San Francisco, CA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 37.7749,
+"lon": -122.4194,
+"tol_km": 6.0
+},
+{
+"text": "Seattle, WA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 47.6062,
+"lon": -122.3321,
+"tol_km": 6.0
+},
+{
+"text": "Denver, CO",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 39.7392,
+"lon": -104.9903,
+"tol_km": 6.0
+},
+{
+"text": "Oklahoma City, OK",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 35.4676,
+"lon": -97.5164,
+"tol_km": 6.0
+},
+{
+"text": "Nashville, TN",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 36.1627,
+"lon": -86.7816,
+"tol_km": 6.0
+},
+{
+"text": "Washington, DC",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 38.9072,
+"lon": -77.0369,
+"tol_km": 6.0
+},
+{
+"text": "El Paso, TX",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 31.7619,
+"lon": -106.485,
+"tol_km": 6.0
+},
+{
+"text": "Las Vegas, NV",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0
+},
+{
+"text": "Boston, MA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 42.3601,
+"lon": -71.0589,
+"tol_km": 6.0
+},
+{
+"text": "Detroit, MI",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 42.3314,
+"lon": -83.0458,
+"tol_km": 6.0
+},
+{
+"text": "Louisville, KY",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 38.2527,
+"lon": -85.7585,
+"tol_km": 6.0
+},
+{
+"text": "Portland, OR",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 45.5152,
+"lon": -122.6784,
+"tol_km": 6.0
+},
+{
+"text": "Memphis, TN",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 35.1495,
+"lon": -90.049,
+"tol_km": 6.0
+},
+{
+"text": "Baltimore, MD",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 39.2904,
+"lon": -76.6122,
+"tol_km": 6.0
+},
+{
+"text": "Milwaukee, WI",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 43.0389,
+"lon": -87.9065,
+"tol_km": 6.0
+},
+{
+"text": "Albuquerque, NM",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 35.0844,
+"lon": -106.6504,
+"tol_km": 6.0
+},
+{
+"text": "Tucson, AZ",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 32.2226,
+"lon": -110.9747,
+"tol_km": 6.0
+},
+{
+"text": "Fresno, CA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 36.7378,
+"lon": -119.7871,
+"tol_km": 6.0
+},
+{
+"text": "Sacramento, CA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 38.5816,
+"lon": -121.4944,
+"tol_km": 6.0
+},
+{
+"text": "Atlanta, GA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 33.749,
+"lon": -84.388,
+"tol_km": 6.0
+},
+{
+"text": "Mesa, AZ",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 33.4152,
+"lon": -111.8315,
+"tol_km": 6.0
+},
+{
+"text": "Kansas City, MO",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 39.0997,
+"lon": -94.5786,
+"tol_km": 6.0
+},
+{
+"text": "Raleigh, NC",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 35.7796,
+"lon": -78.6382,
+"tol_km": 6.0
+},
+{
+"text": "Colorado Springs, CO",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 38.8339,
+"lon": -104.8214,
+"tol_km": 6.0
+},
+{
+"text": "Omaha, NE",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 41.2565,
+"lon": -95.9345,
+"tol_km": 6.0
+},
+{
+"text": "Miami, FL",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 25.7617,
+"lon": -80.1918,
+"tol_km": 6.0
+},
+{
+"text": "Virginia Beach, VA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 36.8529,
+"lon": -75.978,
+"tol_km": 6.0
+},
+{
+"text": "Long Beach, CA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 33.7701,
+"lon": -118.1937,
+"tol_km": 6.0
+},
+{
+"text": "Oakland, CA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 37.8044,
+"lon": -122.2712,
+"tol_km": 6.0
+},
+{
+"text": "Minneapolis, MN",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 44.9778,
+"lon": -93.265,
+"tol_km": 6.0
+},
+{
+"text": "Bakersfield, CA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 35.3733,
+"lon": -119.0187,
+"tol_km": 6.0
+},
+{
+"text": "Tulsa, OK",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 36.154,
+"lon": -95.9928,
+"tol_km": 6.0
+},
+{
+"text": "Tampa, FL",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 27.9506,
+"lon": -82.4572,
+"tol_km": 6.0
+},
+{
+"text": "Arlington, TX",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 32.7357,
+"lon": -97.1081,
+"tol_km": 6.0
+},
+{
+"text": "New York, New York",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 40.7128,
+"lon": -74.006,
+"tol_km": 6.0
+},
+{
+"text": "Los Angeles, California",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 34.0522,
+"lon": -118.2437,
+"tol_km": 6.0
+},
+{
+"text": "Chicago, Illinois",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 41.8781,
+"lon": -87.6298,
+"tol_km": 6.0
+},
+{
+"text": "Houston, Texas",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 29.7604,
+"lon": -95.3698,
+"tol_km": 6.0
+},
+{
+"text": "Phoenix, Arizona",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 33.4484,
+"lon": -112.074,
+"tol_km": 6.0
+},
+{
+"text": "Philadelphia, Pennsylvania",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 39.9526,
+"lon": -75.1652,
+"tol_km": 6.0
+},
+{
+"text": "San Antonio, Texas",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 29.4241,
+"lon": -98.4936,
+"tol_km": 6.0
+},
+{
+"text": "San Diego, California",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 32.7157,
+"lon": -117.1611,
+"tol_km": 6.0
+},
+{
+"text": "Dallas, Texas",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 32.7767,
+"lon": -96.797,
+"tol_km": 6.0
+},
+{
+"text": "Jacksonville, Florida",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 30.3322,
+"lon": -81.6557,
+"tol_km": 6.0
+},
+{
+"text": "Fort Worth, Texas",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 32.7555,
+"lon": -97.3308,
+"tol_km": 6.0
+},
+{
+"text": "San Jose, California",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 37.3382,
+"lon": -121.8863,
+"tol_km": 6.0
+},
+{
+"text": "Austin, Texas",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 30.2672,
+"lon": -97.7431,
+"tol_km": 6.0
+},
+{
+"text": "Charlotte, North Carolina",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 35.2271,
+"lon": -80.8431,
+"tol_km": 6.0
+},
+{
+"text": "Columbus, Ohio",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 39.9612,
+"lon": -82.9988,
+"tol_km": 6.0
+},
+{
+"text": "Indianapolis, Indiana",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 39.7684,
+"lon": -86.1581,
+"tol_km": 6.0
+},
+{
+"text": "San Francisco, California",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 37.7749,
+"lon": -122.4194,
+"tol_km": 6.0
+},
+{
+"text": "Seattle, Washington",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 47.6062,
+"lon": -122.3321,
+"tol_km": 6.0
+},
+{
+"text": "Denver, Colorado",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 39.7392,
+"lon": -104.9903,
+"tol_km": 6.0
+},
+{
+"text": "Oklahoma City, Oklahoma",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 35.4676,
+"lon": -97.5164,
+"tol_km": 6.0
+},
+{
+"text": "Nashville, Tennessee",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 36.1627,
+"lon": -86.7816,
+"tol_km": 6.0
+},
+{
+"text": "Washington, District of Columbia",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 38.9072,
+"lon": -77.0369,
+"tol_km": 6.0
+},
+{
+"text": "El Paso, Texas",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 31.7619,
+"lon": -106.485,
+"tol_km": 6.0
+},
+{
+"text": "Las Vegas, Nevada",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0
+},
+{
+"text": "Boston, Massachusetts",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 42.3601,
+"lon": -71.0589,
+"tol_km": 6.0
+},
+{
+"text": "Detroit, Michigan",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 42.3314,
+"lon": -83.0458,
+"tol_km": 6.0
+},
+{
+"text": "Louisville, Kentucky",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 38.2527,
+"lon": -85.7585,
+"tol_km": 6.0
+},
+{
+"text": "Portland, Oregon",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 45.5152,
+"lon": -122.6784,
+"tol_km": 6.0
+},
+{
+"text": "Memphis, Tennessee",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 35.1495,
+"lon": -90.049,
+"tol_km": 6.0
+},
+{
+"text": "Baltimore, Maryland",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 39.2904,
+"lon": -76.6122,
+"tol_km": 6.0
+},
+{
+"text": "Milwaukee, Wisconsin",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 43.0389,
+"lon": -87.9065,
+"tol_km": 6.0
+},
+{
+"text": "Albuquerque, New Mexico",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 35.0844,
+"lon": -106.6504,
+"tol_km": 6.0
+},
+{
+"text": "Tucson, Arizona",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 32.2226,
+"lon": -110.9747,
+"tol_km": 6.0
+},
+{
+"text": "Fresno, California",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 36.7378,
+"lon": -119.7871,
+"tol_km": 6.0
+},
+{
+"text": "Sacramento, California",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 38.5816,
+"lon": -121.4944,
+"tol_km": 6.0
+},
+{
+"text": "Atlanta, Georgia",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 33.749,
+"lon": -84.388,
+"tol_km": 6.0
+},
+{
+"text": "Mesa, Arizona",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 33.4152,
+"lon": -111.8315,
+"tol_km": 6.0
+},
+{
+"text": "Kansas City, Missouri",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 39.0997,
+"lon": -94.5786,
+"tol_km": 6.0
+},
+{
+"text": "Raleigh, North Carolina",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 35.7796,
+"lon": -78.6382,
+"tol_km": 6.0
+},
+{
+"text": "Colorado Springs, Colorado",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 38.8339,
+"lon": -104.8214,
+"tol_km": 6.0
+},
+{
+"text": "Omaha, Nebraska",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 41.2565,
+"lon": -95.9345,
+"tol_km": 6.0
+},
+{
+"text": "Miami, Florida",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 25.7617,
+"lon": -80.1918,
+"tol_km": 6.0
+},
+{
+"text": "Virginia Beach, Virginia",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 36.8529,
+"lon": -75.978,
+"tol_km": 6.0
+},
+{
+"text": "Long Beach, California",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 33.7701,
+"lon": -118.1937,
+"tol_km": 6.0
+},
+{
+"text": "Oakland, California",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 37.8044,
+"lon": -122.2712,
+"tol_km": 6.0
+},
+{
+"text": "Minneapolis, Minnesota",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 44.9778,
+"lon": -93.265,
+"tol_km": 6.0
+},
+{
+"text": "Bakersfield, California",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 35.3733,
+"lon": -119.0187,
+"tol_km": 6.0
+},
+{
+"text": "Tulsa, Oklahoma",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 36.154,
+"lon": -95.9928,
+"tol_km": 6.0
+},
+{
+"text": "Tampa, Florida",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 27.9506,
+"lon": -82.4572,
+"tol_km": 6.0
+},
+{
+"text": "Arlington, Texas",
+"kind": "city_state",
+"expect": "resolve",
+"lat": 32.7357,
+"lon": -97.1081,
+"tol_km": 6.0
+},
+{
+"text": "Las Vegas Strip, Las Vegas, NV",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 36.1147,
+"lon": -115.1728,
+"tol_km": 3.0,
+"city": "Las Vegas, NV"
+},
+{
+"text": "Las Vegas",
+"kind": "city_bare",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0
+},
+{
+"text": "Las Vegas Strip",
+"kind": "landmark",
+"expect": "resolve",
+"lat": 36.1147,
+"lon": -115.1728,
+"tol_km": 3.0
+},
+{
+"text": "Bellagio, Las Vegas",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 36.1126,
+"lon": -115.1767,
+"tol_km": 1.5,
+"city": "Las Vegas, NV"
+},
+{
+"text": "las vegas nv",
+"kind": "variant",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0
+},
+{
+"text": "LAS VEGAS, NV",
+"kind": "variant",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0
+},
+{
+"text": "Las Vegas, NV, USA",
+"kind": "variant",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0
+},
+{
+"text": "Paradise, NV",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 36.0972,
+"lon": -115.1467,
+"tol_km": 8.0,
+"note": "Census CDP holding the Strip"
+},
+{
+"text": "Henderson, NV",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 36.0395,
+"lon": -114.9817,
+"tol_km": 6.0
+},
+{
+"text": "North Las Vegas, NV",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 36.1989,
+"lon": -115.1175,
+"tol_km": 6.0
+},
+{
+"text": "Fremont Street, Las Vegas, NV",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 36.171,
+"lon": -115.144,
+"tol_km": 1.5,
+"city": "Las Vegas, NV"
+},
+{
+"text": "Caesars Palace, Las Vegas, NV",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 36.1162,
+"lon": -115.1745,
+"tol_km": 1.5,
+"city": "Las Vegas, NV"
+},
+{
+"text": "Summerlin, Las Vegas, NV",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 36.158,
+"lon": -115.33,
+"tol_km": 6.0,
+"city": "Las Vegas, NV"
+},
+{
+"text": "Downtown Las Vegas",
+"kind": "hood",
+"expect": "resolve",
+"lat": 36.168,
+"lon": -115.143,
+"tol_km": 2.0
+},
+{
+"text": "Arts District, Las Vegas",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 36.159,
+"lon": -115.153,
+"tol_km": 2.0,
+"city": "Las Vegas, NV"
+},
+{
+"text": "Williamsburg, Brooklyn",
+"kind": "hood",
+"expect": "resolve",
+"lat": 40.7081,
+"lon": -73.9571,
+"tol_km": 2.0
+},
+{
+"text": "Astoria, Queens",
+"kind": "hood",
+"expect": "resolve",
+"lat": 40.7644,
+"lon": -73.9235,
+"tol_km": 2.0
+},
+{
+"text": "East Village, New York, NY",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 40.7265,
+"lon": -73.9815,
+"tol_km": 2.0,
+"city": "New York, NY"
+},
+{
+"text": "SoHo, New York",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 40.7233,
+"lon": -74.003,
+"tol_km": 2.0,
+"city": "New York, NY"
+},
+{
+"text": "Upper West Side, Manhattan",
+"kind": "hood",
+"expect": "resolve",
+"lat": 40.787,
+"lon": -73.9754,
+"tol_km": 2.0
+},
+{
+"text": "Park Slope, Brooklyn, NY",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 40.671,
+"lon": -73.9814,
+"tol_km": 2.0,
+"city": "New York, NY"
+},
+{
+"text": "Hell's Kitchen, New York, NY",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 40.7638,
+"lon": -73.9918,
+"tol_km": 2.0,
+"city": "New York, NY"
+},
+{
+"text": "Lower East Side",
+"kind": "hood",
+"expect": "resolve",
+"lat": 40.715,
+"lon": -73.9843,
+"tol_km": 2.0
+},
+{
+"text": "Harlem, NY",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 40.8116,
+"lon": -73.9465,
+"tol_km": 2.5,
+"city": "New York, NY"
+},
+{
+"text": "North Park, San Diego",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 32.747,
+"lon": -117.13,
+"tol_km": 2.0,
+"city": "San Diego, CA"
+},
+{
+"text": "Gaslamp Quarter, San Diego, CA",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 32.7114,
+"lon": -117.16,
+"tol_km": 1.5,
+"city": "San Diego, CA"
+},
+{
+"text": "Pacific Beach, San Diego",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 32.7976,
+"lon": -117.2405,
+"tol_km": 2.0,
+"city": "San Diego, CA"
+},
+{
+"text": "Hillcrest, San Diego, CA",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 32.748,
+"lon": -117.164,
+"tol_km": 2.0,
+"city": "San Diego, CA"
+},
+{
+"text": "La Jolla, CA",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 32.8328,
+"lon": -117.2713,
+"tol_km": 3.0,
+"city": "San Diego, CA"
+},
+{
+"text": "Little Italy, San Diego",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 32.724,
+"lon": -117.169,
+"tol_km": 1.5,
+"city": "San Diego, CA"
+},
+{
+"text": "Ocean Beach, San Diego, CA",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 32.749,
+"lon": -117.249,
+"tol_km": 2.0,
+"city": "San Diego, CA"
+},
+{
+"text": "Barrio Logan, San Diego",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 32.697,
+"lon": -117.144,
+"tol_km": 2.0,
+"city": "San Diego, CA"
+},
+{
+"text": "Fishtown, Philadelphia",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 39.9733,
+"lon": -75.1304,
+"tol_km": 2.0,
+"city": "Philadelphia, PA"
+},
+{
+"text": "Rittenhouse Square, Philadelphia",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 39.9496,
+"lon": -75.1718,
+"tol_km": 1.5,
+"city": "Philadelphia, PA"
+},
+{
+"text": "Center City, Philadelphia, PA",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 39.952,
+"lon": -75.163,
+"tol_km": 2.0,
+"city": "Philadelphia, PA"
+},
+{
+"text": "Old City, Philadelphia",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 39.951,
+"lon": -75.144,
+"tol_km": 1.5,
+"city": "Philadelphia, PA"
+},
+{
+"text": "Northern Liberties, Philadelphia, PA",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 39.964,
+"lon": -75.142,
+"tol_km": 1.5,
+"city": "Philadelphia, PA"
+},
+{
+"text": "University City, Philadelphia",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 39.9522,
+"lon": -75.1932,
+"tol_km": 2.0,
+"city": "Philadelphia, PA"
+},
+{
+"text": "East Passyunk, Philadelphia",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 39.929,
+"lon": -75.164,
+"tol_km": 1.5,
+"city": "Philadelphia, PA"
+},
+{
+"text": "Manayunk, Philadelphia, PA",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 40.026,
+"lon": -75.224,
+"tol_km": 2.0,
+"city": "Philadelphia, PA"
+},
+{
+"text": "10003",
+"kind": "zip",
+"expect": "resolve",
+"lat": 40.7318,
+"lon": -73.9893,
+"tol_km": 2.0
+},
+{
+"text": "92104",
+"kind": "zip",
+"expect": "resolve",
+"lat": 32.742,
+"lon": -117.128,
+"tol_km": 2.5
+},
+{
+"text": "19103",
+"kind": "zip",
+"expect": "resolve",
+"lat": 39.9525,
+"lon": -75.174,
+"tol_km": 2.0
+},
+{
+"text": "89109",
+"kind": "zip",
+"expect": "resolve",
+"lat": 36.126,
+"lon": -115.164,
+"tol_km": 3.0
+},
+{
+"text": "89101",
+"kind": "zip",
+"expect": "resolve",
+"lat": 36.172,
+"lon": -115.122,
+"tol_km": 3.0
+},
+{
+"text": "ZIP 60614",
+"kind": "zip",
+"expect": "resolve",
+"lat": 41.922,
+"lon": -87.652,
+"tol_km": 2.0
+},
+{
+"text": "Las Vegas, NV 89109",
+"kind": "zip",
+"expect": "resolve",
+"lat": 36.126,
+"lon": -115.164,
+"tol_km": 3.0
+},
+{
+"text": "San Diego, CA 92101",
+"kind": "zip",
+"expect": "resolve",
+"lat": 32.719,
+"lon": -117.163,
+"tol_km": 2.5
+},
+{
+"text": "Times Square",
+"kind": "landmark",
+"expect": "resolve",
+"lat": 40.758,
+"lon": -73.9855,
+"tol_km": 1.0
+},
+{
+"text": "Balboa Park",
+"kind": "landmark",
+"expect": "resolve",
+"lat": 32.7341,
+"lon": -117.1446,
+"tol_km": 1.5
+},
+{
+"text": "Liberty Bell, Philadelphia, PA",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 39.9496,
+"lon": -75.1503,
+"tol_km": 1.0,
+"city": "Philadelphia, PA"
+},
+{
+"text": "Petco Park, San Diego, CA",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 32.7076,
+"lon": -117.157,
+"tol_km": 1.0,
+"city": "San Diego, CA"
+},
+{
+"text": "Empire State Building",
+"kind": "landmark",
+"expect": "resolve",
+"lat": 40.7484,
+"lon": -73.9857,
+"tol_km": 1.0
+},
+{
+"text": "Wrigley Field",
+"kind": "landmark",
+"expect": "resolve",
+"lat": 41.9484,
+"lon": -87.6553,
+"tol_km": 1.0
+},
+{
+"text": "Golden Gate Park, San Francisco, CA",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 37.7694,
+"lon": -122.4862,
+"tol_km": 2.5,
+"city": "San Francisco, CA"
+},
+{
+"text": "Space Needle, Seattle, WA",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 47.6205,
+"lon": -122.3493,
+"tol_km": 1.0,
+"city": "Seattle, WA"
+},
+{
+"text": "Pike Place Market, Seattle",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 47.6097,
+"lon": -122.3422,
+"tol_km": 1.0,
+"city": "Seattle, WA"
+},
+{
+"text": "New Orleans, LA",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 29.9511,
+"lon": -90.0715,
+"tol_km": 6.0
+},
+{
+"text": "French Quarter, New Orleans, LA",
+"kind": "hood_city",
+"expect": "resolve",
+"lat": 29.9584,
+"lon": -90.0644,
+"tol_km": 1.5,
+"city": "New Orleans, LA"
+},
+{
+"text": "1000 5th Ave, New York, NY 10028",
+"kind": "address",
+"expect": "resolve",
+"lat": 40.7794,
+"lon": -73.9632,
+"tol_km": 1.0,
+"city": "New York, NY"
+},
+{
+"text": "100 Park Blvd, San Diego, CA 92101",
+"kind": "address",
+"expect": "resolve",
+"lat": 32.7072,
+"lon": -117.1569,
+"tol_km": 1.0,
+"city": "San Diego, CA"
+},
+{
+"text": "3600 S Las Vegas Blvd, Las Vegas, NV 89109",
+"kind": "address",
+"expect": "resolve",
+"lat": 36.1126,
+"lon": -115.1767,
+"tol_km": 1.0,
+"city": "Las Vegas, NV"
+},
+{
+"text": "1 Citizens Bank Way, Philadelphia, PA 19148",
+"kind": "address",
+"expect": "resolve",
+"lat": 39.9061,
+"lon": -75.1665,
+"tol_km": 1.0,
+"city": "Philadelphia, PA"
+},
+{
+"text": "350 5th Ave, New York, NY",
+"kind": "address",
+"expect": "resolve",
+"lat": 40.7484,
+"lon": -73.9857,
+"tol_km": 1.0,
+"city": "New York, NY"
+},
+{
+"text": "new york, ny",
+"kind": "variant",
+"expect": "resolve",
+"lat": 40.7128,
+"lon": -74.006,
+"tol_km": 6.0
+},
+{
+"text": "san diego,ca",
+"kind": "variant",
+"expect": "resolve",
+"lat": 32.7157,
+"lon": -117.1611,
+"tol_km": 6.0
+},
+{
+"text": "philadelphia,, pa",
+"kind": "variant",
+"expect": "resolve",
+"lat": 39.9526,
+"lon": -75.1652,
+"tol_km": 6.0
+},
+{
+"text": "Chicago, IL, USA",
+"kind": "variant",
+"expect": "resolve",
+"lat": 41.8781,
+"lon": -87.6298,
+"tol_km": 6.0
+},
+{
+"text": "Seattle WA",
+"kind": "variant",
+"expect": "resolve",
+"lat": 47.6062,
+"lon": -122.3321,
+"tol_km": 6.0
+},
+{
+"text": "  austin , tx ",
+"kind": "variant",
+"expect": "resolve",
+"lat": 30.2672,
+"lon": -97.7431,
+"tol_km": 6.0
+},
+{
+"text": "Boston, Massachusetts, United States",
+"kind": "variant",
+"expect": "resolve",
+"lat": 42.3601,
+"lon": -71.0589,
+"tol_km": 6.0
+},
+{
+"text": "denver co",
+"kind": "variant",
+"expect": "resolve",
+"lat": 39.7392,
+"lon": -104.9903,
+"tol_km": 6.0
+},
+{
+"text": "portland, or",
+"kind": "variant",
+"expect": "resolve",
+"lat": 45.5152,
+"lon": -122.6784,
+"tol_km": 6.0
+},
+{
+"text": "Miami, Fl.",
+"kind": "variant",
+"expect": "resolve",
+"lat": 25.7617,
+"lon": -80.1918,
+"tol_km": 6.0
+},
+{
+"text": "St. Louis, MO",
+"kind": "variant",
+"expect": "resolve",
+"lat": 38.627,
+"lon": -90.1994,
+"tol_km": 6.0
+},
+{
+"text": "Saint Louis, Missouri",
+"kind": "variant",
+"expect": "resolve",
+"lat": 38.627,
+"lon": -90.1994,
+"tol_km": 6.0
+},
+{
+"text": "Ft. Worth, TX",
+"kind": "variant",
+"expect": "resolve",
+"lat": 32.7555,
+"lon": -97.3308,
+"tol_km": 6.0
+},
+{
+"text": "Washington, D.C.",
+"kind": "variant",
+"expect": "resolve",
+"lat": 38.9072,
+"lon": -77.0369,
+"tol_km": 6.0
+},
+{
+"text": "Honolulu, HI",
+"kind": "variant",
+"expect": "resolve",
+"lat": 21.3069,
+"lon": -157.8583,
+"tol_km": 6.0
+},
+{
+"text": "Boise, ID",
+"kind": "variant",
+"expect": "resolve",
+"lat": 43.615,
+"lon": -116.2023,
+"tol_km": 6.0
+},
+{
+"text": "Indianapolis",
+"kind": "city_bare",
+"expect": "resolve",
+"lat": 39.7684,
+"lon": -86.1581,
+"tol_km": 6.0
+},
+{
+"text": "Portland",
+"kind": "city_bare",
+"expect": "resolve",
+"lat": 45.5152,
+"lon": -122.6784,
+"tol_km": 6.0,
+"note": "Oregon's is 9 times Maine's"
+},
+{
+"text": "Columbus",
+"kind": "city_bare",
+"expect": "resolve",
+"lat": 39.9612,
+"lon": -82.9988,
+"tol_km": 6.0
+},
+{
+"text": "Phoenix",
+"kind": "city_bare",
+"expect": "resolve",
+"lat": 33.4484,
+"lon": -112.074,
+"tol_km": 6.0
+},
+{
+"text": "New Orleans",
+"kind": "city_bare",
+"expect": "resolve",
+"lat": 29.9511,
+"lon": -90.0715,
+"tol_km": 6.0
+},
+{
+"text": "Springfield",
+"kind": "ambiguous",
+"expect": "refuse",
+"note": "IL, MO, MA, OH, OR: ask for the state"
+},
+{
+"text": "Kansas City",
+"kind": "ambiguous",
+"expect": "refuse",
+"note": "MO and KS, a toss-up: ask"
+},
+{
+"text": "Springfield, IL",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 39.7817,
+"lon": -89.6501,
+"tol_km": 6.0
+},
+{
+"text": "Kansas City, KS",
+"kind": "city_st",
+"expect": "resolve",
+"lat": 39.1142,
+"lon": -94.6275,
+"tol_km": 6.0
+},
+{
+"text": "Absarokee, MT",
+"kind": "town",
+"expect": "resolve",
+"lat": 45.5205,
+"lon": -109.4429,
+"tol_km": 4.0
+},
+{
+"text": "Bar Harbor, ME",
+"kind": "town",
+"expect": "resolve",
+"lat": 44.3876,
+"lon": -68.2039,
+"tol_km": 4.0
+},
+{
+"text": "Marfa, TX",
+"kind": "town",
+"expect": "resolve",
+"lat": 30.3094,
+"lon": -104.0206,
+"tol_km": 4.0
+},
+{
+"text": "Key West, FL",
+"kind": "town",
+"expect": "resolve",
+"lat": 24.5551,
+"lon": -81.78,
+"tol_km": 4.0
+},
+{
+"text": "Moab, Utah",
+"kind": "town",
+"expect": "resolve",
+"lat": 38.5733,
+"lon": -109.5498,
+"tol_km": 4.0
+},
+{
+"text": "Sedona, AZ",
+"kind": "town",
+"expect": "resolve",
+"lat": 34.8697,
+"lon": -111.761,
+"tol_km": 6.0
+},
+{
+"text": "Taos, NM",
+"kind": "town",
+"expect": "resolve",
+"lat": 36.4072,
+"lon": -105.5731,
+"tol_km": 4.0
+},
+{
+"text": "Paris, TX",
+"kind": "town",
+"expect": "resolve",
+"lat": 33.6609,
+"lon": -95.5555,
+"tol_km": 5.0
+},
+{
+"text": "Vegas",
+"kind": "alias",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0,
+"label_has": "Las Vegas, NV"
+},
+{
+"text": "vegas",
+"kind": "alias",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0,
+"label_has": "Las Vegas, NV"
+},
+{
+"text": "Vegas, NV",
+"kind": "alias",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0,
+"label_has": "Las Vegas, NV"
+},
+{
+"text": "NYC",
+"kind": "alias",
+"expect": "resolve",
+"lat": 40.7128,
+"lon": -74.006,
+"tol_km": 6.0,
+"label_has": "New York, NY"
+},
+{
+"text": "New York City",
+"kind": "alias",
+"expect": "resolve",
+"lat": 40.7128,
+"lon": -74.006,
+"tol_km": 6.0,
+"label_has": "New York, NY"
+},
+{
+"text": "Manhattan",
+"kind": "alias",
+"expect": "resolve",
+"lat": 40.7549,
+"lon": -73.984,
+"tol_km": 3.0,
+"label_has": "Manhattan"
+},
+{
+"text": "Brooklyn",
+"kind": "alias",
+"expect": "resolve",
+"lat": 40.6928,
+"lon": -73.9903,
+"tol_km": 4.0,
+"label_has": "Brooklyn"
+},
+{
+"text": "Queens",
+"kind": "alias",
+"expect": "resolve",
+"lat": 40.74,
+"lon": -73.88,
+"tol_km": 6.0,
+"label_has": "Queens"
+},
+{
+"text": "The Bronx",
+"kind": "alias",
+"expect": "resolve",
+"lat": 40.85,
+"lon": -73.88,
+"tol_km": 6.0,
+"label_has": "Bronx"
+},
+{
+"text": "Staten Island",
+"kind": "alias",
+"expect": "resolve",
+"lat": 40.6437,
+"lon": -74.0736,
+"tol_km": 6.0,
+"label_has": "Staten Island"
+},
+{
+"text": "Philly",
+"kind": "alias",
+"expect": "resolve",
+"lat": 39.9526,
+"lon": -75.1652,
+"tol_km": 6.0,
+"label_has": "Philadelphia, PA"
+},
+{
+"text": "LA",
+"kind": "alias",
+"expect": "resolve",
+"lat": 34.0522,
+"lon": -118.2437,
+"tol_km": 6.0,
+"label_has": "Los Angeles, CA"
+},
+{
+"text": "L.A.",
+"kind": "alias",
+"expect": "resolve",
+"lat": 34.0522,
+"lon": -118.2437,
+"tol_km": 6.0,
+"label_has": "Los Angeles, CA"
+},
+{
+"text": "SF",
+"kind": "alias",
+"expect": "resolve",
+"lat": 37.7749,
+"lon": -122.4194,
+"tol_km": 6.0,
+"label_has": "San Francisco, CA"
+},
+{
+"text": "San Fran",
+"kind": "alias",
+"expect": "resolve",
+"lat": 37.7749,
+"lon": -122.4194,
+"tol_km": 6.0,
+"label_has": "San Francisco, CA"
+},
+{
+"text": "the Bay Area",
+"kind": "alias",
+"expect": "resolve",
+"lat": 37.7749,
+"lon": -122.4194,
+"tol_km": 6.0,
+"label_has": "San Francisco, CA"
+},
+{
+"text": "DC",
+"kind": "alias",
+"expect": "resolve",
+"lat": 38.9072,
+"lon": -77.0369,
+"tol_km": 6.0,
+"label_has": "Washington, DC"
+},
+{
+"text": "Washington DC",
+"kind": "alias",
+"expect": "resolve",
+"lat": 38.9072,
+"lon": -77.0369,
+"tol_km": 6.0,
+"label_has": "Washington, DC"
+},
+{
+"text": "NOLA",
+"kind": "alias",
+"expect": "resolve",
+"lat": 29.9511,
+"lon": -90.0715,
+"tol_km": 6.0,
+"label_has": "New Orleans, LA"
+},
+{
+"text": "ATL",
+"kind": "alias",
+"expect": "resolve",
+"lat": 33.749,
+"lon": -84.388,
+"tol_km": 6.0,
+"label_has": "Atlanta, GA"
+},
+{
+"text": "Chi-town",
+"kind": "alias",
+"expect": "resolve",
+"lat": 41.8781,
+"lon": -87.6298,
+"tol_km": 6.0,
+"label_has": "Chicago, IL"
+},
+{
+"text": "Chicago",
+"kind": "alias",
+"expect": "resolve",
+"lat": 41.8781,
+"lon": -87.6298,
+"tol_km": 6.0,
+"label_has": "Chicago, IL"
+},
+{
+"text": "Jersey City",
+"kind": "alias",
+"expect": "resolve",
+"lat": 40.7178,
+"lon": -74.0431,
+"tol_km": 6.0,
+"label_has": "Jersey City, NJ"
+},
+{
+"text": "SD",
+"kind": "alias",
+"expect": "resolve",
+"lat": 32.7157,
+"lon": -117.1611,
+"tol_km": 6.0,
+"label_has": "San Diego, CA"
+},
+{
+"text": "SLC",
+"kind": "alias",
+"expect": "resolve",
+"lat": 40.7608,
+"lon": -111.891,
+"tol_km": 6.0,
+"label_has": "Salt Lake City, UT"
+},
+{
+"text": "KC",
+"kind": "alias",
+"expect": "resolve",
+"lat": 39.0997,
+"lon": -94.5786,
+"tol_km": 6.0,
+"label_has": "Kansas City, MO"
+},
+{
+"text": "OKC",
+"kind": "alias",
+"expect": "resolve",
+"lat": 35.4676,
+"lon": -97.5164,
+"tol_km": 6.0,
+"label_has": "Oklahoma City, OK"
+},
+{
+"text": "Nashville",
+"kind": "alias",
+"expect": "resolve",
+"lat": 36.1627,
+"lon": -86.7816,
+"tol_km": 6.0,
+"label_has": "Nashville, TN"
+},
+{
+"text": "Austin",
+"kind": "alias",
+"expect": "resolve",
+"lat": 30.2672,
+"lon": -97.7431,
+"tol_km": 6.0,
+"label_has": "Austin, TX"
+},
+{
+"text": "Miami",
+"kind": "alias",
+"expect": "resolve",
+"lat": 25.7617,
+"lon": -80.1918,
+"tol_km": 6.0,
+"label_has": "Miami, FL"
+},
+{
+"text": "South Beach",
+"kind": "alias",
+"expect": "resolve",
+"lat": 25.7826,
+"lon": -80.1341,
+"tol_km": 2.0,
+"label_has": "South Beach"
+},
+{
+"text": "the Strip",
+"kind": "alias",
+"expect": "resolve",
+"lat": 36.1147,
+"lon": -115.1728,
+"tol_km": 3.0,
+"label_has": "Strip"
+},
+{
+"text": "Downtown Austin",
+"kind": "alias",
+"expect": "resolve",
+"lat": 30.2672,
+"lon": -97.7431,
+"tol_km": 2.0,
+"label_has": "Austin, TX"
+},
+{
+"text": "downtown Boise, ID",
+"kind": "alias",
+"expect": "resolve",
+"lat": 43.615,
+"lon": -116.2023,
+"tol_km": 2.0,
+"label_has": "Boise, ID"
+},
+{
+"text": "Las Vegas NV",
+"kind": "alias",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0,
+"label_has": "Las Vegas, NV"
+},
+{
+"text": "las vegas, nv.",
+"kind": "alias",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0,
+"label_has": "Las Vegas, NV"
+},
+{
+"text": "Las Vegas Nevada",
+"kind": "alias",
+"expect": "resolve",
+"lat": 36.1699,
+"lon": -115.1398,
+"tol_km": 6.0,
+"label_has": "Las Vegas, NV"
+},
+{
+"text": "Las Vegas, NM",
+"kind": "alias",
+"expect": "resolve",
+"lat": 35.5939,
+"lon": -105.2239,
+"tol_km": 4.0,
+"label_has": "Las Vegas, NM"
+},
+{
+"text": "Manhattan, KS",
+"kind": "alias",
+"expect": "resolve",
+"lat": 39.1836,
+"lon": -96.5717,
+"tol_km": 6.0,
+"label_has": "Manhattan, KS"
+},
+{
+"text": "Bellagio, Vegas",
+"kind": "landmark_city",
+"expect": "resolve",
+"lat": 36.1126,
+"lon": -115.1767,
+"tol_km": 1.5,
+"city": "Las Vegas, NV"
+},
+{
+"text": "London",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "London, UK",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Paris, France",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Toronto, ON",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Toronto, Canada",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Mexico City",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Tijuana, Mexico",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Vancouver, BC",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Tokyo",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Sydney, Australia",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Berlin, Germany",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "San Juan, PR",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Cancun",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Dublin, Ireland",
+"kind": "abroad",
+"expect": "refuse"
+},
+{
+"text": "Montreal, QC",
+"kind": "abroad",
+"expect": "refuse"
+}
+]
+}

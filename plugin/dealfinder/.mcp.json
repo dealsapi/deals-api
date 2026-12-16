@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "atlas-deals": {
+      "type": "http",
+      "url": "${user_config.atlas_url}",
+      "headers": {"Authorization": "Bearer ${user_config.atlas_token}"}
+    }
+  }
+}

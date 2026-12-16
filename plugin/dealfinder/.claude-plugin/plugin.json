@@ -1,0 +1,21 @@
+{
+  "name": "dealfinder",
+  "version": "0.2.0",
+  "description": "Food and drink deals near any place, ranked and sourced (happy hours, breakfast and lunch specials, weekly nights, chain offers), from your own Atlas server.",
+  "author": {"name": "Creosote LLC"},
+  "userConfig": {
+    "atlas_url": {
+      "type": "string",
+      "title": "Atlas MCP URL",
+      "description": "The /mcp endpoint of your Atlas server.",
+      "default": "http://localhost:8791/mcp"
+    },
+    "atlas_token": {
+      "type": "string",
+      "title": "Atlas token",
+      "description": "ATLAS_TOKEN, only if the server sets one (needed off localhost). Leave empty otherwise.",
+      "default": "",
+      "sensitive": true
+    }
+  }
+}

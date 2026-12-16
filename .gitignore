@@ -1,0 +1,40 @@
+.DS_Store
+.env
+.env.*
+__pycache__/
+.venv/
+.venv
+node_modules/
+*.log
+.claude/worktrees/
+
+# Local data (the Atlas graph, its backups, logs, caches, personal home points)
+data/*.db
+data/*.db-*
+data/*.lock
+data/cache/
+data/logs/
+data/reports/
+data/backups/
+data/graph/
+data/home_points.json
+# webbotauth.py's built bot site (key directory + bot page; holds the owner's contact once filled in)
+data/bot-site/
+data/bot-site.directory-headers.*
+# dealfinder/seo.py's state beside it: page hashes and lastmod days, the IndexNow key and queue
+data/bot-site.seo.json*
+# a Web Bot Auth private key must never be committed (the default lives outside the repo)
+*.pem
+# atlas/thirdparty.py's pace + request log (by default outside the repo, beside the rest file; wherever it is put)
+third_party.db*
+
+# Folders of the October-era code removed on 2026-11-17. Old checkouts may still hold untracked probe downloads
+# (third-party pages, OSM extracts), eval results or a built serve.db there: keep them out of git.
+tests/source_probe/
+tests/local_eval/
+tests/order_eval/
+tests/live_acceptance/
+tests/live_acceptance_holdout/
+deploy/hf/
+.swarm/
+data/bot-site.directory-headers.txt

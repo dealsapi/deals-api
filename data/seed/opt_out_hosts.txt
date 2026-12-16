@@ -1,0 +1,4 @@
+# Permanent crawl opt-outs (docs/CRAWL-RULES.md "Stop means stop"). One host per line; a parent domain covers its
+# subdomains; `www.` is ignored. Read before every fetch (livefetch.blocked, thirdparty._gate). Entries are never
+# removed by code. Machine-recorded opt-outs (a robots.txt group naming our token that disallows /) live in the
+# crawl log's `opt_out` table (python -m dealfinder.crawl_rules opt-outs lists both).

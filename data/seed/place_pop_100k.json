@@ -1,0 +1,2060 @@
+{
+ "source": "https://www2.census.gov/programs-surveys/popest/datasets/2020-2024/cities/totals/sub-est2024.csv",
+ "read": "2026-12-15",
+ "min_pop": 100000,
+ "join": "SUMLEV 162/170, STATE+PLACE = GEOID",
+ "places": [
+  {
+   "geoid": "3651000",
+   "name": "New York",
+   "state": "NY",
+   "pop2024": 8478072
+  },
+  {
+   "geoid": "0644000",
+   "name": "Los Angeles",
+   "state": "CA",
+   "pop2024": 3878704
+  },
+  {
+   "geoid": "1714000",
+   "name": "Chicago",
+   "state": "IL",
+   "pop2024": 2721308
+  },
+  {
+   "geoid": "4835000",
+   "name": "Houston",
+   "state": "TX",
+   "pop2024": 2390125
+  },
+  {
+   "geoid": "0455000",
+   "name": "Phoenix",
+   "state": "AZ",
+   "pop2024": 1673164
+  },
+  {
+   "geoid": "4260000",
+   "name": "Philadelphia",
+   "state": "PA",
+   "pop2024": 1573916
+  },
+  {
+   "geoid": "4865000",
+   "name": "San Antonio",
+   "state": "TX",
+   "pop2024": 1526656
+  },
+  {
+   "geoid": "0666000",
+   "name": "San Diego",
+   "state": "CA",
+   "pop2024": 1404452
+  },
+  {
+   "geoid": "4819000",
+   "name": "Dallas",
+   "state": "TX",
+   "pop2024": 1326087
+  },
+  {
+   "geoid": "1235000",
+   "name": "Jacksonville",
+   "state": "FL",
+   "pop2024": 1009833
+  },
+  {
+   "geoid": "4827000",
+   "name": "Fort Worth",
+   "state": "TX",
+   "pop2024": 1008106
+  },
+  {
+   "geoid": "0668000",
+   "name": "San Jose",
+   "state": "CA",
+   "pop2024": 997368
+  },
+  {
+   "geoid": "4805000",
+   "name": "Austin",
+   "state": "TX",
+   "pop2024": 993588
+  },
+  {
+   "geoid": "3712000",
+   "name": "Charlotte",
+   "state": "NC",
+   "pop2024": 943476
+  },
+  {
+   "geoid": "3918000",
+   "name": "Columbus",
+   "state": "OH",
+   "pop2024": 933263
+  },
+  {
+   "geoid": "1836003",
+   "name": "Indianapolis city (balance)",
+   "state": "IN",
+   "pop2024": 891484
+  },
+  {
+   "geoid": "0667000",
+   "name": "San Francisco",
+   "state": "CA",
+   "pop2024": 827526
+  },
+  {
+   "geoid": "5363000",
+   "name": "Seattle",
+   "state": "WA",
+   "pop2024": 780995
+  },
+  {
+   "geoid": "0820000",
+   "name": "Denver",
+   "state": "CO",
+   "pop2024": 729019
+  },
+  {
+   "geoid": "4055000",
+   "name": "Oklahoma City",
+   "state": "OK",
+   "pop2024": 712919
+  },
+  {
+   "geoid": "4752006",
+   "name": "Nashville-Davidson metropolitan government (balance)",
+   "state": "TN",
+   "pop2024": 704963
+  },
+  {
+   "geoid": "1150000",
+   "name": "Washington",
+   "state": "DC",
+   "pop2024": 702250
+  },
+  {
+   "geoid": "4824000",
+   "name": "El Paso",
+   "state": "TX",
+   "pop2024": 681723
+  },
+  {
+   "geoid": "3240000",
+   "name": "Las Vegas",
+   "state": "NV",
+   "pop2024": 678922
+  },
+  {
+   "geoid": "2507000",
+   "name": "Boston",
+   "state": "MA",
+   "pop2024": 673458
+  },
+  {
+   "geoid": "2622000",
+   "name": "Detroit",
+   "state": "MI",
+   "pop2024": 645705
+  },
+  {
+   "geoid": "2148006",
+   "name": "Louisville/Jefferson County metro government (balance)",
+   "state": "KY",
+   "pop2024": 640796
+  },
+  {
+   "geoid": "4159000",
+   "name": "Portland",
+   "state": "OR",
+   "pop2024": 635749
+  },
+  {
+   "geoid": "4748000",
+   "name": "Memphis",
+   "state": "TN",
+   "pop2024": 610919
+  },
+  {
+   "geoid": "2404000",
+   "name": "Baltimore",
+   "state": "MD",
+   "pop2024": 568271
+  },
+  {
+   "geoid": "5553000",
+   "name": "Milwaukee",
+   "state": "WI",
+   "pop2024": 563531
+  },
+  {
+   "geoid": "3502000",
+   "name": "Albuquerque",
+   "state": "NM",
+   "pop2024": 560326
+  },
+  {
+   "geoid": "0477000",
+   "name": "Tucson",
+   "state": "AZ",
+   "pop2024": 554013
+  },
+  {
+   "geoid": "0627000",
+   "name": "Fresno",
+   "state": "CA",
+   "pop2024": 550105
+  },
+  {
+   "geoid": "0664000",
+   "name": "Sacramento",
+   "state": "CA",
+   "pop2024": 535798
+  },
+  {
+   "geoid": "1304000",
+   "name": "Atlanta",
+   "state": "GA",
+   "pop2024": 520070
+  },
+  {
+   "geoid": "0446000",
+   "name": "Mesa",
+   "state": "AZ",
+   "pop2024": 517151
+  },
+  {
+   "geoid": "2938000",
+   "name": "Kansas City",
+   "state": "MO",
+   "pop2024": 516032
+  },
+  {
+   "geoid": "3755000",
+   "name": "Raleigh",
+   "state": "NC",
+   "pop2024": 499825
+  },
+  {
+   "geoid": "0816000",
+   "name": "Colorado Springs",
+   "state": "CO",
+   "pop2024": 493554
+  },
+  {
+   "geoid": "3137000",
+   "name": "Omaha",
+   "state": "NE",
+   "pop2024": 489265
+  },
+  {
+   "geoid": "1245000",
+   "name": "Miami",
+   "state": "FL",
+   "pop2024": 487014
+  },
+  {
+   "geoid": "5182000",
+   "name": "Virginia Beach",
+   "state": "VA",
+   "pop2024": 454808
+  },
+  {
+   "geoid": "0643000",
+   "name": "Long Beach",
+   "state": "CA",
+   "pop2024": 450901
+  },
+  {
+   "geoid": "0653000",
+   "name": "Oakland",
+   "state": "CA",
+   "pop2024": 443554
+  },
+  {
+   "geoid": "2743000",
+   "name": "Minneapolis",
+   "state": "MN",
+   "pop2024": 428579
+  },
+  {
+   "geoid": "0603526",
+   "name": "Bakersfield",
+   "state": "CA",
+   "pop2024": 417468
+  },
+  {
+   "geoid": "4075000",
+   "name": "Tulsa",
+   "state": "OK",
+   "pop2024": 415154
+  },
+  {
+   "geoid": "1271000",
+   "name": "Tampa",
+   "state": "FL",
+   "pop2024": 414547
+  },
+  {
+   "geoid": "4804000",
+   "name": "Arlington",
+   "state": "TX",
+   "pop2024": 403672
+  },
+  {
+   "geoid": "0804000",
+   "name": "Aurora",
+   "state": "CO",
+   "pop2024": 403130
+  },
+  {
+   "geoid": "2079000",
+   "name": "Wichita",
+   "state": "KS",
+   "pop2024": 400991
+  },
+  {
+   "geoid": "3916000",
+   "name": "Cleveland",
+   "state": "OH",
+   "pop2024": 365379
+  },
+  {
+   "geoid": "2255000",
+   "name": "New Orleans",
+   "state": "LA",
+   "pop2024": 362701
+  },
+  {
+   "geoid": "3231900",
+   "name": "Henderson",
+   "state": "NV",
+   "pop2024": 350039
+  },
+  {
+   "geoid": "1571550",
+   "name": "Urban Honolulu",
+   "state": "HI",
+   "pop2024": 344967
+  },
+  {
+   "geoid": "0602000",
+   "name": "Anaheim",
+   "state": "CA",
+   "pop2024": 344561
+  },
+  {
+   "geoid": "1253000",
+   "name": "Orlando",
+   "state": "FL",
+   "pop2024": 334854
+  },
+  {
+   "geoid": "2146027",
+   "name": "Lexington-Fayette",
+   "state": "KY",
+   "pop2024": 329437
+  },
+  {
+   "geoid": "0675000",
+   "name": "Stockton",
+   "state": "CA",
+   "pop2024": 324975
+  },
+  {
+   "geoid": "0662000",
+   "name": "Riverside",
+   "state": "CA",
+   "pop2024": 323757
+  },
+  {
+   "geoid": "0636770",
+   "name": "Irvine",
+   "state": "CA",
+   "pop2024": 318683
+  },
+  {
+   "geoid": "4817000",
+   "name": "Corpus Christi",
+   "state": "TX",
+   "pop2024": 317317
+  },
+  {
+   "geoid": "3451000",
+   "name": "Newark",
+   "state": "NJ",
+   "pop2024": 317303
+  },
+  {
+   "geoid": "0669000",
+   "name": "Santa Ana",
+   "state": "CA",
+   "pop2024": 316184
+  },
+  {
+   "geoid": "3915000",
+   "name": "Cincinnati",
+   "state": "OH",
+   "pop2024": 314915
+  },
+  {
+   "geoid": "4261000",
+   "name": "Pittsburgh",
+   "state": "PA",
+   "pop2024": 307668
+  },
+  {
+   "geoid": "2758000",
+   "name": "St. Paul",
+   "state": "MN",
+   "pop2024": 307465
+  },
+  {
+   "geoid": "3728000",
+   "name": "Greensboro",
+   "state": "NC",
+   "pop2024": 307381
+  },
+  {
+   "geoid": "3436000",
+   "name": "Jersey City",
+   "state": "NJ",
+   "pop2024": 302824
+  },
+  {
+   "geoid": "3719000",
+   "name": "Durham",
+   "state": "NC",
+   "pop2024": 301870
+  },
+  {
+   "geoid": "3128000",
+   "name": "Lincoln",
+   "state": "NE",
+   "pop2024": 300619
+  },
+  {
+   "geoid": "3251800",
+   "name": "North Las Vegas",
+   "state": "NV",
+   "pop2024": 294034
+  },
+  {
+   "geoid": "4858016",
+   "name": "Plano",
+   "state": "TX",
+   "pop2024": 293286
+  },
+  {
+   "geoid": "0203000",
+   "name": "Anchorage",
+   "state": "AK",
+   "pop2024": 289600
+  },
+  {
+   "geoid": "0427400",
+   "name": "Gilbert",
+   "state": "AZ",
+   "pop2024": 288790
+  },
+  {
+   "geoid": "5548000",
+   "name": "Madison",
+   "state": "WI",
+   "pop2024": 285300
+  },
+  {
+   "geoid": "3260600",
+   "name": "Reno",
+   "state": "NV",
+   "pop2024": 281714
+  },
+  {
+   "geoid": "0412000",
+   "name": "Chandler",
+   "state": "AZ",
+   "pop2024": 281231
+  },
+  {
+   "geoid": "2965000",
+   "name": "St. Louis",
+   "state": "MO",
+   "pop2024": 279695
+  },
+  {
+   "geoid": "0613392",
+   "name": "Chula Vista",
+   "state": "CA",
+   "pop2024": 278546
+  },
+  {
+   "geoid": "3611000",
+   "name": "Buffalo",
+   "state": "NY",
+   "pop2024": 276617
+  },
+  {
+   "geoid": "1825000",
+   "name": "Fort Wayne",
+   "state": "IN",
+   "pop2024": 273203
+  },
+  {
+   "geoid": "4845000",
+   "name": "Lubbock",
+   "state": "TX",
+   "pop2024": 272086
+  },
+  {
+   "geoid": "1263000",
+   "name": "St. Petersburg",
+   "state": "FL",
+   "pop2024": 267102
+  },
+  {
+   "geoid": "3977000",
+   "name": "Toledo",
+   "state": "OH",
+   "pop2024": 265638
+  },
+  {
+   "geoid": "4841464",
+   "name": "Laredo",
+   "state": "TX",
+   "pop2024": 261260
+  },
+  {
+   "geoid": "1258715",
+   "name": "Port St. Lucie",
+   "state": "FL",
+   "pop2024": 258575
+  },
+  {
+   "geoid": "0427820",
+   "name": "Glendale",
+   "state": "AZ",
+   "pop2024": 258143
+  },
+  {
+   "geoid": "4837000",
+   "name": "Irving",
+   "state": "TX",
+   "pop2024": 258060
+  },
+  {
+   "geoid": "3775000",
+   "name": "Winston-Salem",
+   "state": "NC",
+   "pop2024": 255769
+  },
+  {
+   "geoid": "5116000",
+   "name": "Chesapeake",
+   "state": "VA",
+   "pop2024": 254997
+  },
+  {
+   "geoid": "4829000",
+   "name": "Garland",
+   "state": "TX",
+   "pop2024": 250431
+  },
+  {
+   "geoid": "0465000",
+   "name": "Scottsdale",
+   "state": "AZ",
+   "pop2024": 246170
+  },
+  {
+   "geoid": "1608830",
+   "name": "Boise City",
+   "state": "ID",
+   "pop2024": 237963
+  },
+  {
+   "geoid": "1230000",
+   "name": "Hialeah",
+   "state": "FL",
+   "pop2024": 235388
+  },
+  {
+   "geoid": "4827684",
+   "name": "Frisco",
+   "state": "TX",
+   "pop2024": 235208
+  },
+  {
+   "geoid": "5167000",
+   "name": "Richmond",
+   "state": "VA",
+   "pop2024": 233655
+  },
+  {
+   "geoid": "1210275",
+   "name": "Cape Coral",
+   "state": "FL",
+   "pop2024": 233025
+  },
+  {
+   "geoid": "5157000",
+   "name": "Norfolk",
+   "state": "VA",
+   "pop2024": 231105
+  },
+  {
+   "geoid": "5367000",
+   "name": "Spokane",
+   "state": "WA",
+   "pop2024": 230609
+  },
+  {
+   "geoid": "0137000",
+   "name": "Huntsville",
+   "state": "AL",
+   "pop2024": 230402
+  },
+  {
+   "geoid": "0669088",
+   "name": "Santa Clarita",
+   "state": "CA",
+   "pop2024": 229159
+  },
+  {
+   "geoid": "5370000",
+   "name": "Tacoma",
+   "state": "WA",
+   "pop2024": 228202
+  },
+  {
+   "geoid": "0626000",
+   "name": "Fremont",
+   "state": "CA",
+   "pop2024": 228192
+  },
+  {
+   "geoid": "4845744",
+   "name": "McKinney",
+   "state": "TX",
+   "pop2024": 227526
+  },
+  {
+   "geoid": "0665000",
+   "name": "San Bernardino",
+   "state": "CA",
+   "pop2024": 224775
+  },
+  {
+   "geoid": "2205000",
+   "name": "Baton Rouge",
+   "state": "LA",
+   "pop2024": 220907
+  },
+  {
+   "geoid": "0648354",
+   "name": "Modesto",
+   "state": "CA",
+   "pop2024": 220592
+  },
+  {
+   "geoid": "0624680",
+   "name": "Fontana",
+   "state": "CA",
+   "pop2024": 218455
+  },
+  {
+   "geoid": "4967000",
+   "name": "Salt Lake City",
+   "state": "UT",
+   "pop2024": 217783
+  },
+  {
+   "geoid": "0649270",
+   "name": "Moreno Valley",
+   "state": "CA",
+   "pop2024": 213919
+  },
+  {
+   "geoid": "1921000",
+   "name": "Des Moines",
+   "state": "IA",
+   "pop2024": 213096
+  },
+  {
+   "geoid": "2582000",
+   "name": "Worcester",
+   "state": "MA",
+   "pop2024": 211286
+  },
+  {
+   "geoid": "3684000",
+   "name": "Yonkers",
+   "state": "NY",
+   "pop2024": 211040
+  },
+  {
+   "geoid": "3722920",
+   "name": "Fayetteville",
+   "state": "NC",
+   "pop2024": 209496
+  },
+  {
+   "geoid": "4659020",
+   "name": "Sioux Falls",
+   "state": "SD",
+   "pop2024": 209289
+  },
+  {
+   "geoid": "4830464",
+   "name": "Grand Prairie",
+   "state": "TX",
+   "pop2024": 207331
+  },
+  {
+   "geoid": "3663000",
+   "name": "Rochester",
+   "state": "NY",
+   "pop2024": 207282
+  },
+  {
+   "geoid": "1270600",
+   "name": "Tallahassee",
+   "state": "FL",
+   "pop2024": 205089
+  },
+  {
+   "geoid": "0541000",
+   "name": "Little Rock",
+   "state": "AR",
+   "pop2024": 204774
+  },
+  {
+   "geoid": "4803000",
+   "name": "Amarillo",
+   "state": "TX",
+   "pop2024": 203729
+  },
+  {
+   "geoid": "2053775",
+   "name": "Overland Park",
+   "state": "KS",
+   "pop2024": 202893
+  },
+  {
+   "geoid": "1319000",
+   "name": "Columbus",
+   "state": "GA",
+   "pop2024": 201830
+  },
+  {
+   "geoid": "1304204",
+   "name": "Augusta-Richmond County consolidated government (balance)",
+   "state": "GA",
+   "pop2024": 201737
+  },
+  {
+   "geoid": "0150000",
+   "name": "Mobile",
+   "state": "AL",
+   "pop2024": 201367
+  },
+  {
+   "geoid": "0654652",
+   "name": "Oxnard",
+   "state": "CA",
+   "pop2024": 200616
+  },
+  {
+   "geoid": "2634000",
+   "name": "Grand Rapids",
+   "state": "MI",
+   "pop2024": 200117
+  },
+  {
+   "geoid": "0454050",
+   "name": "Peoria",
+   "state": "AZ",
+   "pop2024": 199924
+  },
+  {
+   "geoid": "5374060",
+   "name": "Vancouver",
+   "state": "WA",
+   "pop2024": 198992
+  },
+  {
+   "geoid": "4740000",
+   "name": "Knoxville",
+   "state": "TN",
+   "pop2024": 198722
+  },
+  {
+   "geoid": "0107000",
+   "name": "Birmingham",
+   "state": "AL",
+   "pop2024": 196357
+  },
+  {
+   "geoid": "0151000",
+   "name": "Montgomery",
+   "state": "AL",
+   "pop2024": 195818
+  },
+  {
+   "geoid": "4459000",
+   "name": "Providence",
+   "state": "RI",
+   "pop2024": 194706
+  },
+  {
+   "geoid": "0636000",
+   "name": "Huntington Beach",
+   "state": "CA",
+   "pop2024": 193151
+  },
+  {
+   "geoid": "4810768",
+   "name": "Brownsville",
+   "state": "TX",
+   "pop2024": 191967
+  },
+  {
+   "geoid": "4714000",
+   "name": "Chattanooga",
+   "state": "TN",
+   "pop2024": 191496
+  },
+  {
+   "geoid": "1224000",
+   "name": "Fort Lauderdale",
+   "state": "FL",
+   "pop2024": 190641
+  },
+  {
+   "geoid": "0473000",
+   "name": "Tempe",
+   "state": "AZ",
+   "pop2024": 190114
+  },
+  {
+   "geoid": "3901000",
+   "name": "Akron",
+   "state": "OH",
+   "pop2024": 189664
+  },
+  {
+   "geoid": "0630000",
+   "name": "Glendale",
+   "state": "CA",
+   "pop2024": 187823
+  },
+  {
+   "geoid": "4715160",
+   "name": "Clarksville",
+   "state": "TN",
+   "pop2024": 185690
+  },
+  {
+   "geoid": "0653896",
+   "name": "Ontario",
+   "state": "CA",
+   "pop2024": 185285
+  },
+  {
+   "geoid": "5156000",
+   "name": "Newport News",
+   "state": "VA",
+   "pop2024": 183056
+  },
+  {
+   "geoid": "0622020",
+   "name": "Elk Grove",
+   "state": "CA",
+   "pop2024": 182797
+  },
+  {
+   "geoid": "3710740",
+   "name": "Cary",
+   "state": "NC",
+   "pop2024": 182659
+  },
+  {
+   "geoid": "1703012",
+   "name": "Aurora",
+   "state": "IL",
+   "pop2024": 180710
+  },
+  {
+   "geoid": "4164900",
+   "name": "Salem",
+   "state": "OR",
+   "pop2024": 180406
+  },
+  {
+   "geoid": "1255775",
+   "name": "Pembroke Pines",
+   "state": "FL",
+   "pop2024": 179326
+  },
+  {
+   "geoid": "4123850",
+   "name": "Eugene",
+   "state": "OR",
+   "pop2024": 178786
+  },
+  {
+   "geoid": "0670098",
+   "name": "Santa Rosa",
+   "state": "CA",
+   "pop2024": 177524
+  },
+  {
+   "geoid": "0659451",
+   "name": "Rancho Cucamonga",
+   "state": "CA",
+   "pop2024": 176675
+  },
+  {
+   "geoid": "2270000",
+   "name": "Shreveport",
+   "state": "LA",
+   "pop2024": 176578
+  },
+  {
+   "geoid": "0629000",
+   "name": "Garden Grove",
+   "state": "CA",
+   "pop2024": 172361
+  },
+  {
+   "geoid": "0653322",
+   "name": "Oceanside",
+   "state": "CA",
+   "pop2024": 170941
+  },
+  {
+   "geoid": "0827425",
+   "name": "Fort Collins",
+   "state": "CO",
+   "pop2024": 170924
+  },
+  {
+   "geoid": "2970000",
+   "name": "Springfield",
+   "state": "MO",
+   "pop2024": 170596
+  },
+  {
+   "geoid": "4751560",
+   "name": "Murfreesboro",
+   "state": "TN",
+   "pop2024": 168387
+  },
+  {
+   "geoid": "0471510",
+   "name": "Surprise",
+   "state": "AZ",
+   "pop2024": 167564
+  },
+  {
+   "geoid": "0640130",
+   "name": "Lancaster",
+   "state": "CA",
+   "pop2024": 167426
+  },
+  {
+   "geoid": "4819972",
+   "name": "Denton",
+   "state": "TX",
+   "pop2024": 165998
+  },
+  {
+   "geoid": "0662938",
+   "name": "Roseville",
+   "state": "CA",
+   "pop2024": 163304
+  },
+  {
+   "geoid": "0655156",
+   "name": "Palmdale",
+   "state": "CA",
+   "pop2024": 162536
+  },
+  {
+   "geoid": "0616350",
+   "name": "Corona",
+   "state": "CA",
+   "pop2024": 161540
+  },
+  {
+   "geoid": "0664224",
+   "name": "Salinas",
+   "state": "CA",
+   "pop2024": 160783
+  },
+  {
+   "geoid": "4839148",
+   "name": "Killeen",
+   "state": "TX",
+   "pop2024": 160616
+  },
+  {
+   "geoid": "3457000",
+   "name": "Paterson",
+   "state": "NJ",
+   "pop2024": 160463
+  },
+  {
+   "geoid": "5101000",
+   "name": "Alexandria",
+   "state": "VA",
+   "pop2024": 159102
+  },
+  {
+   "geoid": "1232000",
+   "name": "Hollywood",
+   "state": "FL",
+   "pop2024": 159073
+  },
+  {
+   "geoid": "0633000",
+   "name": "Hayward",
+   "state": "CA",
+   "pop2024": 158440
+  },
+  {
+   "geoid": "4513330",
+   "name": "Charleston",
+   "state": "SC",
+   "pop2024": 157665
+  },
+  {
+   "geoid": "1349008",
+   "name": "Macon-Bibb County",
+   "state": "GA",
+   "pop2024": 157056
+  },
+  {
+   "geoid": "0843000",
+   "name": "Lakewood",
+   "state": "CO",
+   "pop2024": 156868
+  },
+  {
+   "geoid": "0677000",
+   "name": "Sunnyvale",
+   "state": "CA",
+   "pop2024": 156792
+  },
+  {
+   "geoid": "2036000",
+   "name": "Kansas City",
+   "state": "KS",
+   "pop2024": 156752
+  },
+  {
+   "geoid": "2567000",
+   "name": "Springfield",
+   "state": "MA",
+   "pop2024": 154888
+  },
+  {
+   "geoid": "5305210",
+   "name": "Bellevue",
+   "state": "WA",
+   "pop2024": 154377
+  },
+  {
+   "geoid": "1751622",
+   "name": "Naperville",
+   "state": "IL",
+   "pop2024": 153124
+  },
+  {
+   "geoid": "1738570",
+   "name": "Joliet",
+   "state": "IL",
+   "pop2024": 151837
+  },
+  {
+   "geoid": "0908000",
+   "name": "Bridgeport",
+   "state": "CT",
+   "pop2024": 151599
+  },
+  {
+   "geoid": "4847892",
+   "name": "Mesquite",
+   "state": "TX",
+   "pop2024": 150140
+  },
+  {
+   "geoid": "4856000",
+   "name": "Pasadena",
+   "state": "TX",
+   "pop2024": 149617
+  },
+  {
+   "geoid": "2052575",
+   "name": "Olathe",
+   "state": "KS",
+   "pop2024": 149035
+  },
+  {
+   "geoid": "0622804",
+   "name": "Escondido",
+   "state": "CA",
+   "pop2024": 148847
+  },
+  {
+   "geoid": "1369000",
+   "name": "Savannah",
+   "state": "GA",
+   "pop2024": 148808
+  },
+  {
+   "geoid": "4845384",
+   "name": "McAllen",
+   "state": "TX",
+   "pop2024": 148782
+  },
+  {
+   "geoid": "1225175",
+   "name": "Gainesville",
+   "state": "FL",
+   "pop2024": 148720
+  },
+  {
+   "geoid": "0658072",
+   "name": "Pomona",
+   "state": "CA",
+   "pop2024": 147966
+  },
+  {
+   "geoid": "1765000",
+   "name": "Rockford",
+   "state": "IL",
+   "pop2024": 147486
+  },
+  {
+   "geoid": "0877290",
+   "name": "Thornton",
+   "state": "CO",
+   "pop2024": 146689
+  },
+  {
+   "geoid": "4876000",
+   "name": "Waco",
+   "state": "TX",
+   "pop2024": 146608
+  },
+  {
+   "geoid": "0682954",
+   "name": "Visalia",
+   "state": "CA",
+   "pop2024": 146271
+  },
+  {
+   "geoid": "3673000",
+   "name": "Syracuse",
+   "state": "NY",
+   "pop2024": 146097
+  },
+  {
+   "geoid": "4516000",
+   "name": "Columbia",
+   "state": "SC",
+   "pop2024": 144788
+  },
+  {
+   "geoid": "4848072",
+   "name": "Midland",
+   "state": "TX",
+   "pop2024": 143687
+  },
+  {
+   "geoid": "1245975",
+   "name": "Miramar",
+   "state": "FL",
+   "pop2024": 143242
+  },
+  {
+   "geoid": "1254000",
+   "name": "Palm Bay",
+   "state": "FL",
+   "pop2024": 142023
+  },
+  {
+   "geoid": "2836000",
+   "name": "Jackson",
+   "state": "MS",
+   "pop2024": 141449
+  },
+  {
+   "geoid": "1214400",
+   "name": "Coral Springs",
+   "state": "FL",
+   "pop2024": 140808
+  },
+  {
+   "geoid": "0682590",
+   "name": "Victorville",
+   "state": "CA",
+   "pop2024": 140721
+  },
+  {
+   "geoid": "3421000",
+   "name": "Elizabeth",
+   "state": "NJ",
+   "pop2024": 140413
+  },
+  {
+   "geoid": "0628000",
+   "name": "Fullerton",
+   "state": "CA",
+   "pop2024": 140054
+  },
+  {
+   "geoid": "1652120",
+   "name": "Meridian",
+   "state": "ID",
+   "pop2024": 139740
+  },
+  {
+   "geoid": "0680000",
+   "name": "Torrance",
+   "state": "CA",
+   "pop2024": 139576
+  },
+  {
+   "geoid": "0973000",
+   "name": "Stamford",
+   "state": "CT",
+   "pop2024": 139134
+  },
+  {
+   "geoid": "4983470",
+   "name": "West Valley City",
+   "state": "UT",
+   "pop2024": 138144
+  },
+  {
+   "geoid": "0653980",
+   "name": "Orange",
+   "state": "CA",
+   "pop2024": 137941
+  },
+  {
+   "geoid": "1912000",
+   "name": "Cedar Rapids",
+   "state": "IA",
+   "pop2024": 137904
+  },
+  {
+   "geoid": "2684000",
+   "name": "Warren",
+   "state": "MI",
+   "pop2024": 137686
+  },
+  {
+   "geoid": "5135000",
+   "name": "Hampton",
+   "state": "VA",
+   "pop2024": 137596
+  },
+  {
+   "geoid": "0952000",
+   "name": "New Haven",
+   "state": "CT",
+   "pop2024": 137562
+  },
+  {
+   "geoid": "0656000",
+   "name": "Pasadena",
+   "state": "CA",
+   "pop2024": 137195
+  },
+  {
+   "geoid": "5335415",
+   "name": "Kent",
+   "state": "WA",
+   "pop2024": 136588
+  },
+  {
+   "geoid": "3921000",
+   "name": "Dayton",
+   "state": "OH",
+   "pop2024": 136346
+  },
+  {
+   "geoid": "3825700",
+   "name": "Fargo",
+   "state": "ND",
+   "pop2024": 136285
+  },
+  {
+   "geoid": "4842508",
+   "name": "Lewisville",
+   "state": "TX",
+   "pop2024": 135983
+  },
+  {
+   "geoid": "4813024",
+   "name": "Carrollton",
+   "state": "TX",
+   "pop2024": 135456
+  },
+  {
+   "geoid": "4863500",
+   "name": "Round Rock",
+   "state": "TX",
+   "pop2024": 135359
+  },
+  {
+   "geoid": "2676460",
+   "name": "Sterling Heights",
+   "state": "MI",
+   "pop2024": 134342
+  },
+  {
+   "geoid": "0669084",
+   "name": "Santa Clara",
+   "state": "CA",
+   "pop2024": 133132
+  },
+  {
+   "geoid": "4052500",
+   "name": "Norman",
+   "state": "OK",
+   "pop2024": 131010
+  },
+  {
+   "geoid": "2915670",
+   "name": "Columbia",
+   "state": "MO",
+   "pop2024": 130900
+  },
+  {
+   "geoid": "4801000",
+   "name": "Abilene",
+   "state": "TX",
+   "pop2024": 130501
+  },
+  {
+   "geoid": "4856348",
+   "name": "Pearland",
+   "state": "TX",
+   "pop2024": 129620
+  },
+  {
+   "geoid": "1303440",
+   "name": "Athens-Clarke County unified government (balance)",
+   "state": "GA",
+   "pop2024": 128691
+  },
+  {
+   "geoid": "4815976",
+   "name": "College Station",
+   "state": "TX",
+   "pop2024": 128023
+  },
+  {
+   "geoid": "0614218",
+   "name": "Clovis",
+   "state": "CA",
+   "pop2024": 127993
+  },
+  {
+   "geoid": "1276600",
+   "name": "West Palm Beach",
+   "state": "FL",
+   "pop2024": 127744
+  },
+  {
+   "geoid": "4202000",
+   "name": "Allentown",
+   "state": "PA",
+   "pop2024": 127138
+  },
+  {
+   "geoid": "4550875",
+   "name": "North Charleston",
+   "state": "SC",
+   "pop2024": 126005
+  },
+  {
+   "geoid": "0672016",
+   "name": "Simi Valley",
+   "state": "CA",
+   "pop2024": 125778
+  },
+  {
+   "geoid": "2071000",
+   "name": "Topeka",
+   "state": "KS",
+   "pop2024": 125467
+  },
+  {
+   "geoid": "3774440",
+   "name": "Wilmington",
+   "state": "NC",
+   "pop2024": 125284
+  },
+  {
+   "geoid": "1238250",
+   "name": "Lakeland",
+   "state": "FL",
+   "pop2024": 124990
+  },
+  {
+   "geoid": "0678582",
+   "name": "Thousand Oaks",
+   "state": "CA",
+   "pop2024": 124229
+  },
+  {
+   "geoid": "0616000",
+   "name": "Concord",
+   "state": "CA",
+   "pop2024": 124016
+  },
+  {
+   "geoid": "2754880",
+   "name": "Rochester",
+   "state": "MN",
+   "pop2024": 123624
+  },
+  {
+   "geoid": "0681666",
+   "name": "Vallejo",
+   "state": "CA",
+   "pop2024": 123475
+  },
+  {
+   "geoid": "2603000",
+   "name": "Ann Arbor",
+   "state": "MI",
+   "pop2024": 122925
+  },
+  {
+   "geoid": "4009050",
+   "name": "Broken Arrow",
+   "state": "OK",
+   "pop2024": 122756
+  },
+  {
+   "geoid": "0623182",
+   "name": "Fairfield",
+   "state": "CA",
+   "pop2024": 122646
+  },
+  {
+   "geoid": "2240735",
+   "name": "Lafayette",
+   "state": "LA",
+   "pop2024": 122280
+  },
+  {
+   "geoid": "0937000",
+   "name": "Hartford",
+   "state": "CT",
+   "pop2024": 122129
+  },
+  {
+   "geoid": "0803455",
+   "name": "Arvada",
+   "state": "CO",
+   "pop2024": 121873
+  },
+  {
+   "geoid": "0606000",
+   "name": "Berkeley",
+   "state": "CA",
+   "pop2024": 121749
+  },
+  {
+   "geoid": "2935000",
+   "name": "Independence",
+   "state": "MO",
+   "pop2024": 121629
+  },
+  {
+   "geoid": "3006550",
+   "name": "Billings",
+   "state": "MT",
+   "pop2024": 121483
+  },
+  {
+   "geoid": "2511000",
+   "name": "Cambridge",
+   "state": "MA",
+   "pop2024": 121186
+  },
+  {
+   "geoid": "2537000",
+   "name": "Lowell",
+   "state": "MA",
+   "pop2024": 120418
+  },
+  {
+   "geoid": "4853388",
+   "name": "Odessa",
+   "state": "TX",
+   "pop2024": 119748
+  },
+  {
+   "geoid": "3731400",
+   "name": "High Point",
+   "state": "NC",
+   "pop2024": 118601
+  },
+  {
+   "geoid": "4841980",
+   "name": "League City",
+   "state": "TX",
+   "pop2024": 118456
+  },
+  {
+   "geoid": "0602252",
+   "name": "Antioch",
+   "state": "CA",
+   "pop2024": 118453
+  },
+  {
+   "geoid": "4861796",
+   "name": "Richardson",
+   "state": "TX",
+   "pop2024": 118221
+  },
+  {
+   "geoid": "0428380",
+   "name": "Goodyear",
+   "state": "AZ",
+   "pop2024": 118186
+  },
+  {
+   "geoid": "1258050",
+   "name": "Pompano Beach",
+   "state": "FL",
+   "pop2024": 118104
+  },
+  {
+   "geoid": "1656260",
+   "name": "Nampa",
+   "state": "ID",
+   "pop2024": 117350
+  },
+  {
+   "geoid": "0646842",
+   "name": "Menifee",
+   "state": "CA",
+   "pop2024": 117041
+  },
+  {
+   "geoid": "3539380",
+   "name": "Las Cruces",
+   "state": "NM",
+   "pop2024": 116998
+  },
+  {
+   "geoid": "1212875",
+   "name": "Clearwater",
+   "state": "FL",
+   "pop2024": 116811
+  },
+  {
+   "geoid": "4982950",
+   "name": "West Jordan",
+   "state": "UT",
+   "pop2024": 116688
+  },
+  {
+   "geoid": "4850820",
+   "name": "New Braunfels",
+   "state": "TX",
+   "pop2024": 116477
+  },
+  {
+   "geoid": "3345140",
+   "name": "Manchester",
+   "state": "NH",
+   "pop2024": 116386
+  },
+  {
+   "geoid": "1245060",
+   "name": "Miami Gardens",
+   "state": "FL",
+   "pop2024": 116173
+  },
+  {
+   "geoid": "0980000",
+   "name": "Waterbury",
+   "state": "CT",
+   "pop2024": 115908
+  },
+  {
+   "geoid": "4962470",
+   "name": "Provo",
+   "state": "UT",
+   "pop2024": 115479
+  },
+  {
+   "geoid": "1822000",
+   "name": "Evansville",
+   "state": "IN",
+   "pop2024": 115395
+  },
+  {
+   "geoid": "0660620",
+   "name": "Richmond",
+   "state": "CA",
+   "pop2024": 115353
+  },
+  {
+   "geoid": "0883835",
+   "name": "Westminster",
+   "state": "CO",
+   "pop2024": 115302
+  },
+  {
+   "geoid": "1723074",
+   "name": "Elgin",
+   "state": "IL",
+   "pop2024": 114701
+  },
+  {
+   "geoid": "4816432",
+   "name": "Conroe",
+   "state": "TX",
+   "pop2024": 114581
+  },
+  {
+   "geoid": "0832155",
+   "name": "Greeley",
+   "state": "CO",
+   "pop2024": 114363
+  },
+  {
+   "geoid": "2646000",
+   "name": "Lansing",
+   "state": "MI",
+   "pop2024": 114336
+  },
+  {
+   "geoid": "0407940",
+   "name": "Buckeye",
+   "state": "AZ",
+   "pop2024": 114334
+  },
+  {
+   "geoid": "0177256",
+   "name": "Tuscaloosa",
+   "state": "AL",
+   "pop2024": 114288
+  },
+  {
+   "geoid": "4801924",
+   "name": "Allen",
+   "state": "TX",
+   "pop2024": 113746
+  },
+  {
+   "geoid": "0611194",
+   "name": "Carlsbad",
+   "state": "CA",
+   "pop2024": 113575
+  },
+  {
+   "geoid": "5322640",
+   "name": "Everett",
+   "state": "WA",
+   "pop2024": 113011
+  },
+  {
+   "geoid": "1772000",
+   "name": "Springfield",
+   "state": "IL",
+   "pop2024": 112949
+  },
+  {
+   "geoid": "4807000",
+   "name": "Beaumont",
+   "state": "TX",
+   "pop2024": 112893
+  },
+  {
+   "geoid": "0650076",
+   "name": "Murrieta",
+   "state": "CA",
+   "pop2024": 112539
+  },
+  {
+   "geoid": "3563460",
+   "name": "Rio Rancho",
+   "state": "NM",
+   "pop2024": 112524
+  },
+  {
+   "geoid": "0678120",
+   "name": "Temecula",
+   "state": "CA",
+   "pop2024": 112431
+  },
+  {
+   "geoid": "3714100",
+   "name": "Concord",
+   "state": "NC",
+   "pop2024": 112395
+  },
+  {
+   "geoid": "4874144",
+   "name": "Tyler",
+   "state": "TX",
+   "pop2024": 112219
+  },
+  {
+   "geoid": "1216475",
+   "name": "Davie",
+   "state": "FL",
+   "pop2024": 112052
+  },
+  {
+   "geoid": "1372122",
+   "name": "South Fulton",
+   "state": "GA",
+   "pop2024": 112003
+  },
+  {
+   "geoid": "1759000",
+   "name": "Peoria",
+   "state": "IL",
+   "pop2024": 111696
+  },
+  {
+   "geoid": "3268400",
+   "name": "Sparks",
+   "state": "NV",
+   "pop2024": 111520
+  },
+  {
+   "geoid": "4131250",
+   "name": "Gresham",
+   "state": "OR",
+   "pop2024": 111507
+  },
+  {
+   "geoid": "0669196",
+   "name": "Santa Maria",
+   "state": "CA",
+   "pop2024": 111346
+  },
+  {
+   "geoid": "0862000",
+   "name": "Pueblo",
+   "state": "CO",
+   "pop2024": 111166
+  },
+  {
+   "geoid": "4134100",
+   "name": "Hillsboro",
+   "state": "OR",
+   "pop2024": 110337
+  },
+  {
+   "geoid": "4870808",
+   "name": "Sugar Land",
+   "state": "TX",
+   "pop2024": 109851
+  },
+  {
+   "geoid": "0665042",
+   "name": "San Buenaventura (Ventura)",
+   "state": "CA",
+   "pop2024": 109831
+  },
+  {
+   "geoid": "0619766",
+   "name": "Downey",
+   "state": "CA",
+   "pop2024": 109368
+  },
+  {
+   "geoid": "0616532",
+   "name": "Costa Mesa",
+   "state": "CA",
+   "pop2024": 109131
+  },
+  {
+   "geoid": "0812815",
+   "name": "Centennial",
+   "state": "CO",
+   "pop2024": 108853
+  },
+  {
+   "geoid": "4822660",
+   "name": "Edinburg",
+   "state": "TX",
+   "pop2024": 108733
+  },
+  {
+   "geoid": "5367167",
+   "name": "Spokane Valley",
+   "state": "WA",
+   "pop2024": 108267
+  },
+  {
+   "geoid": "0637692",
+   "name": "Jurupa Valley",
+   "state": "CA",
+   "pop2024": 108154
+  },
+  {
+   "geoid": "4105800",
+   "name": "Bend",
+   "state": "OR",
+   "pop2024": 106926
+  },
+  {
+   "geoid": "0684200",
+   "name": "West Covina",
+   "state": "CA",
+   "pop2024": 106920
+  },
+  {
+   "geoid": "0807850",
+   "name": "Boulder",
+   "state": "CO",
+   "pop2024": 106803
+  },
+  {
+   "geoid": "1254200",
+   "name": "Palm Coast",
+   "state": "FL",
+   "pop2024": 106729
+  },
+  {
+   "geoid": "2941348",
+   "name": "Lee's Summit",
+   "state": "MO",
+   "pop2024": 106419
+  },
+  {
+   "geoid": "2621000",
+   "name": "Dearborn",
+   "state": "MI",
+   "pop2024": 106377
+  },
+  {
+   "geoid": "5531000",
+   "name": "Green Bay",
+   "state": "WI",
+   "pop2024": 106311
+  },
+  {
+   "geoid": "4965330",
+   "name": "St. George",
+   "state": "UT",
+   "pop2024": 106288
+  },
+  {
+   "geoid": "2509000",
+   "name": "Brockton",
+   "state": "MA",
+   "pop2024": 105788
+  },
+  {
+   "geoid": "5357745",
+   "name": "Renton",
+   "state": "WA",
+   "pop2024": 105543
+  },
+  {
+   "geoid": "1368516",
+   "name": "Sandy Springs",
+   "state": "GA",
+   "pop2024": 105505
+  },
+  {
+   "geoid": "0660466",
+   "name": "Rialto",
+   "state": "CA",
+   "pop2024": 104918
+  },
+  {
+   "geoid": "0622230",
+   "name": "El Monte",
+   "state": "CA",
+   "pop2024": 104639
+  },
+  {
+   "geoid": "0681554",
+   "name": "Vacaville",
+   "state": "CA",
+   "pop2024": 103994
+  },
+  {
+   "geoid": "1823278",
+   "name": "Fishers",
+   "state": "IN",
+   "pop2024": 103986
+  },
+  {
+   "geoid": "1871000",
+   "name": "South Bend",
+   "state": "IN",
+   "pop2024": 103713
+  },
+  {
+   "geoid": "1810342",
+   "name": "Carmel",
+   "state": "IN",
+   "pop2024": 103606
+  },
+  {
+   "geoid": "0485540",
+   "name": "Yuma",
+   "state": "AZ",
+   "pop2024": 103559
+  },
+  {
+   "geoid": "0608954",
+   "name": "Burbank",
+   "state": "CA",
+   "pop2024": 103533
+  },
+  {
+   "geoid": "2537490",
+   "name": "Lynn",
+   "state": "MA",
+   "pop2024": 103489
+  },
+  {
+   "geoid": "2555745",
+   "name": "Quincy",
+   "state": "MA",
+   "pop2024": 103434
+  },
+  {
+   "geoid": "0621712",
+   "name": "El Cajon",
+   "state": "CA",
+   "pop2024": 103291
+  },
+  {
+   "geoid": "0523290",
+   "name": "Fayetteville",
+   "state": "AR",
+   "pop2024": 103134
+  },
+  {
+   "geoid": "5176432",
+   "name": "Suffolk",
+   "state": "VA",
+   "pop2024": 103105
+  },
+  {
+   "geoid": "0668252",
+   "name": "San Mateo",
+   "state": "CA",
+   "pop2024": 103006
+  },
+  {
+   "geoid": "0613014",
+   "name": "Chico",
+   "state": "CA",
+   "pop2024": 102911
+  },
+  {
+   "geoid": "0636546",
+   "name": "Inglewood",
+   "state": "CA",
+   "pop2024": 102774
+  },
+  {
+   "geoid": "4879000",
+   "name": "Wichita Falls",
+   "state": "TX",
+   "pop2024": 102372
+  },
+  {
+   "geoid": "1207300",
+   "name": "Boca Raton",
+   "state": "FL",
+   "pop2024": 102238
+  },
+  {
+   "geoid": "0633434",
+   "name": "Hesperia",
+   "state": "CA",
+   "pop2024": 101836
+  },
+  {
+   "geoid": "0617918",
+   "name": "Daly City",
+   "state": "CA",
+   "pop2024": 101418
+  },
+  {
+   "geoid": "4829336",
+   "name": "Georgetown",
+   "state": "TX",
+   "pop2024": 101344
+  },
+  {
+   "geoid": "2545000",
+   "name": "New Bedford",
+   "state": "MA",
+   "pop2024": 101318
+  },
+  {
+   "geoid": "3601000",
+   "name": "Albany",
+   "state": "NY",
+   "pop2024": 101317
+  },
+  {
+   "geoid": "1919000",
+   "name": "Davenport",
+   "state": "IA",
+   "pop2024": 100938
+  },
+  {
+   "geoid": "1257425",
+   "name": "Plantation",
+   "state": "FL",
+   "pop2024": 100694
+  },
+  {
+   "geoid": "1217200",
+   "name": "Deltona",
+   "state": "FL",
+   "pop2024": 100513
+  },
+  {
+   "geoid": "5323515",
+   "name": "Federal Way",
+   "state": "WA",
+   "pop2024": 100252
+  },
+  {
+   "geoid": "4864472",
+   "name": "San Angelo",
+   "state": "TX",
+   "pop2024": 100159
+  },
+  {
+   "geoid": "0680238",
+   "name": "Tracy",
+   "state": "CA",
+   "pop2024": 100136
+  },
+  {
+   "geoid": "1269700",
+   "name": "Sunrise",
+   "state": "FL",
+   "pop2024": 100128
+  }
+ ]
+}

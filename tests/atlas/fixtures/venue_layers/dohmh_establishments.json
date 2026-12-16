@@ -1,0 +1,69 @@
+[
+{
+"camis": "100",
+"dba": "BLUE HERON TAVERN",
+"phone": "2125550101",
+"latitude": "40.0003",
+"longitude": "-75.0001",
+"last": "2026-10-01T00:00:00.000"
+},
+{
+"camis": "101",
+"dba": "EPSILON NOODLE BAR",
+"phone": "2125550102",
+"latitude": "40.0031",
+"longitude": "-75.0021",
+"last": "2026-09-15T00:00:00.000"
+},
+{
+"camis": "102",
+"dba": "CORNER SLICE",
+"phone": "2125550103",
+"latitude": "40.0011",
+"longitude": "-75.0001",
+"last": "2026-09-01T00:00:00.000"
+},
+{
+"camis": "103",
+"dba": "GAMMA GRILL",
+"phone": "2125550104",
+"latitude": "40.0021",
+"longitude": "-75.0001",
+"last": "2026-05-01T00:00:00.000"
+},
+{
+"camis": "104",
+"dba": "GAMMA GRILL",
+"latitude": "40.0021",
+"longitude": "-75.0002",
+"last": "1900-01-01T00:00:00.000"
+},
+{
+"camis": "105",
+"dba": "IOTA PIZZA",
+"latitude": "40.0051",
+"longitude": "-74.9990",
+"last": "2026-08-01T00:00:00.000"
+},
+{
+"camis": "106",
+"dba": "KAPPA DELI",
+"latitude": "40.0049",
+"longitude": "-74.9990",
+"last": "2026-08-01T00:00:00.000"
+},
+{
+"camis": "107",
+"dba": "LAMBDA SUSHI",
+"latitude": "40.0050",
+"longitude": "-74.9991",
+"last": "2026-08-01T00:00:00.000"
+},
+{
+"camis": "108",
+"dba": "ETA CAFE",
+"latitude": "40.0060",
+"longitude": "-75.0045",
+"last": "2026-08-01T00:00:00.000"
+}
+]

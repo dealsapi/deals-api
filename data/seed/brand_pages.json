@@ -1,0 +1,1955 @@
+{
+ "doc": "Atlas brand-page registry (dealfinder/atlas/discover.py read_brand; an internal note (not published)). CONFIG, NOT DEALS: per chain, the brand's OWN public pages a brand job reads with the honest User-Agent and robots.txt (deals / value menus / offers / newsroom), its own domains, and the cuisines its food belongs to. A brand listed here is a chain for Atlas (discover.is_national): its offers are brand deals attached to every branch, and its branches are left out of the local site sweep. `probe` is what our own fetch (verify._fetch_pages, honest UA, robots.txt) returned on 2026-11-10 (pages added or re-probed on 2026-11-18 carry probe_at): ok = server-rendered text; news = a newsroom index we read for recent releases; js = a client-rendered shell with no offer text; blocked = HTTP 403 or robots.txt unreachable; robots_disallow = robots.txt disallows our User-Agent (we never fetch past those). Pages marked js or blocked are kept so the record shows what was tried; the reader skips nothing on purpose and works around nothing. The legacy live-lookup registry (brand_sources.json) is read as well. `shared`: a parent company's newsroom (Inspire Brands, RBI) listing several brands; only links naming this brand are followed.",
+ "as_of": "2026-11-18",
+ "brands": {
+  "mcdonalds": {
+   "brand": "McDonald's",
+   "issuers": [
+    "McDonald's Corporation",
+    "McDonald's USA"
+   ],
+   "domains": [
+    "mcdonalds.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.mcdonalds.com/us/en-us/deals.html",
+     "kind": "deals",
+     "probe": "blocked",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.mcdonalds.com/us/en-us/full-menu/mcvalue-menu.html",
+     "kind": "value",
+     "probe": "blocked",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://corporate.mcdonalds.com/corpmcd/our-company/media-center.html",
+     "kind": "news",
+     "probe": "blocked",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://investor.mcdonalds.com/",
+     "kind": "news",
+     "probe": "blocked",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "starbucks": {
+   "brand": "Starbucks",
+   "domains": [
+    "starbucks.com"
+   ],
+   "cuisines": [],
+   "kind": "coffee",
+   "pages": [
+    {
+     "url": "https://www.starbucks.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.starbucks.com/discover/featured-menu",
+     "kind": "menu",
+     "probe": "ok"
+    },
+    {
+     "url": "https://about.starbucks.com/press/",
+     "kind": "news",
+     "probe": "blocked"
+    }
+   ]
+  },
+  "dunkin": {
+   "brand": "Dunkin'",
+   "issuers": [
+    "Dunkin' Brands",
+    "Inspire Brands"
+   ],
+   "domains": [
+    "dunkindonuts.com"
+   ],
+   "cuisines": [],
+   "kind": "coffee",
+   "pages": [
+    {
+     "url": "https://news.dunkindonuts.com/news",
+     "kind": "news",
+     "probe": "news"
+    },
+    {
+     "url": "https://www.dunkindonuts.com/en/deals",
+     "kind": "deals",
+     "probe": "embedded",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "subway": {
+   "brand": "Subway",
+   "issuers": [
+    "Subway IP LLC",
+    "Subway Restaurants"
+   ],
+   "domains": [
+    "subway.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "sandwich",
+   "pages": [
+    {
+     "url": "https://newsroom.subway.com/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.subway.com/en-us/menunutrition/menu",
+     "kind": "menu",
+     "probe": "ok (robots.txt answers in 8-9 s; /en-us/deals is 404)",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.subway.com/en-us",
+     "kind": "home",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://newsroom.subway.com/Press-Releases",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "chipotle": {
+   "brand": "Chipotle",
+   "issuers": [
+    "Chipotle Mexican Grill"
+   ],
+   "domains": [
+    "chipotle.com"
+   ],
+   "cuisines": [
+    "mexican"
+   ],
+   "kind": "mexican",
+   "pages": [
+    {
+     "url": "https://www.chipotle.com/",
+     "kind": "home",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.chipotle.com/rewards",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://newsroom.chipotle.com/press-releases",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://ir.chipotle.com/news-releases",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "popeyes": {
+   "brand": "Popeyes",
+   "issuers": [
+    "Popeyes Louisiana Kitchen",
+    "Restaurant Brands International"
+   ],
+   "domains": [
+    "popeyes.com"
+   ],
+   "cuisines": [
+    "american",
+    "cajun"
+   ],
+   "kind": "chicken",
+   "pages": [
+    {
+     "url": "https://www.popeyes.com/offers",
+     "kind": "deals",
+     "probe": "js"
+    },
+    {
+     "url": "https://news.popeyes.com/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "taco bell": {
+   "brand": "Taco Bell",
+   "issuers": [
+    "Taco Bell Corp.",
+    "Yum! Brands"
+   ],
+   "domains": [
+    "tacobell.com"
+   ],
+   "cuisines": [
+    "mexican"
+   ],
+   "kind": "mexican",
+   "pages": [
+    {
+     "url": "https://www.tacobell.com/offers-and-deals",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.tacobell.com/food/cravings-value-menu",
+     "kind": "value",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.tacobell.com/food/luxe-value-menu",
+     "kind": "value",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.tacobell.com/rewards",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.tacobell.com/newsroom",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "burger king": {
+   "brand": "Burger King",
+   "issuers": [
+    "Restaurant Brands International"
+   ],
+   "domains": [
+    "bk.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.bk.com/offers",
+     "kind": "deals",
+     "probe": "js"
+    },
+    {
+     "url": "https://company.bk.com/news",
+     "kind": "news",
+     "probe": "blocked"
+    },
+    {
+     "url": "https://news.bk.com/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "dominos": {
+   "brand": "Domino's",
+   "issuers": [
+    "Domino's Pizza, Inc."
+   ],
+   "domains": [
+    "dominos.com"
+   ],
+   "cuisines": [
+    "pizza"
+   ],
+   "kind": "pizza",
+   "pages": [
+    {
+     "url": "https://www.dominos.com/deals",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.dominos.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.dominos.com/my-deals-and-rewards",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://media.dominos.com/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://biz.dominos.com/newsroom",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "pret a manger": {
+   "brand": "Pret A Manger",
+   "domains": [
+    "pret.com"
+   ],
+   "cuisines": [],
+   "kind": "sandwich",
+   "pages": [
+    {
+     "url": "https://www.pret.com/en-US",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.pret.com/en-US/club-pret",
+     "kind": "rewards",
+     "probe": "ok"
+    }
+   ]
+  },
+  "shake shack": {
+   "brand": "Shake Shack",
+   "domains": [
+    "shakeshack.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://shakeshack.com/national-regional-offers",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://shakeshack.com/app",
+     "kind": "rewards",
+     "probe": "ok"
+    }
+   ]
+  },
+  "sweetgreen": {
+   "brand": "Sweetgreen",
+   "domains": [
+    "sweetgreen.com"
+   ],
+   "cuisines": [],
+   "kind": "salad",
+   "pages": [
+    {
+     "url": "https://www.sweetgreen.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.sweetgreen.com/sweet-rewards",
+     "kind": "rewards",
+     "probe": "ok"
+    }
+   ]
+  },
+  "just salad": {
+   "brand": "Just Salad",
+   "domains": [
+    "justsalad.com"
+   ],
+   "cuisines": [],
+   "kind": "salad",
+   "pages": [
+    {
+     "url": "https://justsalad.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://justsalad.com/rewards",
+     "kind": "rewards",
+     "probe": "ok"
+    }
+   ]
+  },
+  "wendys": {
+   "brand": "Wendy's",
+   "issuers": [
+    "The Wendy's Company"
+   ],
+   "domains": [
+    "wendys.com",
+    "irwendys.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.wendys.com/offers-coupons",
+     "kind": "deals",
+     "probe": "ok",
+     "offers_channels": [
+      "app",
+      "online"
+     ],
+     "offers_note": "page FAQ 2026-11-10: offers in the app are for app use only; offers are on the website for a mobile order and in the app"
+    },
+    {
+     "url": "https://www.wendys.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.irwendys.com/news",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "le pain quotidien": {
+   "brand": "Le Pain Quotidien",
+   "domains": [
+    "lepainquotidien.com"
+   ],
+   "cuisines": [
+    "french"
+   ],
+   "kind": "bakery",
+   "pages": [
+    {
+     "url": "https://www.lepainquotidien.com/us/en/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "papa johns": {
+   "brand": "Papa John's",
+   "issuers": [
+    "Papa John's International"
+   ],
+   "domains": [
+    "papajohns.com"
+   ],
+   "cuisines": [
+    "pizza"
+   ],
+   "kind": "pizza",
+   "pages": [
+    {
+     "url": "https://www.papajohns.com/specials",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.papajohns.com/promotional-offers",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://ir.papajohns.com/news-events/news-releases",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "gong cha": {
+   "brand": "Gong Cha",
+   "domains": [
+    "gongchausa.com",
+    "gong-cha-usa.com"
+   ],
+   "cuisines": [],
+   "kind": "bubble_tea",
+   "pages": [
+    {
+     "url": "https://www.gongchausa.com/",
+     "kind": "home",
+     "probe": "blocked"
+    }
+   ]
+  },
+  "kfc": {
+   "brand": "KFC",
+   "issuers": [
+    "Kentucky Fried Chicken",
+    "Yum! Brands"
+   ],
+   "domains": [
+    "kfc.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "chicken",
+   "pages": [
+    {
+     "url": "https://www.kfc.com/deals",
+     "kind": "deals",
+     "probe": "blocked"
+    },
+    {
+     "url": "https://global.kfc.com/press-releases",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "dig": {
+   "brand": "Dig",
+   "domains": [
+    "diginn.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "bowl",
+   "pages": [
+    {
+     "url": "https://www.diginn.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "five guys": {
+   "brand": "Five Guys",
+   "domains": [
+    "fiveguys.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.fiveguys.com/hot-off-the-press/",
+     "kind": "news",
+     "probe": "news"
+    },
+    {
+     "url": "https://www.fiveguys.com/news/press-release/five-guys-introduces-classic-combo-at-select-locations/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "chick fil a": {
+   "brand": "Chick-fil-A",
+   "domains": [
+    "chick-fil-a.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "chicken",
+   "pages": [
+    {
+     "url": "https://www.chick-fil-a.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.chick-fil-a.com/press-room",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "joe and juice": {
+   "brand": "Joe & The Juice",
+   "domains": [
+    "joejuice.com"
+   ],
+   "cuisines": [],
+   "kind": "juice",
+   "robots": "joejuice.com robots.txt: `User-agent: *` Disallow: / plus a written notice prohibiting automated access (audit 2026-11-19); no page is read",
+   "pages": []
+  },
+  "wingstop": {
+   "brand": "Wingstop",
+   "domains": [
+    "wingstop.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "chicken",
+   "pages": [
+    {
+     "url": "https://www.wingstop.com/deals",
+     "kind": "deals",
+     "probe": "js"
+    },
+    {
+     "url": "https://ir.wingstop.com/news-and-events/press-releases/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "baskin robbins": {
+   "brand": "Baskin-Robbins",
+   "issuers": [
+    "Inspire Brands"
+   ],
+   "domains": [
+    "baskinrobbins.com"
+   ],
+   "cuisines": [],
+   "kind": "dessert",
+   "pages": [
+    {
+     "url": "https://www.baskinrobbins.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://news.baskinrobbins.com/news",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "carvel": {
+   "brand": "Carvel",
+   "issuers": [
+    "GoTo Foods",
+    "Focus Brands"
+   ],
+   "domains": [
+    "carvel.com"
+   ],
+   "cuisines": [],
+   "kind": "dessert",
+   "pages": [
+    {
+     "url": "https://www.carvel.com/offers",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.carvel.com/newsroom",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "kung fu tea": {
+   "brand": "Kung Fu Tea",
+   "domains": [
+    "kungfutea.com"
+   ],
+   "cuisines": [],
+   "kind": "bubble_tea",
+   "pages": [
+    {
+     "url": "https://www.kungfutea.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.kungfutea.com/news/",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "paris baguette": {
+   "brand": "Paris Baguette",
+   "domains": [
+    "parisbaguette.com"
+   ],
+   "cuisines": [],
+   "kind": "bakery",
+   "pages": [
+    {
+     "url": "https://parisbaguette.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://parisbaguette.com/news/",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "blank street coffee": {
+   "brand": "Blank Street",
+   "domains": [
+    "blankstreet.com"
+   ],
+   "cuisines": [],
+   "kind": "coffee",
+   "pages": [
+    {
+     "url": "https://www.blankstreet.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "panera": {
+   "brand": "Panera Bread",
+   "domains": [
+    "panerabread.com"
+   ],
+   "cuisines": [],
+   "kind": "bakery",
+   "pages": [
+    {
+     "url": "https://www.panerabread.com/en-us/home.html",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.panerabread.com/en-us/mypanera/meet-mypanera.html",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.panerabread.com/en-us/press/press-room.html",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "panda express": {
+   "brand": "Panda Express",
+   "domains": [
+    "pandaexpress.com"
+   ],
+   "cuisines": [
+    "chinese"
+   ],
+   "kind": "asian",
+   "pages": [
+    {
+     "url": "https://www.pandaexpress.com/",
+     "kind": "home",
+     "probe": "blocked",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://www.pandaexpress.com/promo",
+     "kind": "deals",
+     "probe": "blocked"
+    }
+   ]
+  },
+  "playa bowls": {
+   "brand": "Playa Bowls",
+   "domains": [
+    "playabowls.com"
+   ],
+   "cuisines": [],
+   "kind": "bowl",
+   "pages": [
+    {
+     "url": "https://www.playabowls.com/policies/current-promotions",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.playabowls.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "cava": {
+   "brand": "Cava",
+   "domains": [
+    "cava.com"
+   ],
+   "cuisines": [
+    "mediterranean"
+   ],
+   "kind": "bowl",
+   "pages": [
+    {
+     "url": "https://cava.com/rewards",
+     "kind": "rewards",
+     "probe": "js"
+    }
+   ]
+  },
+  "chopt": {
+   "brand": "Chopt",
+   "domains": [
+    "choptsalad.com"
+   ],
+   "cuisines": [],
+   "kind": "salad",
+   "pages": [
+    {
+     "url": "https://www.choptsalad.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "ihop": {
+   "brand": "IHOP",
+   "issuers": [
+    "Dine Brands Global"
+   ],
+   "domains": [
+    "ihop.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "breakfast",
+   "pages": [
+    {
+     "url": "https://www.ihop.com/en/deals",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.ihop.com/en/specials/value-menu",
+     "kind": "value",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.ihop.com/en/specials",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.ihop.com/en/news",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "raising canes": {
+   "brand": "Raising Cane's",
+   "domains": [
+    "raisingcanes.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "chicken",
+   "pages": [
+    {
+     "url": "https://www.raisingcanes.com/news",
+     "kind": "news",
+     "probe": "blocked"
+    },
+    {
+     "url": "https://www.raisingcanes.com/newsroom",
+     "kind": "news",
+     "probe": "blocked",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "pizza hut": {
+   "brand": "Pizza Hut",
+   "issuers": [
+    "Yum! Brands"
+   ],
+   "domains": [
+    "pizzahut.com"
+   ],
+   "cuisines": [
+    "pizza"
+   ],
+   "kind": "pizza",
+   "pages": [
+    {
+     "url": "https://www.pizzahut.com/deals",
+     "kind": "deals",
+     "probe": "blocked"
+    },
+    {
+     "url": "https://blog.pizzahut.com/",
+     "kind": "news",
+     "probe": "blocked",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "auntie anne": {
+   "brand": "Auntie Anne's",
+   "issuers": [
+    "GoTo Foods",
+    "Focus Brands"
+   ],
+   "domains": [
+    "auntieannes.com"
+   ],
+   "cuisines": [],
+   "kind": "bakery",
+   "pages": [
+    {
+     "url": "https://www.auntieannes.com/offers",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.auntieannes.com/newsroom",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "checkers": {
+   "brand": "Checkers & Rally's",
+   "aliases": [
+    "Rally's"
+   ],
+   "domains": [
+    "checkersandrallys.com",
+    "checkers.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://checkersandrallys.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "white castle": {
+   "brand": "White Castle",
+   "domains": [
+    "whitecastle.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.whitecastle.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "jersey mikes": {
+   "brand": "Jersey Mike's",
+   "domains": [
+    "jerseymikes.com"
+   ],
+   "cuisines": [],
+   "kind": "sandwich",
+   "pages": [
+    {
+     "url": "https://www.jerseymikes.com/",
+     "kind": "home",
+     "probe": "blocked"
+    },
+    {
+     "url": "https://www.jerseymikes.com/press",
+     "kind": "news",
+     "probe": "blocked",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "krispy kreme": {
+   "brand": "Krispy Kreme",
+   "domains": [
+    "krispykreme.com"
+   ],
+   "cuisines": [],
+   "kind": "donut",
+   "pages": [
+    {
+     "url": "https://www.krispykreme.com/promos",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.krispykreme.com/deals",
+     "kind": "deals",
+     "probe": "ok"
+    }
+   ]
+  },
+  "cinnabon": {
+   "brand": "Cinnabon",
+   "issuers": [
+    "GoTo Foods",
+    "Focus Brands"
+   ],
+   "domains": [
+    "cinnabon.com"
+   ],
+   "cuisines": [],
+   "kind": "bakery",
+   "pages": [
+    {
+     "url": "https://www.cinnabon.com/offers",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.cinnabon.com/newsroom",
+     "kind": "news",
+     "probe": "news"
+    }
+   ]
+  },
+  "potbelly": {
+   "brand": "Potbelly",
+   "domains": [
+    "potbelly.com"
+   ],
+   "cuisines": [],
+   "kind": "sandwich",
+   "pages": [
+    {
+     "url": "https://www.potbelly.com/perks",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.potbelly.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "jimmy john": {
+   "brand": "Jimmy John's",
+   "issuers": [
+    "Inspire Brands"
+   ],
+   "domains": [
+    "jimmyjohns.com"
+   ],
+   "cuisines": [],
+   "kind": "sandwich",
+   "pages": [
+    {
+     "url": "https://www.jimmyjohns.com/deals",
+     "kind": "deals",
+     "probe": "blocked",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://www.jimmyjohns.com/newsroom",
+     "kind": "news",
+     "probe": "js",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "dennys": {
+   "brand": "Denny's",
+   "issuers": [
+    "Denny's Corporation"
+   ],
+   "domains": [
+    "dennys.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "breakfast",
+   "pages": [
+    {
+     "url": "https://www.dennys.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://investor.dennys.com/news/default.aspx",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "little caesars": {
+   "brand": "Little Caesars",
+   "issuers": [
+    "Little Caesar Enterprises"
+   ],
+   "domains": [
+    "littlecaesars.com"
+   ],
+   "cuisines": [
+    "pizza"
+   ],
+   "kind": "pizza",
+   "pages": [
+    {
+     "url": "https://littlecaesars.com/en-us/deals/",
+     "kind": "deals",
+     "probe": "js"
+    },
+    {
+     "url": "https://newsroom.littlecaesars.com/",
+     "kind": "news",
+     "probe": "blocked",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "dairy queen": {
+   "brand": "Dairy Queen",
+   "aliases": [
+    "DQ Grill & Chill",
+    "DQ Grill and Chill"
+   ],
+   "issuers": [
+    "International Dairy Queen"
+   ],
+   "domains": [
+    "dairyqueen.com"
+   ],
+   "cuisines": [],
+   "kind": "dessert",
+   "pages": [
+    {
+     "url": "https://www.dairyqueen.com/en-us/deals/",
+     "kind": "deals",
+     "probe": "blocked"
+    },
+    {
+     "url": "https://www.dairyqueen.com/en-us/company/newsroom/",
+     "kind": "news",
+     "probe": "blocked",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "halal guys": {
+   "brand": "The Halal Guys",
+   "domains": [
+    "thehalalguys.com"
+   ],
+   "cuisines": [
+    "halal",
+    "middle eastern"
+   ],
+   "kind": "halal",
+   "pages": [
+    {
+     "url": "https://thehalalguys.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "luckin coffee": {
+   "brand": "Luckin Coffee",
+   "domains": [
+    "luckincoffee.us"
+   ],
+   "cuisines": [],
+   "kind": "coffee",
+   "pages": [
+    {
+     "url": "https://www.luckincoffee.us/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "smashburger": {
+   "brand": "Smashburger",
+   "domains": [
+    "smashburger.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://smashburger.com/deals",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://smashburger.com/menu/smash-everyday-value",
+     "kind": "value",
+     "probe": "ok"
+    }
+   ]
+  },
+  "sonic": {
+   "brand": "Sonic",
+   "issuers": [
+    "SONIC Drive-In",
+    "Inspire Brands"
+   ],
+   "domains": [
+    "sonicdrivein.com",
+    "inspirebrands.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.sonicdrivein.com/deals/",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.sonicdrivein.com/menu/categories/value/",
+     "kind": "value",
+     "probe": "js",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://stories.inspirebrands.com/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18",
+     "shared": true
+    }
+   ]
+  },
+  "arbys": {
+   "brand": "Arby's",
+   "issuers": [
+    "Inspire Brands"
+   ],
+   "domains": [
+    "arbys.com",
+    "inspirebrands.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "sandwich",
+   "pages": [
+    {
+     "url": "https://www.arbys.com/deals/",
+     "kind": "deals",
+     "probe": "js",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.arbys.com/",
+     "kind": "deals",
+     "note": "2026-12-11 chain-legal: the home page carries the current offers' banners and their legal text"
+    },
+    {
+     "url": "https://stories.inspirebrands.com/",
+     "kind": "news",
+     "shared": true
+    }
+   ]
+  },
+  "jack in the box": {
+   "brand": "Jack in the Box",
+   "issuers": [
+    "Jack in the Box Inc."
+   ],
+   "domains": [
+    "jackinthebox.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.jackinthebox.com/",
+     "kind": "home",
+     "probe": "js",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://investors.jackinthebox.com/news/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "waffle house": {
+   "brand": "Waffle House",
+   "domains": [
+    "wafflehouse.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "breakfast",
+   "pages": [
+    {
+     "url": "https://www.wafflehouse.com/newsroom/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "tropical smoothie cafe": {
+   "brand": "Tropical Smoothie Cafe",
+   "domains": [
+    "tropicalsmoothiecafe.com"
+   ],
+   "cuisines": [],
+   "kind": "juice",
+   "pages": [
+    {
+     "url": "https://www.tropicalsmoothiecafe.com/menu/pair-and-save",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "hardee": {
+   "brand": "Hardee's",
+   "issuers": [
+    "Hardee's Restaurants",
+    "CKE Restaurants"
+   ],
+   "domains": [
+    "hardees.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.hardees.com/menu/meal-deals",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.hardees.com/pressroom",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "carls jr": {
+   "brand": "Carl's Jr.",
+   "issuers": [
+    "CKE Restaurants"
+   ],
+   "domains": [
+    "carlsjr.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.carlsjr.com/pressroom",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "firehouse subs": {
+   "brand": "Firehouse Subs",
+   "issuers": [
+    "Restaurant Brands International"
+   ],
+   "domains": [
+    "firehousesubs.com",
+    "rbi.com"
+   ],
+   "cuisines": [],
+   "kind": "sandwich",
+   "pages": [
+    {
+     "url": "https://www.firehousesubs.com/offers",
+     "kind": "deals",
+     "probe": "js",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.rbi.com/English/news/default.aspx",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18",
+     "shared": true
+    }
+   ]
+  },
+  "smoothie king": {
+   "brand": "Smoothie King",
+   "domains": [
+    "smoothieking.com"
+   ],
+   "cuisines": [],
+   "kind": "juice",
+   "pages": [
+    {
+     "url": "https://www.smoothieking.com/press/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "marco pizza": {
+   "brand": "Marco's Pizza",
+   "issuers": [
+    "Marco's Franchising"
+   ],
+   "domains": [
+    "marcos.com"
+   ],
+   "cuisines": [
+    "pizza"
+   ],
+   "kind": "pizza",
+   "pages": [
+    {
+     "url": "https://www.marcos.com/press-releases",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "whataburger": {
+   "brand": "Whataburger",
+   "domains": [
+    "whataburger.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://stories.whataburger.com/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "dutch bros": {
+   "brand": "Dutch Bros",
+   "domains": [
+    "dutchbros.com"
+   ],
+   "cuisines": [],
+   "kind": "coffee",
+   "pages": [
+    {
+     "url": "https://www.dutchbros.com/news-events/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "crumbl": {
+   "brand": "Crumbl",
+   "domains": [
+    "crumblcookies.com"
+   ],
+   "cuisines": [],
+   "kind": "dessert",
+   "pages": [
+    {
+     "url": "https://crumblcookies.com/press",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "cold stone creamery": {
+   "brand": "Cold Stone Creamery",
+   "domains": [
+    "coldstonecreamery.com"
+   ],
+   "cuisines": [],
+   "kind": "dessert",
+   "pages": [
+    {
+     "url": "https://www.coldstonecreamery.com/menu/limited-time-offers/",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "culver": {
+   "brand": "Culver's",
+   "domains": [
+    "culvers.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.culvers.com/menu/value-baskets",
+     "kind": "value",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    },
+    {
+     "url": "https://www.culvers.com/media/news-release-library",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "papa murphy": {
+   "brand": "Papa Murphy's",
+   "domains": [
+    "papamurphys.com"
+   ],
+   "cuisines": [
+    "pizza"
+   ],
+   "kind": "pizza",
+   "robots": "papamurphys.com robots.txt: `User-agent: *` Disallow: / (audit 2026-11-19); no page is read",
+   "pages": []
+  },
+  "zaxby": {
+   "brand": "Zaxby's",
+   "domains": [
+    "zaxbys.com"
+   ],
+   "cuisines": [
+    "american"
+   ],
+   "kind": "chicken",
+   "pages": [
+    {
+     "url": "https://www.zaxbys.com/",
+     "kind": "home",
+     "probe": "blocked",
+     "probe_at": "2026-11-18"
+    }
+   ]
+  },
+  "casey": {
+   "brand": "Casey's",
+   "issuers": [
+    "Casey's General Stores"
+   ],
+   "domains": [
+    "caseys.com"
+   ],
+   "cuisines": [
+    "pizza"
+   ],
+   "kind": "pizza",
+   "pages": [
+    {
+     "url": "https://blog.caseys.com/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://blog.caseys.com/articles/slice-into-game-day-40-off-pizzas-every-saturday",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://www.caseys.com/",
+     "kind": "home",
+     "probe": "blocked",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "blimpie": {
+   "brand": "Blimpie",
+   "aliases": [
+    "Blimpie America's Sub Shop"
+   ],
+   "issuers": [
+    "Kahala Franchising",
+    "Kahala Brands"
+   ],
+   "domains": [
+    "blimpie.com"
+   ],
+   "cuisines": [
+    "sandwich"
+   ],
+   "kind": "sandwich",
+   "pages": [
+    {
+     "url": "https://www.blimpie.com/menu/mealdeal/",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "church texas chicken": {
+   "brand": "Church's Texas Chicken",
+   "aliases": [
+    "Church's Chicken"
+   ],
+   "domains": [
+    "churchs.com"
+   ],
+   "cuisines": [
+    "chicken"
+   ],
+   "kind": "chicken",
+   "pages": [
+    {
+     "url": "https://www.churchs.com/deals",
+     "kind": "deals",
+     "probe": "js",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://www.churchs.com/news",
+     "kind": "news",
+     "probe": "js",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "el pollo loco": {
+   "brand": "El Pollo Loco",
+   "issuers": [
+    "El Pollo Loco Holdings"
+   ],
+   "domains": [
+    "elpolloloco.com"
+   ],
+   "cuisines": [
+    "chicken",
+    "mexican"
+   ],
+   "kind": "chicken",
+   "pages": [
+    {
+     "url": "https://www.elpolloloco.com/promotions/general-offers",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://investor.elpolloloco.com/news-releases",
+     "kind": "news",
+     "probe": "blocked",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "del taco": {
+   "brand": "Del Taco",
+   "issuers": [
+    "Del Taco"
+   ],
+   "domains": [
+    "deltaco.com"
+   ],
+   "cuisines": [
+    "mexican"
+   ],
+   "kind": "mexican",
+   "pages": [
+    {
+     "url": "https://deltaco.com/specials.html",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://deltaco.com/news.html",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "qdoba": {
+   "brand": "Qdoba",
+   "issuers": [
+    "QDOBA Restaurant Corporation"
+   ],
+   "domains": [
+    "qdoba.com"
+   ],
+   "cuisines": [
+    "mexican"
+   ],
+   "kind": "mexican",
+   "pages": [
+    {
+     "url": "https://www.qdoba.com/",
+     "kind": "home",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "wienerschnitzel": {
+   "brand": "Wienerschnitzel",
+   "issuers": [
+    "Galardi Group"
+   ],
+   "domains": [
+    "wienerschnitzel.com"
+   ],
+   "cuisines": [
+    "hot_dog",
+    "american"
+   ],
+   "kind": "sandwich",
+   "pages": [
+    {
+     "url": "https://www.wienerschnitzel.com/coupons/",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://www.wienerschnitzel.com/",
+     "kind": "home",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "einstein bros bagels": {
+   "brand": "Einstein Bros. Bagels",
+   "issuers": [
+    "Bagel Brands"
+   ],
+   "domains": [
+    "einsteinbros.com"
+   ],
+   "cuisines": [
+    "bagel",
+    "breakfast"
+   ],
+   "kind": "bakery",
+   "pages": [
+    {
+     "url": "https://www.einsteinbros.com/rewards/",
+     "kind": "rewards",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "jamba": {
+   "brand": "Jamba",
+   "issuers": [
+    "GoTo Foods"
+   ],
+   "domains": [
+    "jamba.com"
+   ],
+   "cuisines": [
+    "juice"
+   ],
+   "kind": "juice",
+   "pages": [
+    {
+     "url": "https://www.jamba.com/newsroom",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://www.jamba.com/",
+     "kind": "home",
+     "probe": "js",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "buffalo wild wings": {
+   "brand": "Buffalo Wild Wings",
+   "issuers": [
+    "Inspire Brands",
+    "Buffalo Wild Wings"
+   ],
+   "domains": [
+    "buffalowildwings.com"
+   ],
+   "cuisines": [
+    "chicken",
+    "american"
+   ],
+   "kind": "chicken",
+   "pages": [
+    {
+     "url": "https://www.buffalowildwings.com/happy-hour/",
+     "kind": "happy_hour",
+     "probe": "ok",
+     "probe_at": "2026-11-20"
+    },
+    {
+     "url": "https://www.buffalowildwings.com/bogo-days/",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://www.buffalowildwings.com/promos/",
+     "kind": "deals",
+     "probe": "js",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "chilis": {
+   "brand": "Chili's",
+   "issuers": [
+    "Brinker International"
+   ],
+   "domains": [
+    "chilis.com"
+   ],
+   "cuisines": [
+    "american",
+    "tex-mex"
+   ],
+   "kind": "burger",
+   "pages": [
+    {
+     "url": "https://www.chilis.com/happy-hour",
+     "kind": "happy_hour",
+     "probe": "ok",
+     "probe_at": "2026-11-20"
+    },
+    {
+     "url": "https://www.chilis.com/menu",
+     "kind": "menu",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://www.chilis.com/",
+     "kind": "home",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "sbarro": {
+   "brand": "Sbarro",
+   "issuers": [
+    "Sbarro"
+   ],
+   "domains": [
+    "sbarro.com"
+   ],
+   "cuisines": [
+    "pizza"
+   ],
+   "kind": "pizza",
+   "pages": [
+    {
+     "url": "https://sbarro.com/",
+     "kind": "home",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    },
+    {
+     "url": "https://sbarro.com/in-the-news/",
+     "kind": "news",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "taco palenque": {
+   "brand": "Taco Palenque",
+   "issuers": [
+    "Taco Palenque"
+   ],
+   "domains": [
+    "tacopalenque.com"
+   ],
+   "cuisines": [
+    "mexican"
+   ],
+   "kind": "mexican",
+   "pages": [
+    {
+     "url": "https://tacopalenque.com/",
+     "kind": "home",
+     "probe": "ok",
+     "probe_at": "2026-11-19"
+    }
+   ]
+  },
+  "olive garden": {
+   "brand": "Olive Garden",
+   "issuers": [
+    "Darden Restaurants"
+   ],
+   "domains": [
+    "olivegarden.com"
+   ],
+   "cuisines": [
+    "italian",
+    "pasta"
+   ],
+   "kind": "italian",
+   "pages": [
+    {
+     "url": "https://www.olivegarden.com/specials",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-12-10",
+     "note": "2026-12-10 chain audit: every request (robots.txt too) answers after ~9 s, past the 6 s live-ask cap: read with discover.BRAND_REQ_TIMEOUT_S. robots.txt (User-agent: *) disallows /coupons/ and /specials/print-coupon/ only"
+    }
+   ]
+  }
+ }
+}

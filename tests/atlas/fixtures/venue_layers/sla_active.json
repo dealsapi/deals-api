@@ -1,0 +1,27 @@
+[
+{
+"licensepermitid": "0340-23-1",
+"description": "Restaurant",
+"legalname": "HERON HOLDINGS LLC",
+"dba": "BLUE HERON TAVERN",
+"georeference": {
+"type": "Point",
+"coordinates": [
+-75.0001,
+40.0004
+]
+}
+},
+{
+"licensepermitid": "0340-23-2",
+"description": "Restaurant",
+"legalname": "NOWHERE LLC",
+"georeference": {
+"type": "Point",
+"coordinates": [
+-75.009,
+40.009
+]
+}
+}
+]

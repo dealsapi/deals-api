@@ -1,0 +1,614 @@
+{
+ "doc": "Source registry read by Atlas (atlas/verify.py, atlas/venues.py, atlas/discover.py), first built for the October live lookup (removed 2026-11-17). CONFIG, NOT DEALS: per brand, the official public pages that may be fetched (deals / rewards / newsroom / home), and the brand's own domains (a candidate URL an agent sends is fetched only when its host is one of these, a press wire, or a local venue's own OSM website). No offer text is stored here or anywhere else; pages are read per request and kept in memory for at most 15 minutes. `probe` is what a plain, honest-User-Agent GET returned on 2026-10-27 (scratch probe, not a guarantee): ok = server-rendered text with offers; embedded = offers only inside page JSON (the readers parse it); js = client-rendered, nothing readable without a browser; blocked = 403/timeout to a non-browser client. Local venues are not listed: their own site comes from the OSM `website` tag at request time.",
+ "as_of": "2026-10-27",
+ "press_wires": [
+  "prnewswire.com",
+  "businesswire.com",
+  "globenewswire.com"
+ ],
+ "news_sources_doc": "News sources searched for a candidate's code when it is not on the brand's own pages (dealfinder/livenews.py), for every brand after the brand's own `news` list. Only free, no-signup methods whose robots.txt allows the search URL (checked 2026-10-27): publishers' WordPress search feeds. Not used: Google News RSS (robots.txt disallows /rss), Bing News RSS (results licensed for personal, non-commercial aggregator use only), GDELT DOC API (free but 1 request / 5 s and 10-20 s per query; off the request path). A news verdict is single-source and says so.",
+ "news_sources": [
+  {
+   "name": "Mile High on the Cheap",
+   "search": "https://www.milehighonthecheap.com/?s={q}&feed=rss2"
+  },
+  {
+   "name": "Hip2Save",
+   "search": "https://hip2save.com/?s={q}&feed=rss2"
+  }
+ ],
+ "never_fetch": [
+  "doordash.com",
+  "ubereats.com",
+  "uber.com",
+  "grubhub.com",
+  "seamless.com",
+  "postmates.com",
+  "trycaviar.com",
+  "caviar.com",
+  "instacart.com"
+ ],
+ "brands": {
+  "mcdonalds": {
+   "brand": "McDonald's",
+   "domains": [
+    "mcdonalds.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.mcdonalds.com/us/en-us/deals.html",
+     "kind": "deals",
+     "probe": "blocked"
+    },
+    {
+     "url": "https://www.mcdonalds.com/us/en-us/mymcdonalds.html",
+     "kind": "rewards",
+     "probe": "blocked"
+    }
+   ],
+   "note": "403 to non-browser clients (Akamai). App-only deals; not visible live."
+  },
+  "starbucks": {
+   "brand": "Starbucks",
+   "domains": [
+    "starbucks.com",
+    "about.starbucks.com",
+    "stories.starbucks.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.starbucks.com/rewards",
+     "kind": "rewards",
+     "probe": "embedded"
+    },
+    {
+     "url": "https://www.starbucks.com/terms/rewards",
+     "kind": "terms",
+     "probe": "ok"
+    }
+   ],
+   "note": "Weekly app offers are personalized and not on any public page."
+  },
+  "chick fil a": {
+   "brand": "Chick-fil-A",
+   "domains": [
+    "chick-fil-a.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.chick-fil-a.com/one",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.chick-fil-a.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "taco bell": {
+   "brand": "Taco Bell",
+   "domains": [
+    "tacobell.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.tacobell.com/rewards",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.tacobell.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.tacobell.com/newsroom",
+     "kind": "newsroom",
+     "probe": "ok"
+    }
+   ]
+  },
+  "wendys": {
+   "brand": "Wendy's",
+   "domains": [
+    "wendys.com",
+    "irwendys.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.wendys.com/offers-coupons",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.wendys.com/rewards",
+     "kind": "rewards",
+     "probe": "ok"
+    }
+   ]
+  },
+  "dunkin": {
+   "brand": "Dunkin'",
+   "domains": [
+    "dunkindonuts.com",
+    "news.dunkindonuts.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.dunkindonuts.com/",
+     "kind": "home",
+     "probe": "embedded"
+    },
+    {
+     "url": "https://news.dunkindonuts.com/news",
+     "kind": "newsroom",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.dunkindonuts.com/en/dunkin-rewards/terms",
+     "kind": "terms",
+     "probe": "ok"
+    }
+   ]
+  },
+  "burger king": {
+   "brand": "Burger King",
+   "domains": [
+    "bk.com",
+    "company.bk.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.bk.com/offers",
+     "kind": "deals",
+     "probe": "js"
+    }
+   ],
+   "note": "Client-rendered; offers live in the app. Not visible live without a browser."
+  },
+  "subway": {
+   "brand": "Subway",
+   "domains": [
+    "subway.com",
+    "newsroom.subway.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.subway.com/en-us/deals",
+     "kind": "deals",
+     "probe": "blocked"
+    },
+    {
+     "url": "https://newsroom.subway.com/",
+     "kind": "newsroom",
+     "probe": "ok"
+    }
+   ],
+   "note": "www.subway.com times out for non-browser clients (robots.txt unreachable -> not fetched)."
+  },
+  "chipotle": {
+   "brand": "Chipotle",
+   "domains": [
+    "chipotle.com",
+    "newsroom.chipotle.com",
+    "ir.chipotle.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.chipotle.com/rewards",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.chipotle.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://newsroom.chipotle.com/press-releases",
+     "kind": "newsroom",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.chipotle.com/rewards-terms",
+     "kind": "terms",
+     "probe": "ok"
+    }
+   ]
+  },
+  "dominos": {
+   "brand": "Domino's",
+   "domains": [
+    "dominos.com",
+    "biz.dominos.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.dominos.com/deals",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.dominos.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ],
+   "note": "Store-specific coupons need a store id; national deals are server-rendered."
+  },
+  "sonic": {
+   "brand": "Sonic",
+   "domains": [
+    "sonicdrivein.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.sonicdrivein.com/",
+     "kind": "home",
+     "probe": "embedded"
+    },
+    {
+     "url": "https://www.sonicdrivein.com/rewards/",
+     "kind": "rewards",
+     "probe": "embedded"
+    }
+   ]
+  },
+  "panera": {
+   "brand": "Panera",
+   "domains": [
+    "panerabread.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.panerabread.com/en-us/mypanera/meet-mypanera.html",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.panerabread.com/en-us/home.html",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "pizza hut": {
+   "brand": "Pizza Hut",
+   "domains": [
+    "pizzahut.com",
+    "blog.pizzahut.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.pizzahut.com/deals",
+     "kind": "deals",
+     "probe": "blocked"
+    }
+   ],
+   "note": "Times out for non-browser clients."
+  },
+  "popeyes": {
+   "brand": "Popeyes",
+   "domains": [
+    "popeyes.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.popeyes.com/offers",
+     "kind": "deals",
+     "probe": "js"
+    }
+   ],
+   "note": "Client-rendered offers page."
+  },
+  "jack in the box": {
+   "brand": "Jack in the Box",
+   "domains": [
+    "jackinthebox.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.jackinthebox.com/",
+     "kind": "home",
+     "probe": "embedded"
+    }
+   ]
+  },
+  "panda express": {
+   "brand": "Panda Express",
+   "domains": [
+    "pandaexpress.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.pandaexpress.com/rewards",
+     "kind": "rewards",
+     "probe": "blocked"
+    }
+   ],
+   "note": "403 to non-browser clients."
+  },
+  "arbys": {
+   "brand": "Arby's",
+   "domains": [
+    "arbys.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.arbys.com/rewards/",
+     "kind": "rewards",
+     "probe": "embedded"
+    },
+    {
+     "url": "https://www.arbys.com/",
+     "kind": "home",
+     "probe": "embedded"
+    }
+   ]
+  },
+  "kfc": {
+   "brand": "KFC",
+   "domains": [
+    "kfc.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.kfc.com/deals",
+     "kind": "deals",
+     "probe": "blocked"
+    }
+   ],
+   "note": "Times out for non-browser clients."
+  },
+  "dairy queen": {
+   "brand": "Dairy Queen",
+   "domains": [
+    "dairyqueen.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.dairyqueen.com/en-us/deals/",
+     "kind": "deals",
+     "probe": "blocked"
+    }
+   ],
+   "note": "403 to non-browser clients; DQ deals are app-only and vary by store."
+  },
+  "raising canes": {
+   "brand": "Raising Cane's",
+   "domains": [
+    "raisingcanes.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.raisingcanes.com/caniac-club",
+     "kind": "rewards",
+     "probe": "blocked"
+    },
+    {
+     "url": "https://www.raisingcanes.com/news",
+     "kind": "newsroom",
+     "probe": "ok"
+    }
+   ]
+  },
+  "wingstop": {
+   "brand": "Wingstop",
+   "domains": [
+    "wingstop.com",
+    "ir.wingstop.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.wingstop.com/deals",
+     "kind": "deals",
+     "probe": "js"
+    }
+   ],
+   "note": "Client-rendered."
+  },
+  "shake shack": {
+   "brand": "Shake Shack",
+   "domains": [
+    "shakeshack.com",
+    "investor.shakeshack.com"
+   ],
+   "sources": [
+    {
+     "url": "https://shakeshack.com/app",
+     "kind": "app",
+     "probe": "ok"
+    },
+    {
+     "url": "https://shakeshack.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "five guys": {
+   "brand": "Five Guys",
+   "domains": [
+    "fiveguys.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.fiveguys.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ],
+   "note": "No discount programme; the page is read only to confirm that."
+  },
+  "jersey mikes": {
+   "brand": "Jersey Mike's",
+   "domains": [
+    "jerseymikes.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.jerseymikes.com/",
+     "kind": "home",
+     "probe": "embedded"
+    },
+    {
+     "url": "https://www.jerseymikes.com/rewards",
+     "kind": "rewards",
+     "probe": "js"
+    }
+   ]
+  },
+  "papa johns": {
+   "brand": "Papa John's",
+   "domains": [
+    "papajohns.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.papajohns.com/specials",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.papajohns.com/papa-rewards/",
+     "kind": "rewards",
+     "probe": "ok"
+    }
+   ]
+  },
+  "little caesars": {
+   "brand": "Little Caesars",
+   "domains": [
+    "littlecaesars.com"
+   ],
+   "sources": [
+    {
+     "url": "https://littlecaesars.com/en-us/deals/",
+     "kind": "deals",
+     "probe": "js"
+    }
+   ],
+   "note": "Client-rendered."
+  },
+  "culver": {
+   "brand": "Culver's",
+   "domains": [
+    "culvers.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.culvers.com/",
+     "kind": "home",
+     "probe": "embedded"
+    },
+    {
+     "url": "https://www.culvers.com/rewards",
+     "kind": "rewards",
+     "probe": "embedded"
+    }
+   ]
+  },
+  "whataburger": {
+   "brand": "Whataburger",
+   "domains": [
+    "whataburger.com"
+   ],
+   "sources": [
+    {
+     "url": "https://whataburger.com/deals",
+     "kind": "deals",
+     "probe": "js"
+    }
+   ],
+   "note": "Client-rendered."
+  },
+  "sweetgreen": {
+   "brand": "Sweetgreen",
+   "domains": [
+    "sweetgreen.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.sweetgreen.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.sweetgreen.com/sweet-rewards",
+     "kind": "rewards",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.sweetgreen.com/sg-rewards-faq",
+     "kind": "terms",
+     "probe": "ok"
+    }
+   ]
+  },
+  "cava": {
+   "brand": "Cava",
+   "domains": [
+    "cava.com",
+    "investor.cava.com"
+   ],
+   "sources": [
+    {
+     "url": "https://cava.com/rewards",
+     "kind": "rewards",
+     "probe": "embedded"
+    },
+    {
+     "url": "https://cava.com/",
+     "kind": "home",
+     "probe": "embedded"
+    }
+   ]
+  },
+  "smashburger": {
+   "brand": "Smashburger",
+   "domains": [
+    "smashburger.com"
+   ],
+   "sources": [
+    {
+     "url": "https://smashburger.com/deals",
+     "kind": "deals",
+     "probe": "ok"
+    },
+    {
+     "url": "https://smashburger.com/",
+     "kind": "home",
+     "probe": "ok"
+    }
+   ]
+  },
+  "carls jr": {
+   "brand": "Carl's Jr.",
+   "domains": [
+    "carlsjr.com"
+   ],
+   "sources": [
+    {
+     "url": "https://www.carlsjr.com/",
+     "kind": "home",
+     "probe": "ok"
+    },
+    {
+     "url": "https://www.carlsjr.com/myrewards",
+     "kind": "rewards",
+     "probe": "ok"
+    }
+   ]
+  },
+  "in n out": {
+   "brand": "In-N-Out Burger",
+   "domains": [
+    "in-n-out.com"
+   ],
+   "sources": [],
+   "note": "No discounts by policy; nothing to fetch."
+  }
+ }
+}

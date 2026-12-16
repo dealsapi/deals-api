@@ -1,0 +1,24 @@
+[project]
+name = "dealfinder"
+version = "0.1.0"
+description = "Atlas: food and drink deals near a place, for AI agents and people"
+requires-python = ">=3.12"
+license = "AGPL-3.0-only"
+# httpx2 and cryptography come with mcp today; listed because the code imports them directly (livefetch.py,
+# webbotauth.py)
+dependencies = ["mcp>=2", "anthropic>=1", "tzfpy>=2.1", "duckdb==2.0.1", "h3==4.5.1", "sqlglot==30.38.0",
+                "httpx2", "cryptography"]
+
+[project.optional-dependencies]
+# (2026-12-10, atlas/render.py) headless render of thin deal pages; then `playwright install chromium-headless-shell`
+render = ["playwright==1.61.0"]
+# the monthly OSM extract build (atlas/osm_extract.py runs it in its own side venv) and the Overture places layer
+osm = ["osmium"]
+overture = ["overturemaps", "pyarrow"]
+
+[project.scripts]
+dealfinder = "dealfinder.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

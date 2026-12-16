@@ -1,0 +1,8 @@
+{
+  "name": "deals-api-local",
+  "owner": {"name": "Creosote LLC"},
+  "description": "Local marketplace for the Atlas deal finder plugin (this repo).",
+  "plugins": [
+    {"name": "dealfinder", "source": "./dealfinder", "description": "Food and drink deals near any place, from your own Atlas server."}
+  ]
+}

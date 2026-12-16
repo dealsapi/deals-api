@@ -1,0 +1,445 @@
+"""Offline tests for the national onboarding loop and the coverage report (dealfinder/atlas/national.py).
+
+No network: Census places, the OSM extract and the Foursquare extract are tiny files written here; the onboarding
+itself (onboard.run_parallel) and the backup are replaced by fakes.
+
+    .venv/bin/python tests/atlas/test_national.py
+"""
+import _nomodel  # noqa: F401  (review of #81) first: no test reaches a model (tests/atlas/_nomodel.py)
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+TMP = Path(tempfile.mkdtemp(prefix="atlas_national_"))
+os.environ["DEALFINDER_ATLAS_DB"] = str(TMP / "atlas0.db")
+os.environ["ATLAS_REST_FILE"] = str(TMP / "rests.json")
+os.environ["ATLAS_VENUE_LAYERS"] = "0"
+os.environ["ATLAS_MORNING_LOCK"] = str(TMP / ".morning.lock")
+os.environ["ATLAS_OSM_EXTRACT"] = str(TMP / "extract.sqlite")
+os.environ["ATLAS_NATIONAL_QUEUE"] = str(TMP / "queue.json")
+os.environ.pop("DEALFINDER_PUBLIC", None)
+sys.path.insert(0, str(ROOT))
+
+from dealfinder.atlas import fsq, national as N, onboard as O, store, venues as V  # noqa: E402
+
+fsq.FSQ_DIR = TMP / "fsq"
+N.QUIET = ""                    # no quiet window unless a test sets one (the suite may run at any hour)
+N.BIG_CITIES = TMP / "no-big-cities.json"   # the 100k+ order only where a test sets its own list
+REL = "2026-11-17"
+
+
+def square(s, w, n, e):
+    return [[(w, s), (e, s), (e, n), (w, n), (w, s)]]
+
+
+# two towns: Bigtown (more venues) and Smallville; a few venues outside both
+PLACES = [({"GEOID": "0600001", "NAME": "Smallville", "STUSPS": "CA", "NAMELSAD": "Smallville city"},
+           square(32.70, -117.20, 32.73, -117.17)),
+          ({"GEOID": "0600002", "NAME": "Bigtown", "STUSPS": "CA", "NAMELSAD": "Bigtown city"},
+           square(32.80, -117.20, 32.85, -117.15))]
+O.census_records = lambda fetch=True, path=None: PLACES
+
+
+def osm_extract():
+    els = [("node", 1, 32.71, -117.19, {"amenity": "bar", "name": "Small Bar", "website": "https://smallbar.com"}),
+           ("node", 2, 32.81, -117.19, {"amenity": "bar", "name": "Big Bar A", "website": "https://bigbara.com"}),
+           ("node", 3, 32.82, -117.18, {"amenity": "restaurant", "name": "Big Grill", "website": "https://bg.com"}),
+           ("node", 4, 32.83, -117.17, {"amenity": "cafe", "name": "Big Cafe"}),
+           ("node", 5, 32.84, -117.16, {"amenity": "pub", "name": "Big Pub", "website": "https://bigpub.com"}),
+           ("node", 6, 32.84, -117.16, {"place": "suburb", "name": "Uptown"})]
+    # six venues in open country, one block (layers.region_of)
+    els += [("node", 10 + i, 33.501 + i * 0.001, -116.501, {"amenity": "restaurant", "name": f"Rural {i}"})
+            for i in range(6)]
+    els += [("node", 30, 34.501, -115.501, {"amenity": "restaurant", "name": "Lonely Diner"})]   # 1 venue: no block
+    V.write_extract(os.environ["ATLAS_OSM_EXTRACT"], els, [[(-118.0, 32.0), (-115.0, 32.0), (-115.0, 35.0),
+                                                            (-118.0, 35.0)]], source="test", osm_date=store.now_iso())
+
+
+def fsq_extract(rows):
+    p = fsq.extract_path(REL)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.unlink(missing_ok=True)
+    c = sqlite3.connect(p)
+    c.execute("CREATE TABLE place (id TEXT PRIMARY KEY, name TEXT, lat REAL, lon REAL, tile TEXT, amenity TEXT, "
+              "cats TEXT, addr TEXT, phone TEXT, website TEXT, socials TEXT, refreshed TEXT, created TEXT)")
+    c.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+    for i, (lat, lon, web) in enumerate(rows):
+        c.execute("INSERT INTO place VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (f"f{i}", f"F {i}", lat, lon, V.tile_of(lat, lon), "bar", "[]", "", None, web, None, "2026-10-01",
+                   "2020-01-01"))
+    c.commit()
+    c.close()
+    fsq._EXTRACT_CON.clear()
+
+
+def test_queue_orders_by_expected_sites_and_adds_uncovered_blocks():
+    osm_extract()
+    # Smallville has many Foursquare websites: it goes first on the larger of the two sources' counts
+    fsq_extract([(32.71 + i * 0.001, -117.19, f"https://s{i}.com") for i in range(5)] + [(32.82, -117.18, None)])
+    q = N.build_queue(log=lambda *_: None)
+    keys = [c["key"] for c in q["queue"]]
+    assert keys[:2] == ["census:0600001", "census:0600002"], keys
+    small, big = q["queue"][0], q["queue"][1]
+    assert small["osm"] == 1 and small["fsq_site"] == 5 and small["sites_est"] == 5, small
+    assert big["osm"] == 4 and big["osm_site"] == 3 and big["sites_est"] == 3, big
+    blocks = [c for c in q["queue"] if c["kind"] == "block"]
+    assert len(blocks) == 1 and blocks[0]["osm"] == 6, blocks          # the lonely diner's block is under the floor
+    assert O.resolve(blocks[0]["spec"]).key == blocks[0]["key"]          # its spec resolves to the queue's key
+    assert q["points"] == {"osm": 12, "fsq": 6}
+    assert json.loads(Path(os.environ["ATLAS_NATIONAL_QUEUE"]).read_text())["areas"] == q["areas"]
+
+
+def test_census_geoid_spec_resolves():
+    a = O.resolve("census:0600002")
+    assert a.key == "census:0600002" and a.name == "Bigtown, CA" and a.contains(32.82, -117.18)
+    try:
+        O.resolve("census:0699999")
+        raise AssertionError("an unknown GEOID resolved")
+    except ValueError:
+        pass
+
+
+def test_throughput_merges_overlapping_runs():
+    d = TMP / "reports"
+    d.mkdir(exist_ok=True)
+
+    def rep(name, a, b, sites, req):
+        (d / f"onboard-{name}.md").write_text(f"- Run: {a} -> {b}, wall 1 s; status **complete**\n"
+                                              f"- This run: {sites} sites read (verdicts {{}}), requests {req}; x\n")
+    rep("a", "2026-12-05T08:00:00+00:00", "2026-12-05T09:00:00+00:00", 3000, 20000)
+    rep("b", "2026-12-05T08:30:00+00:00", "2026-12-05T10:00:00+00:00", 3000, 16000)   # overlaps a: one batch
+    rep("c", "2026-12-06T08:00:00+00:00", "2026-12-06T08:30:00+00:00", 1000, 3600)
+    t = N.throughput(d)
+    assert [b["areas"] for b in t["batches"]] == [2, 1], t
+    assert t["batches"][0]["sites_per_h"] == 3000 and t["batches"][1]["sites_per_h"] == 2000, t
+    assert t["batches"][0]["requests_per_s"] == 5.0
+
+
+def fresh_db():
+    store.DB = TMP / f"atlas-{datetime.now().timestamp()}.db"
+    return store.connect()
+
+
+def add_venue(con, vid, lat, lon, website=None, amenity="bar", brand_key=None, source="osm"):
+    row = {"venue_id": vid, "name": vid, "norm_name": vid, "brand_key": brand_key, "amenity": amenity,
+           "cuisine": None, "lat": lat, "lon": lon, "cell": store.cell_of(lat, lon), "website": website,
+           "opening_hours": None, "addr": "", "source": source, "fetched_at": store.now_iso()}
+    con.execute(V._INSERT, [row[c] for c in V._COLS])
+
+
+def test_coverage_national_and_per_area():
+    from dealfinder.atlas import watch
+    con = fresh_db()
+    add_venue(con, "node/1", 32.71, -117.19, "https://smallbar.com")               # Smallville: screened, deals
+    add_venue(con, "node/2", 32.715, -117.19, "https://smallgrill.com")            # Smallville: not screened
+    add_venue(con, "node/3", 32.72, -117.18)                                       # Smallville: no site
+    add_venue(con, "fsq/x", 32.81, -117.19, "https://bigbara.com", source="fsq")   # outside every onboarded area
+    add_venue(con, "node/9", 32.72, -117.185, None, amenity="school")              # not food: never counted
+    watch.save(con, "https://smallbar.com/", "venue", "node/1", "new",
+               {"checked_at": store.now_iso(), "status": 200}, None)
+    now = datetime.now(timezone.utc)
+    for i, age in enumerate((0.5, 3.0)):
+        con.execute("INSERT INTO deals (deal_id, scope, venue_id, title, trust, status, last_checked) VALUES "
+                    "(?,?,?,?,?,?,?)", (f"d{i}", "venue", "node/1", "t", "stated", "active",
+                                        (now - timedelta(days=age)).isoformat()))
+    a = O.resolve("census:0600001")
+    con.execute("INSERT INTO onboarded_area (area_key, name, status, tiles) VALUES (?,?,?,?)",
+                (a.key, a.name, "partial", json.dumps(a.tiles())))
+    con.commit()
+    c = N.coverage(con, now=now, queue={"venues_est": 40, "sites_est": 20})
+    n = c["national"]
+    assert n["venues"] == 4 and n["with_site"] == 3 and n["independent_with_site"] == 3 and n["screened"] == 1, n
+    assert n["with_deals"] == 1 and n["deals_read_1d_pct"] == 100.0 and n["map_pct_of_us"] == 10.0, n
+    assert n["by_source"] == {"fsq": 1, "osm": 3}
+    (row,) = c["areas"]
+    assert row["venues"] == 3 and row["independent_with_site"] == 2 and row["screened"] == 1 and \
+        row["screened_pct"] == 50.0 and row["with_deals"] == 1, row
+    line = N.status_line(c)
+    assert "4 venues on the map of ~40 US (10.0%)" in line and "1 of 3 independent sites screened" in line, line
+    p = N.write_coverage(con, out_dir=TMP / "cov")
+    assert Path(p).exists() and "Smallville, CA" in Path(p).read_text()
+
+
+def test_run_batches_skips_complete_and_stops_when_busy():
+    con = fresh_db()
+    q = {"built_at": store.now_iso(), "venues_est": 0, "sites_est": 0, "areas": 5, "queue": [
+        {"spec": f"census:06000{i}0", "key": f"census:06000{i}0", "name": f"T{i}", "venues_est": 10 - i,
+         "sites_est": 5} for i in range(5)]}
+    Path(os.environ["ATLAS_NATIONAL_QUEUE"]).write_text(json.dumps(q))
+    con.execute("INSERT INTO onboarded_area (area_key, name, status) VALUES ('census:0600010', 'T1', 'complete')")
+    con.commit()
+    calls, backups = [], []
+    real_rp, real_busy = O.run_parallel, O.morning_busy
+    from dealfinder.atlas import jobs
+    real_backup = jobs.backup_db
+
+    def fake_rp(specs, parallel=2, log=None, **kw):
+        calls.append((list(specs), parallel, kw.get("lanes")))
+        for s in specs:
+            con.execute("INSERT OR REPLACE INTO onboarded_area (area_key, name, status) VALUES (?,?,?)",
+                        (s, s, "complete"))
+        con.commit()
+        return {"areas": {s: {"status": "complete", "sites_read": 10} for s in specs}, "sites_read": 10 * len(specs)}
+    try:
+        O.run_parallel, jobs.backup_db = fake_rp, (lambda *a, **k: backups.append(1) or "b.db")
+        O.morning_busy = lambda con=None: None
+        r = N.run(parallel=3, lanes=4, batch=2, log=lambda *_: None, report=False)
+        assert r["stopped"] == "queue done", r
+        assert [c[0] for c in calls] == [["census:0600000", "census:0600020"], ["census:0600030", "census:0600040"]]
+        assert calls[0][1:] == (3, 4) and backups == [1] and r["sites_read"] == 40
+        assert json.loads(con.execute("SELECT v FROM meta WHERE k='national:last_run'").fetchone()[0])["areas"] == 4
+        # max_areas bounds a run; a held lock ends it before any backup or write
+        con.execute("DELETE FROM onboarded_area")
+        con.commit()
+        calls.clear()
+        r = N.run(batch=4, max_areas=3, log=lambda *_: None, report=False)
+        assert r["stopped"] == "max_areas" and len(calls[0][0]) == 3, (r, calls)
+        O.morning_busy = lambda con=None: "the morning job (or an onboarding) is running"
+        backups.clear()
+        r = N.run(log=lambda *_: None, report=False)
+        assert r["stopped"].startswith("busy") and backups == [], r
+    finally:
+        O.run_parallel, O.morning_busy, jobs.backup_db = real_rp, real_busy, real_backup
+
+
+def _queue(n=3):
+    q = {"built_at": store.now_iso(), "venues_est": 0, "sites_est": 0, "areas": n, "queue": [
+        {"spec": f"census:07000{i}0", "key": f"census:07000{i}0", "name": f"Q{i}", "venues_est": 10, "sites_est": 5}
+        for i in range(n)]}
+    Path(os.environ["ATLAS_NATIONAL_QUEUE"]).write_text(json.dumps(q))
+
+
+def test_loop_yields_quiet_window_morning_wait_hold_and_default_hours():
+    from dealfinder.atlas import jobs
+    con = fresh_db()
+    _queue()
+    calls, backups = [], []
+    real = (O.run_parallel, O.morning_busy, jobs.backup_db)
+
+    def fake_rp(specs, parallel=2, log=None, **kw):
+        calls.append((list(specs), kw.get("stop_at")))
+        # the first area is cut short by the stop time once: it resumes in the next batch
+        got = {s: {"status": "complete", "sites_read": 1} for s in specs}
+        if len(calls) == 1:
+            got[specs[0]] = {"status": "partial", "stopped": "wall", "sites_read": 1}
+        for s, g in got.items():
+            con.execute("INSERT OR REPLACE INTO onboarded_area (area_key, name, status) VALUES (?,?,?)", (s, s, g["status"]))
+        con.commit()
+        return {"areas": got, "sites_read": len(specs), "stopped": "wall" if len(calls) == 1 else None}
+    try:
+        O.run_parallel, O.morning_busy = fake_rp, (lambda con=None: None)
+        jobs.backup_db = lambda *a, **k: backups.append(1) or "b.db"
+        noon = lambda: datetime(2026, 12, 15, 12, 0)
+        # inside the quiet window: nothing starts, no backup
+        r = N.run(log=lambda *_: None, report=False, now=lambda: datetime(2026, 12, 15, 3, 0), quiet="02:30-06:00")
+        assert r["stopped"].startswith("quiet window") and not calls and not backups, r
+        # the morning script waits for the lock: nothing starts
+        want = O.LOCK.with_name(O.LOCK.name + ".want")
+        want.write_text("1")
+        r = N.run(log=lambda *_: None, report=False, now=noon)
+        assert r["stopped"] == "the morning job is waiting for the lock" and not calls, r
+        want.unlink()
+        # one batch = --parallel areas, each batch's stop time at most hold_min ahead; a wall-cut area resumes
+        r = N.run(parallel=2, log=lambda *_: None, report=False, now=noon, hold_min=30)
+        assert r["hours"] == N.DEFAULT_HOURS and r["stopped"] == "queue done", r
+        assert [c[0] for c in calls] == [["census:0700000", "census:0700010"], ["census:0700000", "census:0700020"]], calls
+        assert calls[0][1] == "12:30", calls                          # noon + 30 min hold
+        # the stop time stays before the quiet window
+        calls.clear()
+        con.execute("DELETE FROM onboarded_area")
+        con.commit()
+        N.run(parallel=3, log=lambda *_: None, report=False, now=lambda: datetime(2026, 12, 15, 2, 20),
+              quiet="02:30-06:00", hold_min=30)
+        assert calls[0][1] == "02:30", calls
+        # a restart the same day takes no second backup
+        assert len(backups) == 1, backups
+    finally:
+        O.run_parallel, O.morning_busy, jobs.backup_db = real
+
+
+def test_quiet_window_parsing():
+    assert N.in_quiet(datetime(2026, 1, 1, 23, 30), "23:00-01:00") and N.in_quiet(datetime(2026, 1, 1, 0, 30), "23:00-01:00")
+    assert not N.in_quiet(datetime(2026, 1, 1, 12, 0), "23:00-01:00") and not N.in_quiet(datetime(2026, 1, 1, 3), "off")
+    assert N.minutes_to_quiet(datetime(2026, 1, 1, 2, 0), "02:30-06:00") == 30
+
+
+def test_shell_loop_backs_off_and_stops_after_max_restarts():
+    import subprocess
+    fake = TMP / "fakepy.sh"
+    fake.write_text("#!/bin/sh\necho run >> \"$ATLAS_LOG_DIR/runs.txt\"\nexit 1\n")
+    fake.chmod(0o755)
+    logs = TMP / "nlogs"
+    env = {**os.environ, "ATLAS_PYTHON": str(fake), "ATLAS_LOG_DIR": str(logs), "ATLAS_NATIONAL_LOOP": "1",
+           "ATLAS_NATIONAL_BACKOFF_S": "0", "ATLAS_NATIONAL_MAX_RESTARTS": "3", "ATLAS_WEB_BOT_AUTH": "0",
+           "ATLAS_NATIONAL_MORNING_PATTERN": "no-such-process-name-xyz"}
+    rc = subprocess.run(["/bin/zsh", str(ROOT / "ops" / "atlas-national.sh")], env=env, timeout=60).returncode
+    assert rc == 1
+    log = (logs / "national.log").read_text()
+    assert (logs / "runs.txt").read_text().count("run") == 3, log
+    assert "failed run 1 of 3: retrying in 0s" in log and "3 failed runs in a row: the loop stops" in log, log
+
+
+def test_big_cities_first_by_population_then_the_rest():
+    big = [{"geoid": "0600002", "name": "Bigtown", "state": "CA", "pop2024": 250000},
+           {"geoid": "0600001", "name": "Smallville", "state": "CA", "pop2024": 120000},
+           {"geoid": "4009050", "name": "Broken Arrow", "state": "OK", "pop2024": 122756}]
+    rows = [{"spec": "census:0699999", "key": "census:0699999", "name": "Dense Town", "kind": "place", "venues_est": 900,
+             "sites_est": 500},
+            {"spec": "census:0600001", "key": "census:0600001", "name": "Smallville", "kind": "place", "venues_est": 50,
+             "sites_est": 20},
+            {"spec": "census:0600002", "key": "census:0600002", "name": "Bigtown", "kind": "place", "venues_est": 10,
+             "sites_est": 5}]
+    out = N.order(rows, big)
+    # population order; Broken Arrow, which the counts never saw, still gets a row; then the rest as they were
+    assert [c["key"] for c in out] == ["census:0600002", "census:4009050", "census:0600001", "census:0699999"], out
+    assert out[0]["pop2024"] == 250000 and "pop2024" not in out[3]
+    # an old queue file is read in the new order
+    path = TMP / "big-queue.json"
+    path.write_text(json.dumps({"built_at": store.now_iso(), "venues_est": 0, "sites_est": 0, "areas": 3, "queue": rows}))
+    seed = TMP / "big.json"
+    seed.write_text(json.dumps({"places": big}))
+    was = N.BIG_CITIES
+    try:
+        N.BIG_CITIES = seed
+        q = N.load_queue(path)
+        assert [c["key"] for c in q["queue"]][:3] == ["census:0600002", "census:4009050", "census:0600001"]
+        assert q["areas"] == 4
+        con = fresh_db()
+        con.execute("INSERT INTO onboarded_area (area_key, name, status) VALUES ('census:0600002', 'Bigtown', 'complete')")
+        con.execute("INSERT INTO onboarded_area (area_key, name, status, sites, screened) VALUES "
+                    "('census:0600001', 'S', 'partial', 100, 60)")
+        con.commit()
+        b = N.big_status(con)
+        assert b == {"total": 3, "complete": 1, "started": 1, "not_started": 1, "next": "Broken Arrow, OK"}, b
+        c = N.coverage(con, queue={"venues_est": 10, "sites_est": 5})
+        assert "100k+ cities onboarded: 1/3 (1 started)" in N.status_line(c), N.status_line(c)
+    finally:
+        N.BIG_CITIES = was
+
+
+def test_a_nearly_screened_area_counts_and_rests_then_is_taken_again():
+    con = fresh_db()
+    now = datetime.now(timezone.utc)
+    rows = [("census:1", "partial", 100, 98, now.isoformat()), ("census:2", "partial", 100, 98,
+             (now - timedelta(days=9)).isoformat()), ("census:3", "partial", 100, 60, now.isoformat()),
+            ("census:4", "complete", 10, 10, None)]
+    for k, st, si, sc, last in rows:
+        con.execute("INSERT INTO onboarded_area (area_key, name, status, sites, screened, last_run_at) VALUES "
+                    "(?,?,?,?,?,?)", (k, k, st, si, sc, last))
+    con.commit()
+    assert N.done_areas(con, now) == {"census:1", "census:4"}          # 2: leftovers retried after RETRY_D days
+    assert N.onboarded(con) == {"census:1", "census:2", "census:4"}
+
+
+def test_maintenance_once_the_first_pass_is_done_within_a_daily_budget():
+    con = fresh_db()
+    q = {"built_at": store.now_iso(), "venues_est": 0, "sites_est": 0, "areas": 2, "queue": [
+        {"spec": "census:0800010", "key": "census:0800010", "name": "M1", "venues_est": 10, "sites_est": 5},
+        {"spec": "census:0800020", "key": "census:0800020", "name": "M2", "venues_est": 10, "sites_est": 5}]}
+    Path(os.environ["ATLAS_NATIONAL_QUEUE"]).write_text(json.dumps(q))
+    old = "2026-12-01T00:00:00+00:00"
+    for k in ("census:0800010", "census:0800020"):
+        con.execute("INSERT INTO onboarded_area (area_key, name, status, tiles, last_run_at, sites, screened) VALUES "
+                    "(?,?,?,?,?,?,?)", (k, k, "complete", json.dumps([f"t-{k}"]), old, 10, 10))
+    # M2's tile was re-loaded since its last run (a new extract): its new venues are due
+    con.execute("INSERT INTO venue_tiles VALUES (?,?,?,?,?)", ("t-census:0800020", "2026-12-10T00:00:00+00:00", 5,
+                                                              "ok", None))
+    con.execute("INSERT INTO venue_tiles VALUES (?,?,?,?,?)", ("t-census:0800010", "2026-11-01T00:00:00+00:00", 5,
+                                                              "ok", None))
+    con.commit()
+    assert N.first_pass_done(con, q)
+    assert [c["key"] for c in N.refreshed_areas(con, q)] == ["census:0800020"]
+    jobs_run, rp = [], []
+    real = (N._job, O.run_parallel, O.morning_busy)
+    from dealfinder.atlas import jobs
+    real_b = jobs.backup_db
+    clock = [0.0]
+    real_mono = N.time.monotonic
+
+    def fake_job(args, wall, log=None):
+        jobs_run.append((args[0], wall))
+        clock[0] += wall               # each step uses its whole wall
+        return {"rc": 0}
+
+    def fake_rp(specs, parallel=2, log=None, **kw):
+        rp.append(list(specs))
+        clock[0] += 600
+        return {"areas": {s: {"status": "complete"} for s in specs}, "sites_read": 7}
+    try:
+        N._job, O.run_parallel, O.morning_busy = fake_job, fake_rp, (lambda con=None: None)
+        jobs.backup_db = lambda *a, **k: "b.db"
+        N.time.monotonic = lambda: real_mono() + clock[0]
+        r = N.run(log=lambda *_: None, report=False, maint_hours=3, now=lambda: datetime(2026, 12, 15, 12, 0))
+        assert r["mode"] == "maintenance" and r["stopped"] == "maintenance done today", r
+        assert [j[0] for j in jobs_run] == ["rescreen", "find-sites"], jobs_run
+        assert round(jobs_run[0][1]) == 4860 and round(jobs_run[1][1]) == 2160, jobs_run
+        assert rp == [["census:0800020"]]
+        assert 2.0 < r["used_today_h"] <= 3.0, r
+        # the same day again: every step is done, nothing runs, the run ends at once
+        jobs_run.clear()
+        rp.clear()
+        r = N.run(log=lambda *_: None, report=False, maint_hours=3, now=lambda: datetime(2026, 12, 15, 19, 0))
+        assert jobs_run == [] and rp == [] and r["stopped"].startswith("maintenance"), r
+        # a smaller budget is a cap: the second step gets only what is left
+        day = N._day()
+        con.execute("DELETE FROM meta WHERE k=?", (f"national:maint:{day}",))
+        con.commit()
+        r = N.run(log=lambda *_: None, report=False, maint_hours=1, now=lambda: datetime(2026, 12, 15, 12, 0))
+        assert round(jobs_run[0][1]) == 1620 and r["used_today_h"] <= 1.0 and r["stopped"].startswith("maintenance"), r
+        # first pass not done: the normal loop, no maintenance
+        con.execute("UPDATE onboarded_area SET status='partial', screened=1 WHERE area_key='census:0800020'")
+        con.commit()
+        assert not N.first_pass_done(con, q)
+    finally:
+        N._job, O.run_parallel, O.morning_busy = real
+        jobs.backup_db = real_b
+        N.time.monotonic = real_mono
+
+
+def test_the_committed_seed_is_the_census_100k_list():
+    b = json.loads((ROOT / "data" / "seed" / "place_pop_100k.json").read_text())
+    ps = b["places"]
+    assert len(ps) == 342 and all(p["pop2024"] >= 100_000 for p in ps)
+    assert ps[0]["name"] == "New York" and [p["pop2024"] for p in ps] == sorted((p["pop2024"] for p in ps), reverse=True)
+    names = {(p["name"], p["state"]) for p in ps}
+    assert ("Ontario", "CA") in names and ("Broken Arrow", "OK") in names
+    assert b["source"].startswith("https://www2.census.gov/programs-surveys/popest/")
+
+
+def test_plan_counts_what_is_left():
+    con = fresh_db()
+    q = {"built_at": store.now_iso(), "venues_est": 30, "sites_est": 30, "areas": 2, "queue": [
+        {"spec": "census:0600001", "key": "census:0600001", "name": "A", "venues_est": 20, "sites_est": 20},
+        {"spec": "census:0600002", "key": "census:0600002", "name": "B", "venues_est": 10, "sites_est": 10}]}
+    con.execute("INSERT INTO onboarded_area (area_key, name, status) VALUES ('census:0600001', 'A', 'complete')")
+    con.commit()
+    p = N.plan(con, queue=q, sites_per_h=5)
+    assert p["areas_left"] == 1 and p["sites_left_est"] == 10 and p["hours_left"] == 2.0, p
+    con.execute("INSERT INTO onboarded_area (area_key, name, status, sites, screened) VALUES "
+                "('census:0600002', 'B', 'partial', 3, 1)")
+    con.execute("UPDATE onboarded_area SET sites=5 WHERE area_key='census:0600001'")
+    con.commit()
+    p = N.plan(con, queue=q, sites_per_h=5)
+    # ratio (5 + 3) / (20 + 10); B: 10 x 0.267 = 3 expected, 1 already screened
+    assert p["screen_ratio"] == 0.267 and p["sites_to_screen_est"] == 2 and p["hours_left"] == 0.4, p
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in list(globals().items()) if k.startswith("test_") and callable(v)]
+    failed = 0
+    for t in tests:
+        try:
+            t()
+            print(f"ok   {t.__name__}")
+        except Exception:  # noqa: BLE001
+            failed += 1
+            import traceback
+            print(f"FAIL {t.__name__}")
+            traceback.print_exc()
+    print(f"{len(tests) - failed}/{len(tests)} passed")
+    sys.exit(1 if failed else 0)

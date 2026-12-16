@@ -1,0 +1,82 @@
+Deals API (dealfinder / Atlas)
+Copyright (c) 2026 Creosote LLC. The code is licensed under the GNU Affero General Public License v3.0 only
+(AGPL-3.0-only; the LICENSE file). Data and deal content are not covered by that licence.
+
+Dealfinder / Atlas: third-party data notices
+=============================================
+
+Venue data served by this project combines the following open datasets. Their notices are reproduced or linked
+here and must travel with any public API documentation and any shared copy of the venue data.
+
+1. OpenStreetMap
+   Venue data © OpenStreetMap contributors, Open Database License (ODbL 1.0).
+   https://www.openstreetmap.org/copyright
+   Note: venue rows merge OSM records with Overture websites and phones; once the API is public the merged venue
+   table may need to be offered under the ODbL (share-alike, ODbL §4.4).
+   Tiles are first loaded from a local extract cut from the OpenStreetMap planet file published on AWS Open Data
+   (osm-pds, https://registry.opendata.aws/osm/) with the United States boundary data/seed/us.poly (Geofabrik's
+   boundary polygon, below). Same data, same licence and attribution as the Overpass API; the extract keeps only
+   named food and drink venues and place nodes. (Before 2026-12-15 the extract was built from Geofabrik's United
+   States file, https://download.geofabrik.de/north-america/us.html, read 2026-11-18: "Data processed by Geofabrik
+   GmbH and created by OpenStreetMap Contributors | License: ODbL 1.0".)
+   (2026-12-15) The extract is now cut from the OpenStreetMap planet published on AWS Open Data (registry entry
+   osm-pds, https://registry.opendata.aws/osm/; same data, licence and attribution as above).
+   The United States boundary used for that cut, data/seed/us.poly, is Geofabrik's us.poly:
+   Geofabrik, ODbL 1.0, © OpenStreetMap contributors (https://download.geofabrik.de/north-america/us.html).
+
+2. Overture Maps Foundation, places theme (https://overturemaps.org; release named in each venue_facts row)
+   Places data from Overture Maps Foundation, overturemaps.org, incl. Meta, Microsoft, PinMeTo, Krick, RenderSEO,
+   DAC, BrightQuery, Birdeye, Uberall, OpenTravel Alliance (CDLA-Permissive-2.0, https://cdla.dev/permissive-2-0/),
+   Foursquare (Apache-2.0, notice below) and AllThePlaces (CC0 1.0).
+   Source list: https://docs.overturemaps.org/attribution/ (read 2026-11-17).
+   CDLA-Permissive-2.0 §2.1: ship the licence text with any shared data.
+   Changes made: records are filtered to food and drink places, matched to OSM venues, and only their website,
+   phone and social links (and, for unmatched places, name, position, address and category) are kept.
+
+3. Foursquare OS Places notice (verbatim from https://opensource.foursquare.com/places-notice-txt/, 2026-11-17)
+
+   © 2026 Foursquare Labs, Inc. All rights reserved.
+   The Foursquare OS Places dataset (the "Data") is licensed under the Apache License, Version 2.0 (the "License").
+   You may not use, modify, or distribute the Data except in compliance with the License.
+   As set forth more fully in the License, if you use, modify, or distribute the Data, you must:
+   – provide recipients with a copy of the License.
+   – if applicable, include prominent notices to the extent you've changed the Data.
+   – preserve attribution to Foursquare, including preserving the full content of this NOTICE.txt file.
+   To ensure appropriate attribution to Foursquare, we recommend the following:
+   – if using/distributing the Data in flat file form as-is or after making changes/modifications: include this
+     NOTICE.txt file, which may be modified to include an additional notice of your changes/modifications, if any.
+   – if using/distributing the Data in API form as-is or after making changes/modifications: include a copy of the
+     content from this NOTICE.txt file prominently in your developer documentation for such API, which may be
+     modified to include an additional notice of your changes/modifications, if any.
+   You may obtain a copy of the License at: http://www.apache.org/licenses/LICENSE-2.0
+   Unless required by applicable law or agreed to in writing, the Data distributed under the License is distributed
+   on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License
+   for the specific language governing permissions and limitations under the License.
+
+   Changes made by this project: as in 2 above (Overture's own transformation to its schema, then our filtering
+   and matching).
+
+   (2026-12-14) Foursquare OS Places is also used directly: the Hugging Face dataset foursquare/fsq-os-places
+   (https://huggingface.co/datasets/foursquare/fsq-os-places, release dt=2026-11-17, licence Apache-2.0; access
+   granted to this project's account). The dataset's own NOTICE.txt reads: "Copyright 2024 Foursquare Labs, Inc. All
+   rights reserved. Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+   in compliance with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+   Unless required by applicable law or agreed to in writing, software distributed under the License is distributed
+   on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for
+   the specific language governing permissions and limitations under the License."
+   Changes made by this project (atlas/fsq.py): records are filtered to US food and drink places that are open, have
+   no open closure or duplicate report and were refreshed within two years; mapped to our venue kinds; matched to
+   OSM / Overture venues by name, distance, phone and website. For matched venues only the website and phone are kept;
+   unmatched places become venues (id fsq/<fsq_place_id>) with name, position, address, kind, phone and website.
+   Every value we keep names its source record in venue_facts (layer fsq, release, fsq_place_id).
+
+4. NYC DOHMH restaurant inspections (NYC Open Data, dataset 43nn-pn8j), NYC tiles only
+   Shown facts must name the source and pull date: "NYC Department of Health and Mental Hygiene restaurant
+   inspection results (NYC Open Data), pulled <date>".
+
+5. NY State Liquor Authority active licences (data.ny.gov 9s3h-dpkz): no attribution required (OPEN-NY terms).
+
+6. Time-zone boundaries (tzfpy, a dependency; its boundary data comes from tzf-dist,
+   https://github.com/ringsaturn/tzf-dist)
+   tzfpy's NOTICE (read 2026-12-15, tzfpy 2.1.2) lists "tzf-dist (github.com/ringsaturn/tzf-dist) (data), License:
+   ODbL-1.0". The boundary data is under the Open Database License (ODbL 1.0); the package code is MIT.

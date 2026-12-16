@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""deals_near, the location-first tool (public.deals_near_v2, MCP deals_near; docs/GRAPH-ARCHITECTURE.md section 4,
+plan PR 13). Offline: the fixtures and stubs of test_search.py (a temp graph DB, no network, no model), plus one small
+area of its own.
+
+  .venv/bin/python tests/atlas/test_deals_near.py        (plain asserts; pytest is not required)
+"""
+import _nomodel  # noqa: F401  first: no test reaches a model (tests/atlas/_nomodel.py)
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_search as T  # noqa: E402  (its stubs and helpers; registers the temp DB before atlas is imported)
+
+from dealfinder import public as V  # noqa: E402
+
+S = T.S
+HERE = (37.2000, -93.3000)           # an area of this file's own
+NEAR = {"lat": HERE[0], "lon": HERE[1]}
+AT = T.on_weekday(HERE, 1, 17)       # the coming Tuesday, 5pm, on the place's clock
+
+V_BURG = T.venue(HERE, 100, 0, "Patty Place", amenity="restaurant", cuisine="american", website="https://patty.example")
+ID_BURG = T.deal(V_BURG, "$9 cheeseburger and fries", dayparts=("dinner",), cats=("food",), start="11:00", end="22:00",
+                 deal_type="price_point", items=[{"name": "cheeseburger and fries", "price": 9}])
+V_THAI = T.venue(HERE, -120, 80, "Siam Garden", amenity="restaurant", cuisine="thai", website="https://siam.example")
+ID_THAI = T.deal(V_THAI, "$12 pad thai lunch", dayparts=("lunch",), cats=("food",), start="11:00", end="22:00",
+                 deal_type="price_point", items=[{"name": "pad thai", "price": 12}])
+V_NOC = T.venue(HERE, 150, -150, "Corner Kitchen", amenity="restaurant", website="https://corner.example")
+ID_NOC = T.deal(V_NOC, "$10 lunch special", dayparts=("lunch",), cats=("food",), start="11:00", end="22:00",
+                deal_type="price_point", items=[{"name": "lunch special", "price": 10}])
+V_BAR = T.venue(HERE, -200, -100, "Tap Room", amenity="bar", website="https://taproom.example")
+ID_MIN = T.deal(V_BAR, "$5 drafts with a $20 minimum", gates=("min_spend",), start="15:00", end="18:00",
+                items=[{"name": "drafts", "price": 5}])
+ID_HH = T.deal(V_BAR, "$4 wells and $6 wine", start="16:00", end="19:00", items=[{"name": "wells", "price": 4}])
+# (plan PR 14) a social hour stored as `special`, a late-night price point stored as `price_point`, a lunch combo
+KIND = (37.6000, -93.9000)
+V_LOUNGE = T.venue(KIND, 100, 100, "Velvet Lounge", amenity="bar", website="https://velvet.example")
+ID_SOCIAL = T.deal(V_LOUNGE, "Social hour: $6 wines and $7 cocktails", dayparts=(), deal_type="special", start="16:00",
+                   end="18:00", items=[{"name": "wines", "price": 6}, {"name": "cocktails", "price": 7}])
+V_NIGHT = T.venue(KIND, -100, 100, "Owl Bar", amenity="bar", website="https://owl.example")
+ID_LATEPP = T.deal(V_NIGHT, "10after10: $10 cocktails", dayparts=(), deal_type="price_point", start="22:00", end="23:59",
+                   items=[{"name": "cocktails", "price": 10}])
+V_DELI = T.venue(KIND, 100, -100, "Midday Deli", amenity="restaurant", website="https://deli.example")
+ID_LUNCH = T.deal(V_DELI, "Lunch combo: sandwich and soda $9", dayparts=("lunch",), cats=("food",), deal_type="combo",
+                  start="11:00", end="14:00", items=[{"name": "sandwich and soda", "price": 9}])
+V_BOGO = T.venue(KIND, -100, -100, "Two Taps", amenity="bar", website="https://twotaps.example")
+ID_BOGO = T.deal(V_BOGO, "Buy one get one free drafts", dayparts=(), deal_type="bogo", start="12:00", end="15:00",
+                 items=[{"name": "drafts"}])
+for did in (ID_BURG, ID_THAI, ID_NOC, ID_MIN, ID_HH, ID_SOCIAL, ID_LATEPP, ID_LUNCH, ID_BOGO):
+    T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
+                  (did, T.store.now_iso(), T.store.now_iso()))
+T.con.commit()
+
+
+def near(**kw):
+    return V.deals_near_v2(**{"near": NEAR, "at": AT, **kw})
+
+
+def ids(r, k="deals"):
+    return [d["id"] for d in r.get(k) or []]
+
+
+def err(**kw) -> str:
+    try:
+        V.deals_near_v2(**kw)
+    except V.BadInput as e:
+        return str(e)
+    raise AssertionError(f"no error for {kw}")
+
+
+def test_no_location_tells_the_agent_to_ask_the_user():
+    for kw in ({}, {"near": {}}, {"near": None}, {"q": "tacos"}, {"near": {"lat": 1}}):
+        msg = err(**kw)
+        assert "ask the user" in msg.lower() or "both lat and lon" in msg, (kw, msg)
+    assert "never guess" in err().lower() and "default city" in err()
+    assert "near does not take flavour" in err(near={"flavour": "Austin"})
+    assert "near is missing" in err(q="tacos") and "\"lat\"" in err(q="tacos")      # names the field, with its shape
+    assert "locate" in err(near={"here": "abc"})
+
+
+def test_open_ask_needs_only_near_and_filler_words_are_dropped():
+    a, b = near(), near(q="food and drinks near me")
+    assert ids(a) and ids(a) == ids(b)
+    assert a["trace"]["tier"] == b["trace"]["tier"] == "rule"
+    assert any("no wish" in x for x in b["trace"]["ignored"]) and "ignored" not in a["trace"]
+    assert len(a["deals"]) <= 10
+    for q in ("near me please", "drinks and food", "food & drink", "any good places around here"):
+        assert V.open_words(q)[0] is None, q
+    # (review of #194) the food-and-drink phrase is every category, but the rest of q keeps its meaning
+    c = near(q="food and drink deals near me")
+    assert any("every category" in x for x in c["trace"]["ignored"]), c["trace"]
+    assert "category" not in (c["trace"]["query"] or {}) and c["trace"]["query"].get("style") == ["offers_only"], c["trace"]
+
+
+def _wish(r) -> dict:
+    return {k: v for k, v in (r.get("query") or {}).items() if k not in ("near", "radius_m", "limit", "exclude_ids")}
+
+
+def test_every_filler_word_alone_is_an_open_ask_to_the_engine():
+    """(review of #194) the filler list holds only words deals_near_me reads nothing from: each, sent alone, gets the
+    same reading as no words at all."""
+    base = _wish(V.deals_near(lat=HERE[0], lon=HERE[1], when=AT, limit=1).get("understood") or {})
+    read = {w: _wish(V.deals_near(lat=HERE[0], lon=HERE[1], q=w, when=AT, limit=1).get("understood") or {})
+            for w in sorted(V._FILLER)}
+    bad = {w: r for w, r in read.items() if {k: v for k, v in r.items() if k != "at"} != {k: v for k, v in base.items() if k != "at"}}
+    assert not bad, bad
+    for q in ("specials", "discounts", "promo", "restaurants", "eat", "places to eat"):
+        assert V.open_words(q) == (q, []), q
+    # a word before the phrase that qualifies "food" keeps the whole q; punctuation alone is no q
+    for q in ("bar food and drinks", "pub food & drinks", "fast food and drinks", "soul food and drinks"):
+        assert V.open_words(q) == (q, []), (q, V.open_words(q))
+    assert V.open_words("good food and drinks deals")[0] == "good deals"
+    for q in ("food and drink!", "foods and drinks?", "food & drinks..."):
+        assert V.open_words(q)[0] is None, (q, V.open_words(q))
+
+
+def test_words_the_engine_reads_are_not_filler():
+    """(review of #194, blocker) drink(s), food(s), deal(s), tonight, today and now were on the filler list, so "drink
+    deals" lost category drinks and "deals tonight" was answered for now: each is read as deals_near_me reads it."""
+    for q in ("drink deals", "drinks", "food deals", "deals", "deals tonight", "food deals tonight", "drinks tonight",
+              "deals today", "deals now", "tonight"):
+        assert V.open_words(q) == (q, []), q
+        r = V.deals_near_v2(near=NEAR, q=q)
+        old = V.deals_near(lat=HERE[0], lon=HERE[1], q=q, limit=10)
+        assert "ignored" not in r["trace"], (q, r["trace"])
+        assert _wish(r["trace"]) == _wish(old.get("understood") or {}), (q, _wish(r["trace"]), old.get("understood"))
+    r = V.deals_near_v2(near=NEAR, q="drink deals", at=AT)
+    assert r["trace"]["query"]["category"] == ["drinks"] and r["trace"]["query"]["style"] == ["offers_only"]
+    assert ID_HH in ids(r) and ID_BURG not in ids(r) and ID_THAI not in ids(r), ids(r)
+    # "tonight" is 19:00 on the place's clock; said from 17:00 (intent.MOMENT_NOW_WITHIN before it, 2026-12-14) up to
+    # 6 h after it means now, so no `at` is read
+    evening = int(V.deals_near(lat=HERE[0], lon=HERE[1], limit=1)["location"]["local_time"][11:13]) >= 17
+    for q, cat in (("deals tonight", None), ("food deals tonight", ["food"])):
+        for flt in (None, {"deal_kind": ["happy_hour"]}):
+            r = V.deals_near_v2(near=NEAR, q=q, filter=flt)
+            at = str(r["trace"]["query"].get("at"))
+            assert ("T19:00" in at) != evening or (evening and at == "None"), (q, flt, r["trace"]["query"])
+            assert cat is None or r["trace"]["query"]["category"] == cat, r["trace"]
+
+
+def test_rows_are_complete_and_lean():
+    r = near()
+    row = r["deals"][0]
+    for k in ("id", "title", "venue", "when", "sources", "trust"):
+        assert k in row, k
+    assert "quote" in row
+    for k in ("score", "why", "rank_tier"):
+        assert k not in row, k
+    assert r["trace"]["radius"]["rule"].startswith("default 3 mi") and "ms" in r["trace"]
+
+
+def test_filter_food_dish_cuisine_and_coverage_fill():
+    r = near(filter={"food": ["cheeseburger"]})
+    assert r["trace"]["tier"] == "typed" and ids(r) == [ID_BURG]
+    assert near(filter={"food": ["burgers"]})["trace"]["query"]["dish"] == ["burger"]    # plural read as the dish
+    # cuisine is under the coverage bar: the matching row first, then rows whose cuisine is not stated, labelled
+    t = near(filter={"food": ["thai"]})
+    assert ids(t)[0] == ID_THAI and ID_NOC in ids(t), ids(t)
+    assert ID_BURG not in ids(t)                       # a stated other cuisine is not "not stated"
+    lab = {d["id"]: d.get("label") for d in t["deals"]}
+    assert lab[ID_NOC] == "cuisine not stated" and lab[ID_THAI] != "cuisine not stated"
+    assert t["trace"]["not_stated"]["food_group"] >= 1 and "food_group" in t["trace"]["filter_notes"]
+
+
+def test_filter_place_kind_chain_avoid_and_errors():
+    bars = near(filter={"venue_kind": ["bar"]})
+    assert set(ids(bars)) <= {ID_MIN, ID_HH} and ids(bars)
+    no_min = near(filter={"venue_kind": ["bar"], "avoid": ["min_spend"]})
+    assert ID_MIN not in ids(no_min) and ID_HH in ids(no_min)
+    assert no_min["trace"]["query"]["avoid"] == ["min_spend"]
+    assert ID_BURG in ids(near(filter={"chain": "local"}))
+    tz = near(filter={"food": ["tacoz"]})              # (2026-12-09) not an id: its one close id, said
+    assert any("tacoz" in x and "\"taco\"" in x for x in tz["trace"]["read_as"]), tz["trace"]
+    assert tz["trace"]["query"].get("dish") == ["taco"], tz["trace"]
+    assert "Did you mean food" in err(near=NEAR, filter={"foood": ["taco"]})
+    assert "unknown venue_kind" in err(near=NEAR, filter={"venue_kind": ["casino"]})
+    assert "radius_mi must be between 0.1 and 25" in err(near=NEAR, radius_mi=30)
+
+
+def test_weaker_models_slips_are_read_not_refused():
+    """(Qwen2.5 7B, 2026-12-08 phase-end run) schema echoes ({"type": "string", "value": x}), the moment inside the
+    filter, a deal kind as its own key and one-item lists for single-valued keys are read; a real mistake is still
+    an error in words."""
+    a = V.deals_near_v2(near={"lat": str(HERE[0]), "lon": str(HERE[1])}, at={"type": "string", "value": AT},
+                        filter={"daypart": [{"type": "string"}, ["dinner"]], "food": ["cheeseburger"], "trust": ["any"]})
+    assert ids(a) == [ID_BURG] and a["trace"]["query"]["daypart"] == ["dinner"]
+    b = V.deals_near_v2(near=NEAR, filter={"at": AT, "food": ["cheeseburger"]})
+    assert ids(b) == [ID_BURG] and b["location"]["local_time"].startswith(AT[:13])
+    c = V.deals_near_v2(near=NEAR, at=AT, filter={"happy_hour": True, "venue_kind": ["bar"]})
+    cq = c["trace"]["query"]
+    assert "happy_hour" in (cq.get("deal_type") or []) + (cq.get("daypart") or []), cq
+    assert "filter does not take flavour" in err(near=NEAR, filter={"flavour": "x"})
+    assert V.plain({"type": "string"}) is None and V.plain({"lat": 1}) == {"lat": 1}
+
+
+def test_any_models_slips_are_mended_and_said():
+    """(2026-12-09, phase 1 close) the location beside near, the user's words or moment inside the filter, a value of
+    another key sent as food, a food no vocabulary has, condition names in exclude and a UTC ISO moment are read as
+    what they say, each listed in trace.read_as; nothing is special to one model."""
+    base = ids(near(filter={"food": ["cheeseburger"]}))
+    assert base == [ID_BURG]
+    top = V.deals_near_v2(lat=HERE[0], lon=HERE[1], at=AT, filter={"food": ["cheeseburger"]})
+    assert ids(top) == base and "lat, lon read as near" in top["trace"]["read_as"]
+    txt = V.deals_near_v2(near=f"{HERE[0]}, {HERE[1]}", at=AT, filter={"food": ["cheeseburger"]})
+    assert ids(txt) == base
+    for alias in ({"latitude": HERE[0], "longitude": HERE[1]}, {"place": f"{HERE[0]},{HERE[1]}"}, [HERE[0], HERE[1]]):
+        assert ids(V.deals_near_v2(near=alias, at=AT, filter={"food": ["cheeseburger"]})) == base, alias
+    w = V.deals_near_v2(when=AT, near=NEAR, filter={"q": "cheeseburger", "venue_kind": ["restaurant"]})
+    assert ID_BURG in ids(w) and "filter.q read as q" in w["trace"]["read_as"] and "when read as at" in w["trace"]["read_as"]
+    fk = near(filter={"food": ["fast_food", "vegetarian"]})
+    assert fk["trace"]["query"].get("venue_kind") == ["fast_food"] and "diet" in fk["trace"]["query"], fk["trace"]
+    # (review of #218) an unknown value never widens to no filter: no close id -> an error listing the ids
+    assert "unknown drink 'wien'" in err(near=NEAR, at=AT, filter={"drinks": ["wien"]})
+    assert "unknown food" in err(near=NEAR, at=AT, filter={"food": ["kids_eat_free"]})
+    anyf = near(filter={"food": ["any"]})
+    assert "food" in (anyf["trace"]["query"].get("category") or []), anyf["trace"]
+    ex = near(exclude=["min_spend", "menu_prices"], filter={"venue_kind": ["bar"]})
+    assert ID_MIN not in ids(ex) and ID_HH in ids(ex) and ex["trace"]["query"]["avoid"] == ["min_spend"]
+    lf = V.deals_near_v2(near=NEAR, at=AT, loose_filter={"food": ["cheeseburger"]}, next_=True)
+    assert ids(lf) == base and "food read as filter" in lf["trace"]["read_as"], lf["trace"]
+    nx = near(limit=1)
+    page2 = V.deals_near_v2(next_={**nx["next"], "at": AT}, limit=1)
+    assert ids(page2) and ids(page2) != ids(nx) and "next read as the call it holds" in page2["trace"]["read_as"]
+    z = V.deals_near_v2(near=NEAR, at=AT[:16] + ":00Z", filter={"food": ["cheeseburger"]})
+    assert ids(z) == base and z["location"]["local_time"].startswith(AT[:13]), (z["location"], AT)
+
+
+def test_location_shapes_are_said_and_a_reversed_point_is_swapped_or_refused():
+    """(review of #218) a point sent as a list or text in the wrong order is swapped only when the other order is in
+    the US, and said; when neither is, an error naming the order (never a point abroad or a silent empty answer).
+    Every location shape that is not the plain object is listed in trace.read_as."""
+    base = ids(near(filter={"food": ["cheeseburger"]}))
+    rev = V.deals_near_v2(near=[HERE[1], HERE[0]], at=AT, filter={"food": ["cheeseburger"]})
+    assert ids(rev) == base and any("swapped" in x for x in rev["trace"]["read_as"]), rev["trace"]
+    revt = V.deals_near_v2(near=f"{HERE[1]}, {HERE[0]}", at=AT, filter={"food": ["cheeseburger"]})
+    assert ids(revt) == base and any("swapped" in x for x in revt["trace"]["read_as"])
+    assert "latitude first" in err(near=[48.85, 2.35], at=AT)          # Paris either way round: refused
+    assert "latitude first" in err(near="48.85, 2.35", at=AT)
+    for shape, said in (([HERE[0], HERE[1]], "near list read as lat, lon"),
+                        (f"{HERE[0]}, {HERE[1]}", "near text read as lat, lon"),
+                        ({"latitude": HERE[0], "longitude": HERE[1]}, "near.latitude read as lat"),
+                        ({"place": f"{HERE[0]},{HERE[1]}"}, "near place text read as lat, lon")):
+        r = V.deals_near_v2(near=shape, at=AT, filter={"food": ["cheeseburger"]})
+        assert ids(r) == base and any(said in x for x in r["trace"]["read_as"]), (shape, r["trace"].get("read_as"))
+    plain_obj = near(filter={"food": ["cheeseburger"]})
+    assert "read_as" not in plain_obj["trace"]
+
+
+def test_words_and_filter_together_and_paging():
+    r = near(q="cheap", filter={"venue_kind": ["restaurant"]})
+    assert r["trace"]["tier"] == "typed" and r["trace"]["query"].get("style") == ["cheap"]
+    first = near(limit=2)
+    assert len(first["deals"]) == 2 and first["next"]["exclude"]
+    second = V.deals_near_v2(**{**first["next"], "at": AT, "limit": 2})
+    assert not set(ids(first)) & set(ids(second))
+    assert first["next"]["near"] == NEAR
+
+
+def test_radius_is_the_callers():
+    r = near(radius_mi=0.5)
+    assert r["trace"]["radius"]["asked_mi"] == 0.5 and r["trace"]["radius"]["used_m"] == 805
+    assert r["trace"]["radius"]["rule"] == "caller's radius"
+    # a caller's radius is kept (no backoff); with fewer than 10 options the answer offers the next step
+    assert [t["mi"] for t in r["trace"]["radius"]["tried"]] == [0.5]
+    assert r["trace"]["radius"]["next_step_mi"] == 3 and "radius_mi 3" in r["radius_note"] and r["say"].startswith("Only")
+
+
+# (plan PR 16) the radius rule: twelve deals within 1 mile of DENSE; six within 2 miles of RING and six more 4 miles out
+DENSE = (36.5000, -94.5000)
+for n in range(12):
+    vid = T.venue(DENSE, 60 * n, 40 * n, f"Dense Bar {n}", amenity="bar", website=f"https://dense{n}.example")
+    T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
+                  (T.deal(vid, f"${3 + n % 4} drafts at bar {n}", start="15:00", end="19:00",
+                          items=[{"name": "drafts", "price": 3 + n % 4}]), T.store.now_iso(), T.store.now_iso()))
+RING = (36.9000, -95.2000)
+RING_FAR = []
+for n in range(12):
+    far = n >= 6
+    vid = T.venue(RING, (6500 if far else 300) + 50 * n, 30 * n, f"Ring Pub {n}", amenity="pub", website=f"https://ring{n}.example")
+    did = T.deal(vid, f"${4 + n % 3} wells at pub {n}", start="15:00", end="19:00", items=[{"name": "wells", "price": 4 + n % 3}])
+    T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
+                  (did, T.store.now_iso(), T.store.now_iso()))
+    if far:
+        RING_FAR.append(did)
+T.con.commit()
+
+
+def test_radius_rule_default_three_miles_and_backoff():
+    """Owner, 2026-12-08: default 3 miles; fewer than 10 options backs off to 5, 10 and 25 miles, and says so."""
+    d = V.deals_near_v2(near={"lat": DENSE[0], "lon": DENSE[1]}, at=T.on_weekday(DENSE, 1, 17))
+    assert d["trace"]["radius"]["used_mi"] == 3 and len(d["trace"]["radius"]["tried"]) == 1
+    assert d["trace"]["radius"]["used_m"] == 4828 and "radius_note" not in d and len(d["deals"]) == 10
+    assert d["next"]["radius_mi"] == 3                                # the next page is of the same circle
+    r = V.deals_near_v2(near={"lat": RING[0], "lon": RING[1]}, at=T.on_weekday(RING, 1, 17))
+    assert [t["mi"] for t in r["trace"]["radius"]["tried"]] == [3, 5] and r["trace"]["radius"]["used_mi"] == 5
+    assert set(RING_FAR) & set(ids(r)) and r["radius_note"].startswith("Fewer than 10 options within 3 miles")
+    assert r["say"].startswith(r["radius_note"])
+    h = near()                                       # five deals, and nothing else within 25 miles
+    assert [t["mi"] for t in h["trace"]["radius"]["tried"]] == [3, 5, 10, 25]
+    assert "the widest this searches" in h["radius_note"]
+    # the older surfaces keep their 8 km cap
+    try:
+        V.deals_near(lat=DENSE[0], lon=DENSE[1], radius_m=20000)
+        raise AssertionError("old cap not kept")
+    except V.BadInput as e:
+        assert "between 100 and 8000" in str(e)
+
+
+def test_deal_kind_is_owned_by_code():
+    """(plan PR 14) deal_kind happy_hour is read by time window as the words "happy hour" are: a social hour stored as
+    `special` and a late-night price point stored as `price_point` are in it, a lunch combo is not. The stored column
+    alone (the typed query's raw deal_type, which models wrote in the prototypes) loses both. free includes a BOGO."""
+    at = T.on_weekday(KIND, 1, 17)
+    hh = V.deals_near_v2(near={"lat": KIND[0], "lon": KIND[1]}, at=at, filter={"deal_kind": ["happy_hour"]})
+    got = set(ids(hh))
+    assert {ID_SOCIAL, ID_LATEPP} <= got and ID_LUNCH not in got, got
+    assert "late-night" in hh["trace"]["filter_notes"]["deal_kind"]
+    raw = V.query_deals({"near": {"lat": KIND[0], "lon": KIND[1]}, "at": at, "deal_type": ["happy_hour"]})
+    assert ID_SOCIAL not in ids(raw) and ID_LATEPP not in ids(raw)        # why the model never writes this filter
+    free = set(ids(V.deals_near_v2(near={"lat": KIND[0], "lon": KIND[1]}, at=at, filter={"deal_kind": ["free"]})))
+    assert ID_BOGO in free and ID_LUNCH not in free
+    assert "unknown deal_kind" in err(near=NEAR, filter={"deal_kind": ["happy hours!"]})
+
+
+def test_on_now_is_owned_by_code():
+    at = T.on_weekday(KIND, 1, 17)
+    on = set(ids(V.deals_near_v2(near={"lat": KIND[0], "lon": KIND[1]}, at=at, filter={"on_now": True})))
+    assert ID_SOCIAL in on and ID_LUNCH not in on and ID_LATEPP not in on, on
+    r = V.deals_near_v2(near={"lat": KIND[0], "lon": KIND[1]}, at=at, filter={"on_now": True})
+    assert "opening hours" in r["trace"]["filter_notes"]["on_now"]
+
+
+def test_mcp_tool_old_arguments_and_alias():
+    """deals_near answers on MCP; wait / wait_s / discover from older callers are accepted and said in the trace;
+    deals_near_me and query_deals stay callable but are not listed; an unknown argument is refused in words."""
+    from dealfinder import mcp_server as M
+    names = [t.name for t in asyncio.run(M.mcp.list_tools())]
+    assert "deals_near" in names and "deals_near_me" not in names and "query_deals" not in names
+    r = asyncio.run(M.mcp.call_tool("deals_near", {"near": NEAR, "wait": 25, "discover": True, "at": AT}))
+    body = json.loads(r.content[0].text)
+    assert not r.is_error and body["trace"]["ignored"][:2] == ["wait", "discover"]
+    old = asyncio.run(M.mcp.call_tool("deals_near_me", {"lat": HERE[0], "lon": HERE[1], "when": AT}))
+    assert not old.is_error and json.loads(old.content[0].text)["deals"]
+    bad = asyncio.run(M.mcp.call_tool("deals_near", {"near": NEAR, "radius_m": 900}))
+    assert bad.is_error and "does not take radius_m" in bad.content[0].text
+    top = asyncio.run(M.mcp.call_tool("deals_near", {"lat": HERE[0], "lon": HERE[1], "when": AT}))
+    assert not top.is_error and json.loads(top.content[0].text)["trace"]["read_as"] == ["lat, lon read as near",
+                                                                                        "when read as at"]
+    tl = asyncio.run(M.mcp.call_tool("deals_near", {"near": NEAR, "at": AT, "food": ["cheeseburger"], "next": True}))
+    assert not tl.is_error and "food read as filter" in json.loads(tl.content[0].text)["trace"]["read_as"]
+    miss = asyncio.run(M.mcp.call_tool("deals_near", {}))
+    assert miss.is_error and "Ask the user" in miss.content[0].text
+
+
+if __name__ == "__main__":
+    tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and callable(f)]
+    failed = 0
+    for n, f in tests:
+        try:
+            f()
+            print("PASS", n)
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            import traceback
+            print("FAIL", n, "->", type(e).__name__, str(e)[:400])
+            traceback.print_exc(limit=4)
+    print(f"{len(tests) - failed}/{len(tests)} passed")
+    sys.exit(1 if failed else 0)

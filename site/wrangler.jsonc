@@ -1,0 +1,20 @@
+// dealsapi.dev: home page, bot page (/bot) and the signed Web Bot Auth key directory. Free tier Workers static assets.
+// Build the assets first (python -m dealfinder.webbotauth site), then deploy: see site/README in docs/VERIFIED-BOT.md.
+{
+  "name": "dealsapi-site",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "account_id": "<your-cloudflare-account-id>",
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "dealsapi.dev", "custom_domain": true },
+    { "pattern": "www.dealsapi.dev", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "../data/bot-site",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  }
+}
