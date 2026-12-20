@@ -430,6 +430,24 @@ def refresh_prelude() -> dict:
     return out
 
 
+OPEN_FILES = 8192
+
+
+def raise_open_files(want: int = OPEN_FILES) -> int:
+    """(2026-12-16) Lift this process's soft open-file limit to `want` (at most the hard limit) and return it. launchd
+    starts jobs at a soft 256; the national loop's 4 areas x 2 lanes of fetches ran out mid-run (Errno 24 on 5
+    areas' reports, 4,617 event loops that could not open their socket pair, so those slices fetched nothing)."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = want if hard == resource.RLIM_INFINITY else min(want, hard)
+        if soft != resource.RLIM_INFINITY and soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    except (ImportError, ValueError, OSError):
+        return -1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m dealfinder.atlas.jobs")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -991,6 +1009,7 @@ def main(argv=None) -> int:
     from . import chain_repair
     chain_repair.add_parser(sub)    # (2026-12-06) chain-repair: chain offers' terms repaired / held from stored text
     a = ap.parse_args(argv)
+    raise_open_files()
     # (review of #82) every `jobs` command is a batch job: none may ask Nominatim (typed places in asks only; its usage
     # policy bans systematic and bulk use). thirdparty.run_cap is 0 under ATLAS_REPLAY=1, whatever any cap says, so a
     # job that reaches the geocoder through a search falls back to the offline gazetteer before a request is built

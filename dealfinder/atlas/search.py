@@ -981,6 +981,11 @@ def _read_graph(lat: float, lon: float, radius_m: float, default_state: str | No
     # chain offers come from the chain offer table (chain_offers.served); the `deals` brand rows are the brand job's
     # staging for its proposals and are not read here (ATLAS_CHAIN_TABLE, the old switch, is no longer read)
     brand_deals = _chain_offers.served(con, bks)
+    # (2026-12-16) sponsor deals a game turned on (atlas/event_triggers.py): brand rows with a market, attached only to
+    # a branch inside it; a chain set to stop gets none
+    from . import event_triggers as _event_triggers
+    if _event_triggers.SERVE:
+        brand_deals += _event_triggers.served(con, bks)
     deals += _rank.attach_brand_deals(brand_deals, venues, default_state, country)
     own = [d for d in deals if "offer" not in d]     # (a chain_offer row brings its own tags, evidence, windows, dishes)
     dids = [d["deal_id"] for d in own]
@@ -2549,7 +2554,7 @@ def _shape(d: dict, evidence: list[dict], brand_names: dict, full: bool = False,
     # them. A chain offer is a ChainOffer; a row built for the request (a price read off a shop's name) is no object
     if v.get("venue_id"):
         venue["ref"] = {"type": "Venue", "id": v["venue_id"]}
-    out = {"id": d["deal_id"], "ref": None if d.get("name_row") else
+    out = {"id": d["deal_id"], "ref": None if d.get("name_row") or d.get("event_rule") else
            {"type": "ChainOffer" if "offer" in d else "Deal", "id": d["deal_id"]},
            "title": title,
            "title_raw": raw_title if full and raw_title != title else None,
@@ -2599,6 +2604,9 @@ def _shape(d: dict, evidence: list[dict], brand_names: dict, full: bool = False,
            "third_party": True if d.get("third_party") else None,
            "currency": cur.upper() if cur and cur != "usd" else None,
            "trust": kind, "trust_label": trust_label({**d, "trust_kind": kind}, evidence, tz),
+           # (2026-12-16) a sponsor deal a game turned on: why it is on, how to redeem it (app / in store / code), and
+           # where the rule comes from (atlas/event_triggers.py). Never the game's data beyond the reason
+           "trigger": d.get("trigger"),
            "sources": urls[:n_src],
            "last_checked": checked.date().isoformat() if checked else None,   # the venue's local date
            "age_note": f"last checked {_day(d.get('last_confirmed') or d.get('last_checked'), tz)}" if old else None,
@@ -2719,7 +2727,7 @@ def _shape(d: dict, evidence: list[dict], brand_names: dict, full: bool = False,
     if slim:
         out = {k: out.get(k) for k in ("id", "ref", "title", "venue", "when", "gates", "conditions", "needs", "code", "note", "label", "deal_class", "matched_item", "shown_before", "currency",
                                       "area_note", "law", "trust", "third_party", "trust_label", "sources", "score", "age_note",
-                                      "tier", "page_checked")}
+                                      "tier", "page_checked", "trigger")}
         out["venue"] = {k: x for k, x in out["venue"].items() if k != "addr"}
     return {k: x for k, x in out.items() if x is not None}
 
@@ -3008,6 +3016,54 @@ NO_MAP_NOTE = ("Local spots here have not been checked for deals: the map of ven
                "(outside the local map file).")
 UNREAD_LEAD = "Local spots here have not been checked; chain offers: "
 FEW = 3                                 # fewer on-now deals than this at breakfast time or late at night: say so
+
+
+# most telling first. (A venue with no website on file keeps "No deals known": there is no site we failed to read)
+FOCUS_UNREAD = ("unreadable", "not_yet_checked")
+
+
+def focus_site(focus: dict | None, vstate: dict | None) -> dict | None:
+    """(2026-12-16) A named venue with no deal on the answer whose own website on file we have not read: its venue state
+    (atlas/venue_state.py) when it is one of FOCUS_UNREAD, else None. A chain, a name several places carry, or a
+    venue whose site WAS read (a served, held or watched offer, or a read that showed none) gives None."""
+    if not focus or focus.get("brand") or focus.get("places") or not vstate:
+        return None
+    got = [vstate[v] for v in (focus.get("venues") or ()) if v in vstate]
+    if not got or any(g.get("state") not in FOCUS_UNREAD for g in got):
+        return None
+    best = min(got, key=lambda g: FOCUS_UNREAD.index(g["state"]))
+    return {k: best[k] for k in ("state", "why", "checked") if best.get(k)}
+
+
+def focus_unread_say(say: str, name: str, site: dict) -> str:
+    """The lead of a named venue's empty answer, honest about its site: "We couldn't read Crust & Brew's website (the
+    site refused our reader on Dec 15), so we don't know its deals." in place of "No deals known for Crust & Brew"."""
+    from . import venue_state as VS
+    nm = _clean(name, 80)
+    st = site.get("state")
+    if st == "unreadable":
+        why = VS.WHY_TEXT.get(site.get("why") or "", "it could not be read")
+        day = ""
+        try:
+            t = datetime.strptime(str(site.get("checked") or ""), "%Y-%m-%d")
+            day = (" on " if site.get("why") == "refused" else "; tried ") + f"{t.strftime('%b')} {t.day}"
+        except ValueError:
+            pass
+        lead = f"We couldn't read {nm}'s website ({why}{day}), so we don't know its deals"
+    else:
+        lead = f"We haven't read {nm}'s website yet, so we don't know its deals"
+    old = f"No deals known for {name}"
+    if not say.startswith(old):
+        return say                       # another lead (an area not read, paging): already says what is known
+    rest = say[len(old):]
+    if rest.startswith(", and no other deals found near"):
+        rest = ". No other deals found near" + rest[len(", and no other deals found near"):]
+    elif not rest.startswith("."):
+        rest = "."
+    out = lead + rest
+    if len(out) > SAY_MAX:               # the nearby offers after it are dropped before the honest lead is cut
+        out = lead + "."
+    return out
 
 
 def _say(deals: list[dict], also: list[dict], raws: dict, cov: dict, area: str, intent: dict, radius_m: float,
@@ -5344,6 +5400,13 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         out["alternatives"] = shaped_alts
     if focus:
         out["match"] = {"venue": _clean(focus["name"], 80), "deals": sum(1 for d in shaped if d.get("rank_tier") == _rank.TIER_FOCUS)}
+        site = focus_site(focus, vstate) if not out["match"]["deals"] else None
+        if site:
+            # (2026-12-16) the named venue's own site was not read (refused, not yet, none on file): said as such,
+            # never "No deals known" as if it had been read and showed none
+            out["match"]["site"] = site
+            if not paging:
+                out["say"] = focus_unread_say(out.get("say") or "", focus["name"], site)
         # (2026-12-14) the name asked is not the name we hold ("Crust and Brew" for the map's "Crust Pizzeria" at the
         # same address, or matched by its website): said, so nobody is told about another place without knowing it
         said = asked_name(q_text0, focus.get("phrase")) if not focus.get("brand") else None

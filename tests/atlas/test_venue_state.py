@@ -322,6 +322,65 @@ def test_own_pacing_is_not_an_unreadable_site():
         con.commit()
 
 
+def test_a_named_venue_whose_site_refused_us_is_not_no_deals_known():
+    """(2026-12-16, Crust & Brew) The finder renamed the venue and enrolled its new site (page_watch screened_none /
+    no_offers at NEVER_SCREENED: no read made); the site then refused us (a rest on the refusal ladder, in the store's
+    meta). The answer said "No deals known for Crust & Brew" as if the site had been read and showed none."""
+    from dealfinder.atlas import site_finder as F
+    assert VS.NEVER_SCREENED == F.NEVER_SCREENED
+    v = venue(P, -400, 0, "Crust & Brew", website="https://crustandbrew.example")
+    F.enroll(con, [(v, "https://crustandbrew.example")])
+    w = venue(P, -420, 0, "Enrolled Bar", website="https://enrolled.example")
+    F.enroll(con, [(w, "https://enrolled.example")])
+    now = datetime.now(timezone.utc).timestamp()
+    rest = lambda at, until, kind="refusal": json.dumps({"level": 1, "at": at, "until": until, "status": 403,  # noqa: E731
+                                                          "why": "HTTP 403", "n": 1, "kind": kind, "cleared": None})
+    con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("ladder:crustandbrew.example", rest(now - 86400, now + 86400)))
+    # a rest that ended, a cleared key, a shared platform's path and a page key: none of them says the site refused
+    x = venue(P, -440, 0, "Old Rest Bar", website="https://oldrest.example")
+    con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("ladder:oldrest.example", rest(now - 9 * 86400, now - 86400)))
+    con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("ladder:enrolled.example/menu", rest(now, now + 86400, "robots")))
+    con.commit()
+    try:
+        st = {x_["venue_id"]: x_ for x_ in ask(P, radius_m=800, fields="full")["nearby_venues"]}
+        day = datetime.fromtimestamp(now - 86400, timezone.utc).date().isoformat()
+        assert st[v] == {**st[v], "state": "unreadable", "why": "refused", "checked": day}, st[v]
+        assert st[w]["state"] == "not_yet_checked", ("an enrolment row is no read", st[w])
+        assert st[x]["state"] == "not_yet_checked", ("a rest that ended says nothing", st[x])
+        for q in ("Crust and Brew", "Crust & Brew"):
+            r = ask(P, q, radius_m=800)
+            assert r["match"]["venue"] == "Crust & Brew" and r["match"]["deals"] == 0, r.get("match")
+            assert r["match"]["site"] == {"state": "unreadable", "why": "refused", "checked": day}, r["match"]
+            assert r["say"].startswith("We couldn't read Crust & Brew's website (the site refused our reader on "), r["say"]
+            assert "so we don't know its deals" in r["say"] and "No deals known" not in r["say"], r["say"]
+            assert len(r["say"]) <= S.SAY_MAX
+        r = ask(P, "Enrolled Bar", radius_m=800)
+        assert r["say"].startswith("We haven't read Enrolled Bar's website yet, so we don't know its deals"), r["say"]
+        assert r["match"]["site"] == {"state": "not_yet_checked"}, r["match"]
+        # a site read and showing nothing, and a venue with no website: still "No deals known" (both are true)
+        r = ask(P, "Quiet Pub", radius_m=800)
+        assert r["say"].startswith("No deals known for Quiet Pub") and "site" not in r["match"], (r["say"], r["match"])
+        r = ask(P, "Corner Cafe", radius_m=800)
+        assert r["say"].startswith("No deals known for Corner Cafe") and "site" not in r["match"], (r["say"], r["match"])
+        # the lead alone stands when the nearby offers would run over SAY_MAX; a short answer keeps them
+        lead = S.focus_unread_say("No deals known for X. Nearby instead: " + "y" * 400 + ".", "X",
+                                  {"state": "unreadable", "why": "robots", "checked": "2026-12-15"})
+        assert lead == ("We couldn't read X's website (the site's robots.txt asks readers to stay out; tried Dec 15), "
+                        "so we don't know its deals."), lead
+        assert S.focus_unread_say("No deals known for X, and no other deals found near Here.", "X",
+                                  {"state": "not_yet_checked"}) == \
+            "We haven't read X's website yet, so we don't know its deals. No other deals found near Here."
+        assert S.focus_unread_say("Local spots here have not been checked.", "X", {"state": "not_yet_checked"}) == \
+            "Local spots here have not been checked.", "another lead is left as it is"
+    finally:
+        con.execute("DELETE FROM meta WHERE k IN ('ladder:crustandbrew.example', 'ladder:oldrest.example', "
+                    "'ladder:enrolled.example/menu')")
+        con.execute("DELETE FROM page_watch WHERE url IN ('https://crustandbrew.example', 'https://enrolled.example')")
+        con.execute("DELETE FROM rescreen_site WHERE url IN ('https://crustandbrew.example', 'https://enrolled.example')")
+        con.execute("DELETE FROM venues WHERE venue_id IN (?, ?, ?)", (v, w, x))
+        con.commit()
+
+
 def test_nearest_local_is_capped_at_a_drive():
     """(review of #99) no nearest_local row beyond NEAREST_MAX_M (40 km, about 25 mi; 80 km before)."""
     assert VS.NEAREST_MAX_M == 40_000

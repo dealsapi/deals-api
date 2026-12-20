@@ -52,6 +52,8 @@ SCHEMA_VERSION = 21                 # 2: time_window (atlas/windows.py); 3: deal
                                       #     ALTER on connect, NULL until `jobs h3-backfill` or the next write)
                                       # (2026-12-07, no bump) page_read (atlas/page_store.py: the text of every
                                       #     venue page read, switch ATLAS_PAGE_STORE; CREATE IF NOT EXISTS as 18)
+                                      # (2026-12-16, no bump) event_rule, event_deal (atlas/event_triggers.py:
+                                      #     sponsor deals a game turns on; created there by ensure(), as 18)
 
 # ---- vocabulary (the graph's dimensions) ----
 DAYPARTS = ("breakfast", "brunch", "lunch", "happy_hour", "dinner", "late_night")

@@ -252,8 +252,10 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
         if _pl.misspelt(t) is not None:
             return _city_answer(_pl.misspelt(t), info)
         from .geo import supported_areas
-        raise BadInput(f"unsupported {name}: this server does not geocode free text; send lat and lon, or one of "
-                       "the named areas", place_text=t, supported_metros=supported_metros(),
+        # (2026-12-16) ZIPs and US cities answer here too (above): said, so a caller is not told only the areas
+        raise BadInput(f"unsupported {name}: this server does not look up business names or street addresses; send "
+                       "lat and lon, a US ZIP code (\"92130\"), a US city (\"San Diego, CA\"), or one of the named "
+                       "areas", place_text=t, supported_metros=supported_metros(),
                        supported_areas=supported_areas())
     try:
         from .atlas import search as S
@@ -1509,7 +1511,7 @@ def _venue_answer(res: dict, out: dict) -> None:
         name = m["venue"]
         others = [d for d in res["deals"] if not mine(d)] + [d for d in res["chains"] if not mine(d)]
         res["deals"], res["chains"] = [d for d in res["deals"] if mine(d)], [d for d in res["chains"] if mine(d)]
-        res["match"] = {k: v for k, v in m.items() if k in ("venue", "deals", "venues", "asked")}
+        res["match"] = {k: v for k, v in m.items() if k in ("venue", "deals", "venues", "asked", "site")}
         label = f"not {name}: a nearby alternative"
     elif m.get("unknown"):
         others = res["deals"] + res["chains"]

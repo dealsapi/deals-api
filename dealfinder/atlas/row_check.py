@@ -301,6 +301,53 @@ def settle(con, ids: list[str] | None = None, asker=None, model: str | None = No
     return res
 
 
+FACTS_FAIL = "not in the unit's text"
+
+
+def facts_failed(con, since: str | None = None) -> list[str]:
+    """Rows this module failed on its code facts alone (meta row_check verdict fail, reason "not in the unit's text:
+    ..."), checked at or after `since`, still held by this module's failed mark and active, whose facts pass under the
+    current code (unit_check.facts on the row as stored and its unit now: no model call). The rows a fix to the facts
+    check would have let reach the model (2026-12-20: zero-padded hours such as "04:00 pm - 09:00 pm" failed every
+    row of their page). Reads only."""
+    from . import unit_check
+    out = []
+    for k, v in con.execute("SELECT k, v FROM meta WHERE k LIKE 'row_check:%' ORDER BY k"):
+        try:
+            d = json.loads(v) or {}
+        except (TypeError, ValueError):
+            continue
+        if d.get("verdict") != "fail" or not str(d.get("reason") or "").startswith(FACTS_FAIL):
+            continue
+        if since and str(d.get("at") or "") < since:
+            continue
+        did = k.split(":", 1)[1]
+        m = _mark_of(con, did)
+        if not (m and m.get("by") == SOURCE and m.get("class") == FAILED):
+            continue                     # released, dropped or held by someone else since: not ours to redo
+        if not con.execute("SELECT 1 FROM deals WHERE deal_id=? AND status='active'", (did,)).fetchone():
+            continue
+        listing, unit = unit_check.stored_listing(con, did), unit_for(con, did)
+        if listing is None or unit is None or unit_check.facts(unit, listing):
+            continue                     # still fails the facts (or no text): the verdict stands
+        out.append(did)
+    return out
+
+
+def requeue(con, ids: list[str]) -> int:
+    """Turn this module's failed mark on these rows back into the pending mark, so settle() checks them again. Only
+    marks by row-check of class row_check are touched. Caller commits. Returns how many."""
+    from . import not_deal
+    n = 0
+    for did in ids:
+        m = _mark_of(con, did)
+        if m and m.get("by") == SOURCE and m.get("class") == FAILED:
+            not_deal._mark(con, did, {"class": PENDING, "why": "re-check: the code facts check that failed it was "
+                                                               "fixed"}, SOURCE)
+            n += 1
+    return n
+
+
 # ------------------------------------------------------------------------------------------------ `jobs row-check`
 def add_parser(sub) -> None:
     p = sub.add_parser("row-check",
@@ -311,6 +358,9 @@ def add_parser(sub) -> None:
     p.add_argument("--since", default=None, help="rows first seen at or after this ISO time (dry run reads only)")
     p.add_argument("--dry-run", action="store_true", help="check and print; write nothing")
     p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--recheck-facts", action="store_true",
+                   help="(2026-12-20) rows this check failed on its code facts alone ('not in the unit's text') that "
+                        "pass the facts as the code stands now: check them again (with --since: failed at or after it)")
     p.add_argument("--exit-zero", action="store_true",
                    help="exit 0 when rows fail or stay pending (they are held either way): the morning's step, where "
                         "a failed row is the check working, not the job failing")
@@ -320,7 +370,13 @@ def cli(a) -> int:
     from . import netguard, store
     con = store.connect()
     ids = a.ids
-    if a.since:
+    if getattr(a, "recheck_facts", False):
+        ids = facts_failed(con, a.since)
+        print(json.dumps({"recheck_facts": len(ids)}))
+        if not a.dry_run:
+            requeue(con, ids)
+            con.commit()
+    elif a.since:
         ids = [r[0] for r in con.execute("SELECT deal_id FROM deals WHERE scope='venue' AND status='active' AND "
                                          "first_seen>=? ORDER BY first_seen", (a.since,))]
     with netguard.store_only("row-check", allow_llm=True):

@@ -126,7 +126,11 @@ def single_report_current(e: dict, today, valid_to=None) -> bool:
 # hosts where many unrelated businesses live under one registrable domain: only the full host can identify a venue
 SHARED_HOSTS = ("square.site", "wixsite.com", "squarespace.com", "weebly.com", "godaddysites.com", "business.site",
                 "wordpress.com", "blogspot.com", "linktr.ee", "carrd.co", "webflow.io", "myshopify.com",
-                "github.io", "site123.me", "popmenu.com", "bentobox.com", "getbento.com", "orderingapp.com")
+                "github.io", "site123.me", "popmenu.com", "bentobox.com", "getbento.com", "orderingapp.com",
+                # (2026-12-16, NYC outreach review: Commonwealth's row came from commonwealth-bar.vercel.app, an
+                # unofficial redesign its own site never links) free app-hosting platforms: one tenant per subdomain
+                "vercel.app", "netlify.app", "pages.dev", "web.app", "firebaseapp.com", "herokuapp.com",
+                "onrender.com", "glitch.me", "framer.website", "framer.ai", "replit.app", "lovable.app")
 _TWO_PART_TLDS = ("co.uk", "com.au", "co.nz", "com.mx", "co.jp", "com.br", "co.za")
 _GENERIC = {"the", "a", "an", "and", "of", "bar", "grill", "restaurant", "cafe", "kitchen", "pub", "tavern", "co",
             "company", "inc", "llc", "house", "room", "eatery", "bistro", "lounge", "cantina", "taqueria", "sd", "nyc"}
@@ -185,6 +189,22 @@ def _name_in_host(name: str | None, host: str) -> bool:
     if len(full.removeprefix("the")) >= 7 and full.removeprefix("the") in stem:   # 'Bar Ella' owns barellapb.com (its core, "ella", is too short alone)
         return True
     return len(stem) >= 6 and full.startswith(stem.removeprefix("the")) and len(stem) >= 0.6 * len(full)
+
+
+def name_host_owned(venue: dict | None, host: str) -> bool:
+    """(2026-12-16) A host named for the business counts as the venue's own site (_name_in_host), except a tenant of a
+    shared platform (SHARED_HOSTS: a free *.vercel.app, *.wixsite.com, ... subdomain) while the venue's website on file
+    is another, non-shared site: anyone can put a venue's name on a free subdomain (commonwealth-bar.vercel.app, an
+    unofficial redesign with other terms, while commonwealthbar.com is the bar's own). Pure."""
+    v = venue or {}
+    if not _name_in_host(v.get("name"), host):
+        return False
+    if not _in(host, SHARED_HOSTS):
+        return True
+    wh = host_of(v.get("website"))
+    if not wh or _in(wh, SOCIAL_HOSTS) or _in(wh, DIRECTORY_HOSTS) or _in(wh, EDITORIAL_HOSTS) or _in(wh, SHARED_HOSTS):
+        return True
+    return reg_domain(wh) == reg_domain(host)
 
 
 def claimed_site_ok(name: str | None, site: str | None) -> str | None:
@@ -596,7 +616,7 @@ def classify(url: str, venue: dict | None = None, brand_key: str | None = None) 
         if wh and not _in(wh, SOCIAL_HOSTS) and not _in(wh, DIRECTORY_HOSTS) and not _in(wh, EDITORIAL_HOSTS):
             if h == wh or (not _in(wh, SHARED_HOSTS) and reg_domain(h) == reg_domain(wh)):
                 return "venue_site"
-        if _name_in_host(venue.get("name"), h):
+        if name_host_owned(venue, h):
             return "venue_site"
     if _in(h, DIRECTORY_HOSTS) or _in(h, DEAL_LISTING_HOSTS):
         return "directory"

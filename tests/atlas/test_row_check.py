@@ -342,6 +342,41 @@ def test_review211_an_orphan_staged_row_is_swept():
     assert con.execute("SELECT 1 FROM deals WHERE deal_id=?", (kept,)).fetchone() is not None
 
 
+def test_2026_12_20_recheck_facts_requeues_only_code_fact_fails_that_now_pass():
+    from dealfinder.atlas import holds
+    con = fresh_db()
+    with On():
+        with RC.staged():
+            ok = _write(con, "Taco Tuesday: $2 tacos", "taco tuesday $2 tacos all day long", days=[1])
+            still = _write(con, "Happy hour: $4 drafts", "happy hour monday - friday 4pm - 7pm $5 drafts",
+                           items=[{"name": "drafts", "price": 4.0}])
+            model = _write(con, "Happy hour: $5 drafts", "happy hour monday - friday 4pm - 7pm $5 drafts",
+                           items=[{"name": "drafts", "price": 5.0}])
+            old = _write(con, "Kids cheeseburger $7", "kids menu cheeseburger $7",
+                         items=[{"name": "cheeseburger", "price": 7.0}])
+    # as the 12-20 morning left them: failed by row-check, three on the code facts (one long ago), one by the model
+    for did, reason, at in ((ok, "not in the unit's text: hours_not_in_unit:16:00", "2031-12-20T08:00:00+00:00"),
+                            (still, "not in the unit's text: price_not_in_unit:4", "2031-12-20T08:00:00+00:00"),
+                            (model, "hours do not match the text", "2031-12-20T08:00:00+00:00"),
+                            (old, "not in the unit's text: hours_not_in_unit:16:00", "2031-12-01T08:00:00+00:00")):
+        N._mark(con, did, {"class": RC.FAILED, "why": "row check: " + reason}, RC.SOURCE, at=at)
+        con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"row_check:{did}", json.dumps(
+            {"verdict": "fail", "reason": reason, "class": None, "by": "check:x", "at": at})))
+    con.commit()
+    assert RC.facts_failed(con, "2031-12-20") == [ok]
+    assert sorted(RC.facts_failed(con)) == sorted([ok, old])
+    # a hold someone else wrote is not ours
+    holds.put(con, N.HOLD_KEY, old, json.dumps({"class": "per_user", "why": "x", "by": "owner"}))
+    assert RC.facts_failed(con) == [ok]
+    assert RC.requeue(con, [ok, still, old]) == 2 and mark(con, ok)["class"] == RC.PENDING
+    assert mark(con, old)["by"] == "owner"
+    r = RC.settle(con, [ok], asker=answer(), workers=1)
+    assert r["pass"] == 1, r
+    assert mark(con, ok) is None and mark(con, model)["class"] == RC.FAILED
+    v = con.execute("SELECT v FROM meta WHERE k=?", (f"row_check:{ok}",)).fetchone()[0]
+    assert json.loads(v)["verdict"] == "pass"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
     ok = 0

@@ -1,10 +1,12 @@
 """Chains' marketing emails as a chain-offer source (2026-12-15; docs/DECISIONS.md "2026-12-15: Chain promos from
 their marketing emails").
 
-For chains under a per-brand read policy (flagged privately in the seeds), a
-business address, promos@dealsapi.dev, was subscribed by hand-equivalent browser use to the chain's public newsletter.
-Cloudflare Email Routing hands that address to the promos-inbox Email Worker (workers/promos-inbox), which keeps only
-mail from the chains' own domains (allow_domains below) in a Durable Object. This module is the Mac side:
+A business address, promos@dealsapi.dev, is subscribed by hand-equivalent browser use to chains' public email-only
+newsletters (any chain in data/seed/chain_seed.json or brand_pages.json; first those whose sites we cannot read), and
+to a few sports teams' newsletters. Each sign-up, skip and terms check is a line in a private log outside the repo
+(signup_log()). Cloudflare Email Routing hands the address to the promos-inbox Email Worker (workers/promos-inbox),
+which keeps only mail from the subscribed senders' own domains (allow_domains below, built at deploy time from the
+seeds and that log) in a Durable Object. This module is the Mac side:
 
     python -m dealfinder.atlas.chain_email allow-domains   # the Worker's sender allowlist (ops/promos-inbox-deploy.sh)
     python -m dealfinder.atlas.chain_email pull            # new messages -> the private inbox folder; then deleted remotely
@@ -28,6 +30,8 @@ Rules:
   personalised offers (birthday, "just for you", "we miss you", our own address in the offer), single-use or personal
   codes, and offers tied to one store. Bar-drink-only offers are stored like any chain's and the ranker keeps them out
   unless the ask names drinks (rank: drinks_only), the existing rule.
+- Every chain's mail is read under the same rules, whatever else the seeds say about the chain. A team's newsletter
+  (kind "team" in the log) is kept and marked read, but nothing from it is proposed: a team is not a chain.
 - Read policy (atlas/brand_policy.py): a chain set to `stop` gets nothing from its emails (not ingested, and
   discover.withdraw_stopped_brands ends its served offers, these included). `read` and `consented` ingest. The global
   ATLAS_BRAND_READ_POLICY switch governs automated reading of a chain's SITE; mail the chain sends us is not a site read,
@@ -62,8 +66,11 @@ QUOTE_MAX = 160
 EMAIL_FRESH_DAYS = 30          # an email offer with no stated end lapses this long after its newest email
 TEXT_MAX = 60_000              # the email text given to the extractor and kept in chain_page
 ON = _switch("ATLAS_CHAIN_EMAIL")
-# shared parent-company domains in the seeds that are not one chain's own sending address
-SHARED = {"inspirebrands.com"}
+# shared parent-company domains in the seeds that are not one chain's own sending address, and shared email / SMS
+# services a sign-up may name (their mail could come from anyone's account): never on the allowlist
+SHARED = {"inspirebrands.com", "attn.tv", "attentivemobile.com", "sendgrid.net", "mailchimp.com", "mcsv.net",
+          "klaviyomail.com", "exacttarget.com", "salesforce.com", "braze.com", "iterable.com", "sparkpostmail.com",
+          "amazonses.com", "mailgun.org", "constantcontact.com", "rsgsv.net", "hubspotemail.net"}
 
 
 def _host(u: str) -> str:
@@ -84,7 +91,8 @@ def inbox_dir() -> Path:
 def _extra_domains() -> dict[str, list[str]]:
     """A chain's sending domains beside its seed domains (a separate brand domain it mails from), kept privately:
     {chain key: [domain, ...]} in ATLAS_PROMOS_EXTRA_DOMAINS (default deals-api-data/promos_extra_domains.json). Only a
-    chain's own domains, never a shared email service's (its subdomains of the brand domain need no entry)."""
+    chain's own domains, never a shared email service's (its subdomains of the brand domain need no entry). A key
+    listed here is allowlisted even before the sign-up log has it (an empty list: the seed domains)."""
     p = Path(os.environ.get("ATLAS_PROMOS_EXTRA_DOMAINS") or _data_dir() / "promos_extra_domains.json")
     try:
         d = json.loads(p.read_text())
@@ -93,23 +101,88 @@ def _extra_domains() -> dict[str, list[str]]:
     return {str(k): [_host(x) for x in v if x] for k, v in d.items() if isinstance(v, list)} if isinstance(d, dict) else {}
 
 
+def signup_log() -> Path:
+    """The private sign-up log (one JSON object a line: chain, result, kind, domains, form_url, notes, ...), kept
+    outside the repo: ATLAS_PROMOS_SIGNUP_LOG, default deals-api-data/outreach/email-promos.jsonl."""
+    p = os.environ.get("ATLAS_PROMOS_SIGNUP_LOG")
+    return Path(p) if p else _data_dir() / "outreach" / "email-promos.jsonl"
+
+
+# a log result that means mail is (or is about to be) sent to us: the allowlist keeps it
+SUBSCRIBED = {"signed_up", "confirmed", "pending_confirm"}
+
+
+def _signups() -> dict[str, dict]:
+    """{log key: {"kind", "domains", "result"}}: the newest result per chain or team in the sign-up log (a later
+    `unsubscribed` or `withdrawn` line replaces an earlier `signed_up`). Unreadable lines are skipped."""
+    out: dict[str, dict] = {}
+    try:
+        lines = signup_log().read_text().splitlines()
+    except OSError:
+        return {}
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or not d.get("chain") or not d.get("result"):
+            continue
+        out[str(d["chain"])] = {"kind": "team" if d.get("kind") == "team" else "chain", "result": str(d["result"]),
+                                "domains": [_host(x) for x in d.get("domains") or [] if x],
+                                "name": d.get("name")}
+    return out
+
+
+@lru_cache(maxsize=1)
+def seed_chains() -> dict[str, dict]:
+    """{brand key: {"name", "domains"}} for every chain in the two seeds (data/seed/brand_pages.json, chain_seed.json):
+    whichever chain a mail comes from, it is read under the same rules."""
+    out: dict[str, dict] = {}
+    for k, v in json.loads((SEED / "brand_pages.json").read_text())["brands"].items():
+        if isinstance(v, dict):
+            out[k] = {"name": v.get("brand") or k,
+                      "domains": sorted({_host(d) for d in v.get("domains") or [] if d and _host(d) not in SHARED})}
+    for c in json.loads((SEED / "chain_seed.json").read_text())["chains"]:
+        if not isinstance(c, dict):
+            continue
+        k = c.get("key") or c.get("brand_key") or str(c.get("name") or "").lower()
+        doms = {_host(x) for x in [c.get("domain"), c.get("website"), *(c.get("domains") or [])] if x}
+        doms = {d for d in doms if d and d not in SHARED}
+        if k in out:
+            out[k]["domains"] = sorted(set(out[k]["domains"]) | doms)
+        else:
+            out[k] = {"name": c.get("name") or k, "domains": sorted(doms)}
+    return out
+
+
+def _seed_key(key: str) -> str | None:
+    from . import verify
+    want = verify.alias_key(key)
+    seeds = seed_chains()
+    if key in seeds:
+        return key
+    return next((k for k in seeds if verify.alias_key(k) == want), None)
+
+
 @lru_cache(maxsize=1)
 def email_chains() -> dict[str, dict]:
-    """{brand key: {"name", "domains"}} for every chain the two seeds flag for the per-brand read policy. (The flag
-    itself is not kept: which chains carry it is private, and the public export strips it from the seeds.)"""
+    """{key: {"name", "domains", "kind"}} for every sender we subscribed to: each chain or team the sign-up log
+    records as subscribed (SUBSCRIBED), with the chain's seed domains plus the domains the log line names, and every
+    key in the private extra-domains file (the operator adds a chain there BEFORE signing up, so its confirmation
+    mail is kept). A team (kind "team") is not a seed chain: its mail is kept, its offers are not proposed to the
+    chain table. Any chain in the seeds may be here; no other flag decides it."""
     out: dict[str, dict] = {}
-    bp = json.loads((SEED / "brand_pages.json").read_text())["brands"]
-    for k, v in bp.items():
-        if v.get("read_policy"):
-            out[k] = {"name": v.get("brand") or k, "domains": [d for d in v.get("domains") or [] if d not in SHARED]}
-    for c in json.loads((SEED / "chain_seed.json").read_text())["chains"]:
-        if isinstance(c, dict) and c.get("read_policy"):
-            k = c.get("key") or c.get("brand_key") or str(c.get("name") or "").lower()
-            doms = [_host(x) for x in [c.get("domain"), c.get("website"), *(c.get("domains") or [])] if x]
-            out.setdefault(k, {"name": c.get("name") or k, "domains": sorted({d for d in doms if d})})
-    for k, extra in _extra_domains().items():
-        if k in out:
-            out[k]["domains"] = sorted(set(out[k]["domains"]) | set(extra))
+    extra = _extra_domains()
+    subs = {k: v for k, v in _signups().items() if v["result"] in SUBSCRIBED}
+    for k in sorted(set(subs) | set(extra)):
+        v = subs.get(k) or {"kind": "chain" if _seed_key(k) else "team", "domains": [], "name": None}
+        sk = _seed_key(k) if v["kind"] == "chain" else None
+        seed = seed_chains().get(sk) or {} if sk else {}
+        doms = set(seed.get("domains") or []) | set(v["domains"]) | set(extra.get(k) or [])
+        key = sk or k
+        cur = out.setdefault(key, {"name": seed.get("name") or v.get("name") or k, "domains": [],
+                                   "kind": "chain" if sk else v["kind"]})
+        cur["domains"] = sorted(set(cur["domains"]) | {d for d in doms if d and d not in SHARED})
     return out
 
 
@@ -118,20 +191,29 @@ def allow_domains() -> list[str]:
 
 
 def chain_of(domain: str | None) -> str | None:
-    """The chain key whose own domain (or a subdomain of it) sent the mail; the longest matching domain wins."""
+    """The chain (or team) key whose own domain (or a subdomain of it) sent the mail; the longest matching domain
+    wins. The subscribed senders first, then any seed chain (a withdrawn chain's late mail still finds its chain, and
+    its `stop` policy)."""
     d = _host(domain or "")
     if not d:
         return None
-    best = None
-    for k, v in email_chains().items():
-        for x in v["domains"]:
-            if x and (d == x or d.endswith("." + x)) and (best is None or len(x) > best[1]):
-                best = (k, len(x))
-    return best[0] if best else None
+    for chains in (email_chains(), seed_chains()):
+        best = None
+        for k, v in chains.items():
+            for x in v["domains"]:
+                if x and (d == x or d.endswith("." + x)) and (best is None or len(x) > best[1]):
+                    best = (k, len(x))
+        if best:
+            return best[0]
+    return None
+
+
+def is_team(key: str | None) -> bool:
+    return bool(key) and (email_chains().get(key) or {}).get("kind") == "team"
 
 
 def chain_name(key: str) -> str:
-    return (email_chains().get(key) or {}).get("name") or str(key).title()
+    return (email_chains().get(key) or seed_chains().get(key) or {}).get("name") or str(key).title()
 
 
 # ------------------------------------------------------------------------------------------------------- pull
@@ -380,7 +462,7 @@ def ingest(con=None, extract=None, now: datetime | None = None, files: list[Path
     con = con or store.connect()
     now = now or datetime.now(timezone.utc)
     extract = extract or llm_extract
-    res = {"messages": 0, "new": 0, "admin": 0, "unknown_sender": 0, "stopped": 0, "offers": 0, "proposed": 0,
+    res = {"messages": 0, "new": 0, "admin": 0, "unknown_sender": 0, "team": 0, "stopped": 0, "offers": 0, "proposed": 0,
            "rejected": {}, "drink_only": 0, "errors": [], "propose": {}}
     for f in files if files is not None else _files():
         res["messages"] += 1
@@ -398,6 +480,9 @@ def ingest(con=None, extract=None, now: datetime | None = None, files: list[Path
         if not m["chain"]:
             res["unknown_sender"] += 1
             done["result"] = "unknown_sender"
+        elif is_team(m["chain"]):
+            res["team"] += 1
+            done["result"] = "team_newsletter"
         elif brand_policy.policy(m["chain"]) == "stop":
             res["stopped"] += 1
             done["result"] = "chain_stopped"
@@ -481,7 +566,19 @@ def withdraw(chain: str, note: str | None = None) -> dict:
     address; an https link is opened in the browser). Nothing is clicked here."""
     from . import brand_policy
     entry = brand_policy.set_policy(chain, "stop", note=note or f"withdrawn from email promos {_now()[:10]}")
-    return {"chain": chain, "policy": entry, "unsubscribe": newest_unsubscribe(chain)}
+    unsub = newest_unsubscribe(chain)
+    log_signup({"chain": chain, "result": "withdrawn", "notes": note or "chain asked us to stop"})
+    return {"chain": chain, "policy": entry, "unsubscribe": unsub}
+
+
+def log_signup(entry: dict) -> None:
+    """Append one line to the private sign-up log (a `withdrawn` or `unsubscribed` line takes the sender off the
+    allowlist at the next deploy)."""
+    p = signup_log()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as f:
+        f.write(json.dumps({"at": _now(), **entry}) + "\n")
+    email_chains.cache_clear()
 
 
 def status(con=None) -> dict:
@@ -494,7 +591,10 @@ def status(con=None) -> dict:
         by_chain[d.get("chain") or "?"] = by_chain.get(d.get("chain") or "?", 0) + 1
     offers = con.execute("SELECT status, COUNT(*) FROM chain_offer WHERE sources LIKE ? GROUP BY status",
                          (f'%"kind": "{KIND}"%',)).fetchall()
-    return {"stored_files": len(files), "ingested": len(done), "by_chain": by_chain,
+    subs = email_chains()
+    return {"subscribed": {"chains": sum(1 for v in subs.values() if v["kind"] == "chain"),
+                           "teams": sum(1 for v in subs.values() if v["kind"] == "team")},
+            "allow_domains": len(allow_domains()), "stored_files": len(files), "ingested": len(done), "by_chain": by_chain,
             "email_offers": {s: n for s, n in offers}}
 
 

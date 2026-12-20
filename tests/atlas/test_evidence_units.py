@@ -277,6 +277,26 @@ def test_checker_facts_fail_without_a_model_call():
     assert out["verdict"] == "fail" and not calls, out
 
 
+def test_2026_12_20_facts_read_zero_padded_hours_dotted_minutes_m_f_and_hyphened_cents():
+    # a site builder's specials widget prints every window as "04:00 pm - 09:00 pm": 1,238 hour misses on 12-20 were
+    # these, the padding read as part of a longer number
+    unit = dict(UNIT, body="taco tuesday $2 tacos 04:00 pm - 09:00 pm | fish fry $15.99 11:00 am - 02:00 am "
+                           "lunch special $9.99 11:00 am - 02:30 pm | late 00:30")
+    for hm in ("16:00", "21:00", "11:00", "02:00", "14:30", "00:30"):
+        assert C._hour_in(hm, C.unit_words(unit)), hm
+    for hm in ("19:00", "15:00", "22:00", "01:00", "18:00"):        # hours the text does not give still miss
+        assert not C._hour_in(hm, C.unit_words(unit)), hm
+    assert C._hour_in("14:30", "lunch bento 11am-2.30pm") and not C._hour_in("14:30", "lunch $2.30 pm")
+    hh = dict(OFFER, windows=[{"days": [0, 1, 2, 3, 4], "start": "17:00", "end": "19:00"}],
+              items=[{"name": "beer & seltzer", "price": 6}])
+    assert C.facts(dict(UNIT, body="bar happy hour m-f 5-7 pm beer & seltzer $6"), hh) == []
+    assert C.facts(dict(UNIT, body="bar happy hour 5-7 pm beer & seltzer $6"), hh) == ["days_not_in_unit"]
+    assert C.facts(dict(UNIT, body="pm-f 5-7 pm beer & seltzer $6"), hh) == ["days_not_in_unit"]
+    wings = dict(OFFER, items=[{"name": "wings", "price": 0.25}], windows=[])
+    assert C.facts(dict(UNIT, body="wednesday 25-cent wings line dancing 7pm"), wings) == []
+    assert C.facts(dict(UNIT, body="wednesday 35-cent wings"), wings) == ["price_not_in_unit:0.25"]
+
+
 def test_checker_judge_and_no_verdict():
     ok = {"stated": True, "class": "deal", "prices_right": True, "days_right": True, "hours_right": True,
           "missing_condition": None, "note": "ok"}

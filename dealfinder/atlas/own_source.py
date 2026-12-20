@@ -63,7 +63,7 @@ def is_own_page(url: str | None, venue: dict | None) -> bool:
     own = own_site_of(venue)
     if own and _site(url) == own:
         return True
-    return verify._name_in_host((venue or {}).get("name"), verify.host_of(url))
+    return verify.name_host_owned(venue, verify.host_of(url))
 
 
 def own_source(e: dict, venue: dict | None) -> bool:
@@ -135,7 +135,7 @@ def candidate_pages(con, venue: dict) -> list[str]:
     if own:
         sites.add(own)
     for (site,) in con.execute("SELECT DISTINCT site FROM site_page WHERE status='ok'"):
-        if site and "/" not in site and verify._name_in_host(venue.get("name"), site):
+        if site and "/" not in site and verify.name_host_owned(venue, site):
             sites.add(site)
     out: list[str] = []
     for s in sorted(sites):

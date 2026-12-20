@@ -28,7 +28,8 @@ States (exactly one per venue, first that applies):
                             parked, closed (the site says the venue closed) or not_own_site (the website on file is
                             another business's), or a watched page whose last read was refused / failed (review of
                             #99: not a fetch our own pacing put off, "paced: ..." / "robots.txt not read: ...": no read
-                            was made, so that site stays not_yet_checked); `why` and `checked` say which and when
+                            was made, so that site stays not_yet_checked), or a host resting on the refusal ladder
+                            (refused / robots; _resting_refusals); `why` and `checked` say which and when
   no_website_on_file        no own website on file: no website, or only a social / directory / delivery page
                             (`website` = "social_or_directory" then). Said as "no website found yet", never "has no
                             website": (review of #99) a second venue-data layer has a site for about 41% of these
@@ -61,6 +62,7 @@ WHY_TEXT = {"refused": "the site refused our reader", "robots": "the site's robo
             "script_only": "the site shows nothing without scripts", "dead": "the website is down",
             "parked": "the web address is parked", "closed": "the site says the venue has closed",
             "not_own_site": "the website on file is not the venue's own", "held": "offers found, held until confirmed"}
+NEVER_SCREENED = "2000-01-01T00:00:00+00:00"   # site_finder.NEVER_SCREENED: an enrolled site's checked_at, no read made
 LIST_MAX = 10                    # nearby_venues in a lean answer (nearest first); fields=full: LIST_MAX_FULL
 LIST_MAX_FULL = 40
 
@@ -103,11 +105,12 @@ def host_index(force: bool = False) -> dict:
             return _IDX["hosts"]
         hosts: dict = {}
         try:
-            for url, at, outcome, err in store.connect().execute(
+            con = store.connect()
+            for url, at, outcome, err in con.execute(
                     "SELECT url, checked_at, outcome, error FROM page_watch WHERE scope='venue' AND checked_at IS NOT NULL"):
                 h = _host(url)
-                if not h:
-                    continue
+                if not h or at == NEVER_SCREENED:
+                    continue             # (2026-12-16) a site enrolled for its first rescreen: no read was made yet
                 e = hosts.setdefault(h, {})
                 if outcome in OFFER_OUTCOMES:
                     k = "offer"
@@ -126,10 +129,40 @@ def host_index(force: bool = False) -> dict:
                         e["bad"] = (err, at)
                 elif _newer(at, e.get(k)):
                     e[k] = at
+            _resting_refusals(con, hosts)
         except sqlite3.Error:
             hosts = {}
         _IDX.update(until=now + INDEX_TTL_S, db=db, hosts=hosts)
         return hosts
+
+
+def _resting_refusals(con, hosts: dict, now: float | None = None) -> None:
+    """(2026-12-16) A host now resting on the refusal ladder (the store's copy, meta `ladder:<host>`, which
+    watch.ladder_sync keeps in step with the shared rest file) refused our reader or its robots.txt shut it out, and
+    will not be asked until the rest ends: a read was tried and failed, so its venues are `unreadable` (refused /
+    robots), never `not_yet_checked` and never `checked_none`. Crust & Brew (crustandbrew.com) refused the finder's
+    screen on 12-15; its enrolment row read as "checked, no offers" and the answer said "No deals known". Only a whole
+    host's key counts (a shared platform's path or a robots page key holds a '/'), and only while it rests: a cleared
+    key (until 0) or a rest that ended says nothing, so the site is read again on its schedule."""
+    import json
+    from datetime import datetime, timezone
+    now = time.time() if now is None else now
+    for k, v in con.execute("SELECT k, v FROM meta WHERE k LIKE 'ladder:%'"):
+        h = k[len("ladder:"):].lower().removeprefix("www.")
+        if not h or "/" in h or not v or not v.startswith("{"):
+            continue
+        try:
+            s = json.loads(v)
+            until, at = float(s.get("until") or 0), float(s.get("at") or 0)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        why = {"refusal": "refused", "robots": "robots"}.get(s.get("kind"))
+        if not why or until <= now or not at:
+            continue
+        iso = datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")
+        e = hosts.setdefault(h, {})
+        if _newer(iso, (e.get("bad") or (None, None))[1]):
+            e["bad"] = (why, iso)
 
 
 def _day(iso: str | None) -> str | None:

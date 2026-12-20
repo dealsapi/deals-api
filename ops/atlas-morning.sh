@@ -145,6 +145,17 @@ if [[ "${ATLAS_CHAIN_EMAIL:-1}" != "0" ]]; then
   (( rc != 0 )) && failed=1
 fi
 step chain-review chain-review "${REVIEW_ARGS[@]}"
+# (2026-12-16, docs/DECISIONS.md "Event-trigger sponsor deals") after the chain steps, before serving is rebuilt:
+# yesterday's finals (each team's own time zone) from the scores provider (Keychain balldontlie-api-key; none: logged
+# and skipped), the sponsor rules evaluated, one dated deal per rule that fired, past windows expired. Idempotent,
+# non-fatal, no venue or chain site fetched. ATLAS_EVENT_TRIGGERS=0 skips it
+if [[ "${ATLAS_EVENT_TRIGGERS:-1}" != "0" ]]; then
+  say "start event-triggers"
+  "$PY" -m dealfinder.atlas.event_triggers morning
+  rc=$?
+  say "end event-triggers (exit $rc)"
+  (( rc != 0 )) && failed=1
+fi
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 step tiers tiers --no-fetch
 # (review of #84) the fetching is over: the lock is released before catch-up, which sends no request and may run for

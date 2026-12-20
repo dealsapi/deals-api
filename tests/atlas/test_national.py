@@ -8,6 +8,7 @@ itself (onboard.run_parallel) and the backup are replaced by fakes.
 import _nomodel  # noqa: F401  (review of #81) first: no test reaches a model (tests/atlas/_nomodel.py)
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -22,6 +23,7 @@ os.environ["ATLAS_VENUE_LAYERS"] = "0"
 os.environ["ATLAS_MORNING_LOCK"] = str(TMP / ".morning.lock")
 os.environ["ATLAS_OSM_EXTRACT"] = str(TMP / "extract.sqlite")
 os.environ["ATLAS_NATIONAL_QUEUE"] = str(TMP / "queue.json")
+os.environ["ATLAS_NATIONAL_FIRST"] = str(TMP / "first.json")        # none unless a test writes it
 os.environ.pop("DEALFINDER_PUBLIC", None)
 sys.path.insert(0, str(ROOT))
 
@@ -322,6 +324,51 @@ def test_big_cities_first_by_population_then_the_rest():
         N.BIG_CITIES = was
 
 
+def test_named_areas_go_first_in_their_order_then_the_100k_list():
+    big = [{"geoid": "0600002", "name": "Bigtown", "state": "CA", "pop2024": 250000},
+           {"geoid": "4009050", "name": "Broken Arrow", "state": "OK", "pop2024": 122756}]
+    rows = [{"spec": "census:0600002", "key": "census:0600002", "name": "Bigtown", "kind": "place", "venues_est": 10,
+             "sites_est": 5},
+            {"spec": "census:0681344", "key": "census:0681344", "name": "Upland, CA", "kind": "place", "venues_est": 9,
+             "sites_est": 4},
+            {"spec": "census:0699999", "key": "census:0699999", "name": "Dense Town", "kind": "place", "venues_est": 900,
+             "sites_est": 500}]
+    first = [{"key": "census:4009050", "name": "Broken Arrow, OK"}, {"key": "census:0681344", "name": "Upland, CA"},
+             {"key": "census:0688888", "name": "Nowhere, CA"}]
+    out = N.order(rows, big, first)
+    # in the file's order, a row even for one the counts never saw; then the 100k+ list; then the rest
+    assert [c["key"] for c in out] == ["census:4009050", "census:0681344", "census:0688888", "census:0600002",
+                                       "census:0699999"], out
+    assert out[0]["pop2024"] == 122756 and out[1]["sites_est"] == 4 and out[2]["name"] == "Nowhere, CA"
+    assert [c["key"] for c in N.order(rows, big, [])] == ["census:0600002", "census:4009050", "census:0681344",
+                                                         "census:0699999"]
+    # read from FIRST; a broken file is no list, never a failed run
+    path = Path(os.environ["ATLAS_NATIONAL_FIRST"])
+    try:
+        path.write_text(json.dumps({"areas": first + [{"key": "bbox:1,2,3,4"}]}))
+        assert [a["key"] for a in N.first_areas()] == [a["key"] for a in first]
+        assert [c["key"] for c in N.order(rows, big)][:3] == ["census:4009050", "census:0681344", "census:0688888"]
+        path.write_text("{not json")
+        assert N.first_areas() == []
+    finally:
+        path.unlink(missing_ok=True)
+    # once a named area is done the loop skips it like any other
+    con = fresh_db()
+    con.execute("INSERT INTO onboarded_area (area_key, name, status) VALUES ('census:4009050', 'BA', 'complete')")
+    con.commit()
+    done = N.done_areas(con)
+    assert [c["key"] for c in out if c["key"] not in done][0] == "census:0681344"
+
+
+def test_the_committed_first_list_names_census_places():
+    from dealfinder.atlas import onboard as O
+    f = json.loads((ROOT / "data" / "seed" / "national_first.json").read_text())
+    keys = [a["key"] for a in f["areas"]]
+    assert len(keys) == len(set(keys)) and all(re.fullmatch(r"census:\d{7}", k) for k in keys), keys
+    assert keys[0] == "census:4009050" and all(a.get("why") and a.get("name") for a in f["areas"])
+    assert N.first_areas(ROOT / "data" / "seed" / "national_first.json") == f["areas"]
+
+
 def test_a_nearly_screened_area_counts_and_rests_then_is_taken_again():
     con = fresh_db()
     now = datetime.now(timezone.utc)
@@ -334,6 +381,52 @@ def test_a_nearly_screened_area_counts_and_rests_then_is_taken_again():
     con.commit()
     assert N.done_areas(con, now) == {"census:1", "census:4"}          # 2: leftovers retried after RETRY_D days
     assert N.onboarded(con) == {"census:1", "census:2", "census:4"}
+
+
+def _report(name, read, stopped="no", cap="none"):
+    p = TMP / f"onboard-{name}.md"
+    p.write_text(f"# Onboarding {name}\n\n- Run: a -> b, wall 336 s; status **partial** (58 sites left); max sites {cap}\n"
+                 f"- Map: 1 tiles\n\n- This run: {read} sites read (verdicts {{}}), 0 by a recent website-check verdict, "
+                 f"0 to retry; requests 9; extra deal / menu pages read by the always-follow rule: 0; stopped: {stopped}\n")
+    return str(p)
+
+
+def test_a_settled_area_rests_whatever_its_share():
+    # (2026-12-16) Jacksonville at 94.5%: its last run read its pool to the end and found 1 site; taken again every run
+    con = fresh_db()
+    now = datetime.now(timezone.utc)
+    rows = [("census:s1", 1054, 996, now, _report("s1", 1)),                        # settled: 1 read, uncut
+            ("census:s2", 1054, 996, now, _report("s2", 40)),                       # still reading sites: take again
+            ("census:s3", 373, 101, now, _report("s3", 0, "stop time (after mapping)")),   # cut short
+            ("census:s4", 373, 101, now, _report("s4", 2, cap="50")),               # a capped run proves nothing
+            ("census:s5", 1054, 996, now - timedelta(days=9), _report("s5", 1)),   # settled, but RETRY_D passed
+            ("census:s6", 1054, 996, now, str(TMP / "missing.md")),                 # no report: take again
+            ("census:s7", 1054, 996, now, _report("s7", 21))]                       # 21 <= 2% of 1054: settled
+    for k, si, sc, last, rep in rows:
+        con.execute("INSERT INTO onboarded_area (area_key, name, status, sites, screened, last_run_at, last_report) "
+                    "VALUES (?,?,?,?,?,?,?)", (k, k, "partial", si, sc, last.isoformat(), rep))
+    con.commit()
+    assert N.done_areas(con, now) == {"census:s1", "census:s7"}, N.done_areas(con, now)
+    # settled is not onboarded: the 100k+ coverage line keeps counting the 95% rule only
+    assert N.onboarded(con) == set()
+    # a queue of only settled areas counts as a finished first pass (else every run would end 'queue done')
+    q = {"queue": [{"key": "census:s1"}, {"key": "census:s7"}]}
+    assert N.first_pass_done(con, q) and not N.first_pass_done(con, {"queue": [{"key": "census:s2"}]})
+
+
+def test_jobs_lift_the_open_file_limit():
+    import resource
+    from dealfinder.atlas import jobs
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))      # what launchd starts a job with
+        got = jobs.raise_open_files()
+        want = jobs.OPEN_FILES if hard == resource.RLIM_INFINITY else min(jobs.OPEN_FILES, hard)
+        assert got == want == resource.getrlimit(resource.RLIMIT_NOFILE)[0], (got, want)
+        assert jobs.raise_open_files(64) == got                          # never lowers it
+        assert N.open_files().startswith("fds ") and N.open_files().endswith(f"/{got}"), N.open_files()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def test_maintenance_once_the_first_pass_is_done_within_a_daily_budget():

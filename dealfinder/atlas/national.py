@@ -45,12 +45,21 @@ from . import onboard as O, store, venues as V
 ROOT = V.ROOT
 QUEUE = Path(os.environ.get("ATLAS_NATIONAL_QUEUE") or ROOT / "data" / "cache" / "national" / "queue.json")
 BIG_CITIES = ROOT / "data" / "seed" / "place_pop_100k.json"   # Census places of 100k+ (ops/seeds/build_place_pop.py)
+# (2026-12-16) areas the queue takes before everything else, in file order (cities a test or the owner named, and the
+# metros picked to onboard next); an entry already onboarded is skipped like any other
+FIRST = Path(os.environ.get("ATLAS_NATIONAL_FIRST") or ROOT / "data" / "seed" / "national_first.json")
 QUEUE_MAX_AGE_D = 35
 MAINT_HOURS = float(os.environ.get("ATLAS_NATIONAL_MAINT_HOURS") or 3)   # maintenance mode's budget a UTC day
 # shares of that budget: the rescreen's daily slice, then the stale-site finder, then the areas with new venues
 MAINT_SHARES = {"rescreen": 0.45, "find_sites": 0.2}
 DONE_SHARE = 0.95               # an area with this share of its sites screened counts as onboarded
-RETRY_D = 7                     # ... and the loop takes it again (its leftover sites) after this many days            # the OSM extract is rebuilt every ~18-24 days and Foursquare monthly
+RETRY_D = 7                     # ... and the loop takes it again (its leftover sites) after this many days
+# (2026-12-16) an area whose last run read its whole pool uncut and found next to nothing left to read (at most this
+# many sites, or SETTLED_SHARE of its sites) is "settled": its leftovers are refused, dead or resting sites, and it
+# also waits RETRY_D days. On 12-16, 76 areas under 95% had ended their last run uncut; each run took them again
+# first (Jacksonville: 336 s for 1 site read) before any new city
+SETTLED_READ = 5
+SETTLED_SHARE = 0.02            # the OSM extract is rebuilt every ~18-24 days and Foursquare monthly
 BLOCK_MIN_VENUES = 5            # a block outside every Census place joins the queue with this many venues
 PARALLEL = 4                    # areas at once (onboard.PARALLEL_MAX, LIMITS B63)
 LANES = 2                       # slices in flight per area (onboard's default; per-host and per-/24 limits are apart)
@@ -188,14 +197,34 @@ def build_queue(osm_path: str | None = None, fsq_release: str | None = None, cen
     return q
 
 
+_THIS_RUN = re.compile(r"^- This run: (\d+) sites read.*; stopped: (.+)$", re.M)
+_MAX_SITES = re.compile(r"; max sites (\S+)")
+
+
+def settled(report: str | None, sites: int | None) -> bool:
+    """(2026-12-16) The area's last onboard report says its screen ran to the end (not stopped, no site cap) and read
+    next to nothing (SETTLED_READ sites, or SETTLED_SHARE of the area's): another run now would read the same
+    refused, dead and resting sites again. A run cut short, or one that still read sites, is not settled."""
+    try:
+        t = Path(report).read_text(errors="replace") if report else ""
+    except OSError:
+        return False
+    m, cap = _THIS_RUN.search(t), _MAX_SITES.search(t)
+    if not m or m.group(2).strip() != "no" or (cap and cap.group(1) not in ("none", "0")):
+        return False
+    return int(m.group(1)) <= max(SETTLED_READ, SETTLED_SHARE * (sites or 0))
+
+
 def done_areas(con, now: datetime | None = None) -> set[str]:
     """Areas the loop does not take again now: complete, or with DONE_SHARE of their sites screened and a run within
     RETRY_D days. An area stays 'partial' while a few sites are resting or failing; re-reading only those every run
-    would keep the loop on the same cities (the 12-15 store: 52 of the 100k+ places partial, most 98-99% screened)."""
+    would keep the loop on the same cities (the 12-15 store: 52 of the 100k+ places partial, most 98-99% screened).
+    (2026-12-16) A `settled` area (its last run read its pool to the end and found next to nothing) also waits
+    RETRY_D days, whatever its share."""
     now = now or datetime.now(timezone.utc)
     out = set()
-    for key, status, sites, screened, last in con.execute(
-            "SELECT area_key, status, sites, screened, last_run_at FROM onboarded_area"):
+    for key, status, sites, screened, last, report in con.execute(
+            "SELECT area_key, status, sites, screened, last_run_at, last_report FROM onboarded_area"):
         if status == "complete":
             out.add(key)
             continue
@@ -203,7 +232,7 @@ def done_areas(con, now: datetime | None = None) -> set[str]:
             recent = last and (now - datetime.fromisoformat(last)).total_seconds() < RETRY_D * 86400
         except ValueError:
             recent = False
-        if recent and sites and (screened or 0) >= DONE_SHARE * sites:
+        if recent and sites and ((screened or 0) >= DONE_SHARE * sites or settled(report, sites)):
             out.add(key)
     return out
 
@@ -222,10 +251,19 @@ def big_cities(path: Path | None = None) -> list[dict]:
         return []
 
 
-def order(rows: list[dict], big: list[dict] | None = None) -> list[dict]:
+def first_areas(path: Path | None = None) -> list[dict]:
+    """The areas to take first (FIRST: {"areas": [{"key": "census:<GEOID>", "name": ..., "why": ...}]}), in order."""
+    try:
+        return [a for a in json.loads((path or FIRST).read_text())["areas"] if str(a.get("key", "")).startswith("census:")]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def order(rows: list[dict], big: list[dict] | None = None, first: list[dict] | None = None) -> list[dict]:
     """(2026-12-15, owner's bar: 10 real deals in the first 10 in a random US city of 100k+) every place of 100,000+
     people first, largest first, each with its population; then the rest in their own order (expected websites). A
-    100k+ place the counts never saw (no venue in either source) still gets a row."""
+    100k+ place the counts never saw (no venue in either source) still gets a row. (2026-12-16) The FIRST areas
+    (data/seed/national_first.json) go ahead of all of them."""
     big = sorted(big if big is not None else big_cities(), key=lambda b: (-b["pop2024"], b["geoid"]))
     rank = {f"census:{b['geoid']}": i for i, b in enumerate(big)}
     have = {c["key"] for c in rows}
@@ -238,8 +276,19 @@ def order(rows: list[dict], big: list[dict] | None = None) -> list[dict]:
         if c["key"] in pop:
             c = {**c, "pop2024": pop[c["key"]]}
         out.append(c)
-    first = sorted((c for c in out if c["key"] in rank), key=lambda c: rank[c["key"]])
-    return first + [c for c in out if c["key"] not in rank]
+    out = sorted((c for c in out if c["key"] in rank), key=lambda c: rank[c["key"]]) + \
+        [c for c in out if c["key"] not in rank]
+    # (2026-12-16) the FIRST areas ahead of all, in their file's order (a row of their own if the counts never saw one)
+    first = first_areas() if first is None else first
+    pos = {a["key"]: i for i, a in enumerate(first)}
+    if not pos:
+        return out
+    have = {c["key"] for c in out}
+    out += [{"spec": a["key"], "key": a["key"], "name": a.get("name") or a["key"], "kind": "place", "osm": 0,
+             "osm_site": 0, "fsq": 0, "fsq_site": 0, "venues_est": 0, "sites_est": 0}
+            for a in first if a["key"] not in have]
+    return sorted((c for c in out if c["key"] in pos), key=lambda c: pos[c["key"]]) + \
+        [c for c in out if c["key"] not in pos]
 
 
 def load_queue(path: Path | None = None, build: bool = True, log=_log) -> dict:
@@ -396,8 +445,9 @@ def _backup_once_a_day(con, log) -> str:
 
 # ------------------------------------------------------------------------------------------------ maintenance
 def first_pass_done(con, q: dict) -> bool:
-    """Every area of the queue onboarded once (`onboarded`)."""
-    ok = onboarded(con)
+    """Every area of the queue onboarded once (`onboarded`), or resting as `settled` (`done_areas`): else a queue of
+    only settled areas would end every run 'queue done' and never reach maintenance."""
+    ok = onboarded(con) | done_areas(con)
     return all(c["key"] in ok for c in q["queue"])
 
 
@@ -592,7 +642,8 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         until_quiet = minutes_to_quiet(now(), qspec)
         span = min(left_s, hold, until_quiet * 60 if until_quiet is not None else float("inf"))
         stop_at = (now() + timedelta(seconds=max(60.0, span))).strftime("%H:%M")
-        log(f"  national: batch {out['batches'] + 1} (until {stop_at}): " + "; ".join(c["name"] for c in take))
+        log(f"  national: batch {out['batches'] + 1} (until {stop_at}, {open_files()}): "
+            + "; ".join(c["name"] for c in take))
         r = O.run_parallel([c["spec"] for c in take], parallel=parallel, log=log, lanes=lanes, stop_at=stop_at)
         out["batches"] += 1
         if r.get("error"):
@@ -617,6 +668,15 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         except Exception as ex:  # noqa: BLE001 - the loop's work is done; the report can be run again
             out["coverage_report"] = f"failed: {type(ex).__name__}: {ex}"[:200]
     return out
+
+
+def open_files() -> str:
+    """'fds N/limit': this process's open files against its soft limit (12-16: the loop hit launchd's 256)."""
+    try:
+        import resource
+        return f"fds {len(os.listdir('/dev/fd'))}/{resource.getrlimit(resource.RLIMIT_NOFILE)[0]}"
+    except (OSError, ImportError, ValueError):
+        return "fds ?"
 
 
 def _progress(con, out: dict, t0: float) -> None:

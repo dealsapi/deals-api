@@ -3067,6 +3067,11 @@ def attach_brand_deals(brand_deals: list[dict], venues: list[dict], default_stat
     for d in brand_deals:
         vs = by_brand.get(d.get("brand_key")) or []
         regions = [str(r).upper() for r in _jlist(d.get("regions"))]
+        if d.get("market") is not None:
+            # (2026-12-16, atlas/event_triggers.py) a sponsor deal holds only in its market (circles / polygons around
+            # the metro): attached to the nearest branch inside it, never to one outside, whatever the ask's radius
+            from . import event_triggers as _ev
+            vs = [x for x in vs if _ev.in_market(d["market"], x.get("lat"), x.get("lon"))]
         v = branch_pick(vs)
         if not v:
             continue

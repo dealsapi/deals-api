@@ -715,6 +715,13 @@ def test_zip_codes_from_the_census_file():
             raise AssertionError("20500 has no ZCTA: not found")
         except public.BadInput as e:
             assert "could not find ZIP 20500" in str(e) and e.extra.get("error") == "zip_not_found", e
+        # (2026-12-16) a business name is not looked up; the refusal says a ZIP and a city answer too, not only areas
+        try:
+            public.resolve_place("Crust and Brew")
+            raise AssertionError("a business name is not geocoded on the public server")
+        except public.BadInput as e:
+            assert "does not look up business names or street addresses" in str(e), e
+            assert "a US ZIP code" in str(e) and "a US city" in str(e) and e.extra.get("supported_areas"), e
     finally:
         os.environ.pop("DEALFINDER_PUBLIC", None)
     assert CALLS["nominatim"] == []

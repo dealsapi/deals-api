@@ -241,7 +241,8 @@ def _price_in(p: float, text: str) -> bool:
     whole = float(p) == int(p)
     forms = {f"{p:.2f}", f"{p:g}"} | ({str(int(p))} if whole else set())
     if p < 1:
-        forms |= {f"{int(round(p * 100))}¢", f"{int(round(p * 100))} cent", f".{int(round(p * 100)):02d}"}
+        forms |= {f"{int(round(p * 100))}¢", f"{int(round(p * 100))} cent", f"{int(round(p * 100))}-cent",
+                  f"{int(round(p * 100))}cent", f".{int(round(p * 100)):02d}"}
     for f in forms:
         # not a clock time ("4pm", "4:30", "4 - 7pm") and not part of a longer number
         if re.search(rf"(?<![\d.:]){re.escape(f)}(?![\d]|\s?(?:am|pm|a\.m|p\.m)\b|:\d|\s?(?:-|–|to)\s?\d{{1,2}}(?::\d\d)?\s?(?:am|pm))",
@@ -258,9 +259,12 @@ def _hour_in(hm: str, text: str) -> bool:
     h12 = (h % 12) or 12
     if (h, mi) == (12, "00") and "noon" in text or (h, mi) in ((0, "00"), (24, "00")) and "midnight" in text:
         return True
-    pats = [rf"(?<![\d:]){h12}:{mi}", rf"(?<![\d:]){h}:{mi}"]
+    # 0? (2026-12-20): a zero-padded clock ("04:00 pm - 09:00 pm", "02:00 am", "09:00") is the same hour; without it
+    # the lookbehind saw the pad as part of a longer number and every padded hour of a page failed the row
+    pats = [rf"(?<![\d:])0?{h12}:{mi}", rf"(?<![\d:])0?{h}:{mi}",
+            rf"(?<![\d:.$])0?{h12}\.{mi}\s?(?:am|pm|a\.m|p\.m)"]       # "2.30pm"
     if mi == "00":
-        pats += [rf"(?<![\d:.$]){h12}\s?(?:am|pm|a\.m|p\.m|a\b|p\b)", rf"(?<![\d:.$]){h12}\s?(?:-|–|to|til|till|until)",
+        pats += [rf"(?<![\d:.$])0?{h12}\s?(?:am|pm|a\.m|p\.m|a\b|p\b)", rf"(?<![\d:.$])0?{h12}\s?(?:-|–|to|til|till|until)",
                  rf"(?:-|–|to|til|till|until)\s?{h12}(?![\d:])"]
     return any(re.search(p, text) for p in pats)
 
@@ -277,7 +281,8 @@ def facts(unit: dict, offer: dict) -> list[str]:
         if isinstance(p, (int, float)) and p > 0 and not _price_in(float(p), t):
             out.append(f"price_not_in_unit:{p:g}")
     has_day_word = any(d in t for d in _DAY_ABBR) or bool(
-        re.search(r"\bdaily\b|every ?day|\bnightly\b|weekdays?|weekends?|all week|7 days|every night", t))
+        re.search(r"\bdaily\b|every ?day|\bnightly\b|weekdays?|weekends?|all week|7 days|every night|"
+                  r"\bm\s?-\s?(?:f|th|sa|su)\b", t))      # "m-f 5-7 pm"
     for w in offer.get("windows") or []:
         if w.get("days") and not has_day_word:
             out.append("days_not_in_unit")

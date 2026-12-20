@@ -28,6 +28,13 @@ point (writer.write_local, every venue row but the rolling parser's) and as the 
   item_price   an unpriced item of a row whose other items are priced, when the page the row cites prints that
                item with a price within ITEM_NEAR characters of the row's quote ("... adobada fries $11.99 ...
                michelada $8.5"; "$ 3 off wine by the glass"): price N (or "name ($N off)")
+  price_side   (2026-12-16, NYC outreach review: Wonderville's "$6 well drinks $8 frozens" stored as $8 well drinks)
+               an item whose stored price is the amount printed just AFTER its name, in a quote that prints its prices
+               BEFORE the names ("$6 narragansett + whiskey shot $6 estrella + tequila shot $6 well drinks $8
+               frozens"): every priced item of the row is found in the quote with an amount right before its name, at
+               least two of them carry exactly that amount, and none but the misread ones carries the amount after.
+               The item gets the amount before its name; a "$<old> <name>" in the title or summary is rewritten the
+               same way, and the row's headline price when it was that item's
   meal_hours   a row with no end hour that names one meal period (lunch, brunch) in its own words, or whose cited
                page's URL names one ("/lunch-menu/"): the window the page states for that meal, when every place
                on its pages that ties a clock window to that meal word gives the same one ("lunch menu saturdays &
@@ -49,10 +56,10 @@ from datetime import datetime, timezone
 
 SOURCE = "price-terms"
 STATUS = "repaired"
-KINDS = ("range", "from", "fill_price", "free", "quote_items", "item_price", "meal_hours")
+KINDS = ("range", "from", "fill_price", "free", "quote_items", "price_side", "item_price", "meal_hours")
 # (read A, judging/price-terms-2026-12-06) item_price wrote a wrong price or item on 3 of 16 rows read and meal_hours
 # wrong hours on 1 of 4; both are left out of the default (the job runs them only with --kind) and of the write point
-DEFAULT_KINDS = ("range", "from", "fill_price", "free", "quote_items")
+DEFAULT_KINDS = ("range", "from", "fill_price", "free", "quote_items", "price_side")
 PRICE_KINDS = DEFAULT_KINDS  # what a rolling parser row gets (its schedule is the page's structure), and the write point:
                           # (review) hours added at a re-read are "not stated for this offer" to writer.rewrite_check,
                           # which holds the row; meal_hours is the job's, and keep_hours carries them over a re-read
@@ -352,6 +359,69 @@ def quote_items_of(row: dict, quotes: list[str]) -> tuple[dict, str] | None:
     return None
 
 
+_P = rf"[$]\s?{_A}"
+
+
+def _sides(name: str, q: str) -> tuple[float | None, float | None] | None:
+    """(amount right before the item's name, amount right after it) in the folded quote, or None when the name is
+    not in it, or is in it more than once (which mention is the item's is then unknown)."""
+    n = _fold(name)
+    if len(n) < 3:
+        return None
+    hits = [m.start() for m in re.finditer(re.escape(n), q)]
+    if len(hits) != 1:
+        return None
+    a, b = hits[0], hits[0] + len(n)
+    if (a and q[a - 1].isalnum()) or (b < len(q) and q[b].isalnum()):
+        return None                     # part of a longer word
+    before = re.search(rf"{_P}\s*$", q[:a])
+    after = re.match(rf"\s*{_P}(?!\s*(?:off|discount)\b)", q[b:])
+    return (float(before.group(1)) if before else None, float(after.group(1)) if after else None)
+
+
+def price_side_of(row: dict, quotes: list[str]) -> tuple[dict, str] | None:
+    """{"items": [...], (title / summary / price)} for the items of a price-first list stored with the amount printed
+    after their name (the next entry's price). Pure."""
+    items = _items(row)
+    priced = [i for i in items if _num(i.get("price")) is not None and str(i.get("name") or "").strip()]
+    if len(priced) < 3:
+        return None
+    for q in quotes or []:
+        fq = _fold(str(q or ""))
+        sides = [_sides(str(i["name"]), fq) for i in priced]
+        if any(sd is None or sd[0] is None for sd in sides):
+            continue                    # every priced item must stand right after an amount: a price-first list
+        good = [i for i, sd in zip(priced, sides) if _same(_num(i["price"]), sd[0])]
+        bad = [(i, sd) for i, sd in zip(priced, sides) if not _same(_num(i["price"]), sd[0])]
+        if len(good) < 2 or not bad or len(bad) >= len(good) or \
+                any(not _same(_num(i["price"]), sd[1]) for i, sd in bad):
+            continue                    # a misread must be the amount after the name, and the minority
+        fix = {id(i): sd[0] for i, sd in bad}
+        new_items = []
+        for i in items:
+            j = dict(i)
+            if id(i) in fix:
+                j["price"] = fix[id(i)]
+            new_items.append(j)
+        out: dict = {"items": new_items}
+        for k in ("title", "summary"):
+            t = str(row.get(k) or "")
+            t2 = t
+            for i, sd in bad:
+                rx = re.compile(rf"[$]\s?{re.escape(f'{_num(i['price']):g}')}(?:\.00)?(?!\.?\d)(\s+{re.escape(str(i['name']).strip())})",
+                                re.I)
+                t2 = rx.sub(lambda m, p=sd[0]: f"${p:g}{m.group(1)}", t2, count=1)
+            if t2 != t:
+                out[k] = t2
+        hp = _num(row.get("price"))
+        if hp is not None and any(_same(hp, _num(i["price"])) for i, _sd in bad) and \
+                not any(_same(hp, _num(i["price"])) for i in good):
+            out["price"] = min(sd[0] for _i, sd in bad)
+        why = ", ".join(f"{i['name']} ${_num(i['price']):g} -> ${sd[0]:g}" for i, sd in bad)
+        return out, f"price-first list, the amount after the name was stored: {why}"
+    return None
+
+
 def item_price_of(row: dict, quotes: list[str], pages: list[str]) -> tuple[dict, str] | None:
     """{"items": [...]} pricing an unpriced item that its page prints with a price near the row's quote."""
     items = _items(row)
@@ -513,7 +583,8 @@ def changes_of(row: dict, quotes: list[str], pages: list[str], urls: list[str], 
     out = []
     qs = [q for q in quotes or [] if q]
     steps = (("quote_items", lambda: quote_items_of(r, qs)), ("fill_price", lambda: fill_price_of(r, qs)),
-             ("free", lambda: free_of(r, qs)), ("item_price", lambda: item_price_of(r, qs, pages)),
+             ("free", lambda: free_of(r, qs)), ("price_side", lambda: price_side_of(r, qs)),
+             ("item_price", lambda: item_price_of(r, qs, pages)),
              ("range", lambda: range_of(r, qs)), ("from", lambda: from_of(r, qs)),
              ("meal_hours", lambda: meal_hours_of(r, qs, pages, urls)))
     for kind, fn in steps:
@@ -567,7 +638,7 @@ def keep_hours(con, did: str, row: dict) -> list[str]:
 
 
 # ------------------------------------------------------------------------------------------------ the store-only job
-_FIELDS = ("items", "price", "start_time", "end_time")
+_FIELDS = ("items", "price", "start_time", "end_time", "title", "summary")   # title, summary: price_side (12-16)
 
 
 def plan(con, served_only: bool = False, kinds: tuple = DEFAULT_KINDS, ids: list[str] | None = None) -> dict:
@@ -629,7 +700,8 @@ def _state(con, did: str) -> dict:
 
 def _same_state(a: dict, b: dict) -> bool:
     keep = ("days", "days_basis", "start_time", "end_time", "hours_basis")
-    return {k: a[k] for k in _FIELDS} == {k: b[k] for k in _FIELDS} and \
+    ks = [k for k in _FIELDS if k in a and k in b]       # a log from before 12-16 has no title / summary
+    return {k: a[k] for k in ks} == {k: b[k] for k in ks} and \
         [{k: w.get(k) for k in keep} for w in a["windows"]] == [{k: w.get(k) for k in keep} for w in b["windows"]]
 
 
@@ -653,7 +725,7 @@ def apply(con, p: dict, log: str) -> dict:
                 st.update(c["set"])
             con.execute(f"UPDATE deals SET {', '.join(k + '=?' for k in st)} WHERE deal_id=?",
                         [json.dumps(v) if k == "items" else v for k, v in st.items()] + [did])
-            if {"start_time", "end_time"} & set(st):
+            if {"start_time", "end_time", "title", "summary"} & set(st):     # the windows' sig reads the words too
                 con.execute("DELETE FROM time_window WHERE deal_id=?", (did,))
                 W.write_windows(con, did, False)
             conditions.write_conditions(con, did)
@@ -686,7 +758,7 @@ def undo(con, log: str) -> dict:
             continue
         t0 = writer.terms_of(con, did)
         con.execute(f"UPDATE deals SET {', '.join(k + '=?' for k in _FIELDS)} WHERE deal_id=?",
-                    [b[k] for k in _FIELDS] + [did])
+                    [b.get(k, now.get(k)) for k in _FIELDS] + [did])   # a log from before 12-16 has no title / summary
         quote_times._restore_windows(con, did, b["windows"])
         conditions.write_conditions(con, did)
         writer.log_change(con, did, STATUS, f"{SOURCE} --undo", t0, writer.terms_of(con, did), None,

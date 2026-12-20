@@ -149,8 +149,10 @@ def test_named_local_venue_answers_with_its_own_deals():
     assert ids(r) == [ID_LAN] and r["match"]["venue"] == "Lucky Lantern" and r["match"]["deals"] == 1, (ids(r), r.get("match"))
     assert all(d["label"] == "not Lucky Lantern: a nearby alternative" for d in r.get("also") or []), r.get("also")
     q = near(q="Quiet Corner")
-    assert not rows(q) and q["match"] == {"venue": "Quiet Corner", "deals": 0}, q.get("match")
-    assert q["say"].startswith("No deals known for Quiet Corner."), q["say"]
+    # (2026-12-16) its website is on file and was never read: said so, never "No deals known"
+    assert not rows(q) and q["match"] == {"venue": "Quiet Corner", "deals": 0, "site": {"state": "not_yet_checked"}}, \
+        q.get("match")
+    assert q["say"].startswith("We haven't read Quiet Corner's website yet, so we don't know its deals."), q["say"]
     assert q.get("also") and all(d["label"].startswith("not Quiet Corner") for d in q["also"])
     assert q["trace"]["radius"]["used_mi"] == 3, q["trace"]["radius"]       # found in the circle: no backoff for it
     # a named venue outside the first circle: the circle widens until it is in it

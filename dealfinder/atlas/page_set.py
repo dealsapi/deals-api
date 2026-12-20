@@ -419,7 +419,10 @@ def norm_windows(ws) -> list[dict]:
         if k in seen:
             continue
         seen.add(k)
-        out.append({"days": days, "start": st, "end": en})
+        nw = {"days": days, "start": st, "end": en}
+        if w.get("all_day") and days and not st and not en:
+            nw["all_day"] = True        # (2026-12-16) check_windows: "all day monday" (the schema's null/null)
+        out.append(nw)
     # one window that names some days and another the same hours with none: the named one wins
     if len(out) > 1:
         named = {(w["start"], w["end"]) for w in out if w["days"]}
@@ -521,8 +524,53 @@ def check_windows(wins: list[dict], quotes: list[str], vf: str | None = None,
         if st and en and (st == en or (en < st and en != "00:00" and not (st >= "17:00" and en <= "05:00"))):
             notes.append(f"window {st}-{en} is not a window: hours not stated")
             st = en = None
-        out.append({"days": days, "start": st, "end": en})
+        nw = {"days": days, "start": st, "end": en}
+        if days and not st and not en and _all_day_for(days, qtext):
+            nw["all_day"] = True
+            notes.append(f"days {days} all day (its quotes: all day)")
+        out.append(nw)
+    _daily_hours(out, qtext, notes)
     return norm_windows(out), notes
+
+
+# (2026-12-16, NYC outreach review: Crown Alley's "EVERY DAY FROM 4PM - 7PM *(All Day Monday)" was stored as a 4-7pm
+# window with no days and a Monday window with no hours, titled "4-7pm, Mon" and served as "Mon 4-7pm") the schema has
+# null/null for both "all day" and "not stated", and a model may leave "every day" off the window whose hours it states
+_ALL_DAY_W = r"(?:all[- ]day|open (?:to|till|until) close|open-close)"
+
+
+def _all_day_for(days: list[int], text: str) -> bool:
+    """The quotes say the window's days run all day: "all day monday", "mondays all day", "monday: all day". Pure."""
+    from . import discover
+    j = r"\s*(?:-|–|to|through|thru|&|and|/)\s*"     # (no comma: "all day monday, friday $6 wings" is two clauses)
+    for m in re.finditer(rf"{_ALL_DAY_W}\s*(?:on\s+|every\s+)?((?:{_WDN})(?![a-z])(?:{j}(?:{_WDN})(?![a-z]))*)|"
+                         rf"((?:{_WDN})(?![a-z])(?:{j}(?:{_WDN})(?![a-z]))*)\s*[:\-–]?\s*{_ALL_DAY_W}", text, re.I):
+        named = discover.days_from_text(m.group(1) or m.group(2))
+        if named and set(days) <= set(named):
+            return True
+    return False
+
+
+_HOURS_W = r"\d{1,2}(?::\d\d)?\s?(?:am|pm)?\s?(?:-|–|to)\s?\d{1,2}(?::\d\d)?\s?(?:am|pm)"
+
+
+def _daily_hours(out: list[dict], text: str, notes: list[str]) -> None:
+    """The one window with hours and no days runs every day when the quotes put "every day" / "daily" right beside
+    those hours ("every day from 4pm - 7pm", "4-7pm daily"): days -> all seven. Only when exactly one window has hours
+    and no days, and its hours are the ones beside the words. Mutates `out`."""
+    cand = [w for w in out if not w["days"] and (w["start"] or w["end"])]
+    if len(cand) != 1:
+        return
+    w = cand[0]
+    for m in re.finditer(rf"\b(?:daily|every\s?day|everyday|7 days a week|seven days a week)\s*(?:from\s+|:\s*)?"
+                         rf"({_HOURS_W})|({_HOURS_W})\s*(?:,\s*)?(?:daily|every\s?day|everyday|7 days a week)\b",
+                         text, re.I):
+        span = m.group(1) or m.group(2)
+        if (w["start"] and not _hour_on(w["start"], span)) or (w["end"] and not _hour_on(w["end"], span)):
+            continue
+        w["days"] = list(range(7))
+        notes.append("hours beside 'every day': all seven days")
+        return
 
 
 def clean_offer(o: dict, idx: dict) -> tuple[dict | None, str | None]:
@@ -656,7 +704,7 @@ def when_text(o: dict) -> str:
     parts = []
     for w in ws:
         dt = days_text(w["days"]) if w.get("days") else ""
-        wt = window_text(w.get("start"), w.get("end"))
+        wt = "all day" if w.get("all_day") else window_text(w.get("start"), w.get("end"))
         p = " ".join(x for x in (dt, wt) if x)
         if p:
             parts.append(p)
@@ -1891,7 +1939,8 @@ def write_schedule(con, did: str, o: dict) -> int:
         days = w["days"] if w["days"] and len(w["days"]) < 7 else None
         basis = "stated" if days else ("daily" if w["days"] else "unstated")
         st, en = w["start"], w["end"]
-        hb = "stated" if st and en else "start_only" if st else "end_only" if en else "unstated"
+        hb = "stated" if st and en else "start_only" if st else "end_only" if en else \
+            "all_day" if w.get("all_day") else "unstated"
         cross = 1 if st and en and en != "00:00" and en < st else 0
         wins.append({"deal_id": did, "ord": n, "days": days, "days_basis": basis, "start_time": st, "end_time": en,
                      "hours_basis": hb, "crosses_midnight": cross, "source": "text", "source_text": q, "sig": sig})
