@@ -579,6 +579,39 @@ def maintain(con, q: dict, budget_h: float | None = None, parallel: int = PARALL
     return out
 
 
+def weekly_share_stop(out: dict, log=_log, meter=None) -> bool:
+    """(2026-12-21, docs/DECISIONS.md "Usage meter, weekly share and local fallback") before each batch: once the
+    week's total use of the subscription (the CLI's own seven-day reading, dealfinder/usage.py) is at or past
+    ATLAS_NATIONAL_WEEKLY_SHARE (default 60%), the loop does no more Claude work, so the rest of the week stays for
+    the morning job (never gated by the share) and the interactive sessions. With ATLAS_LOCAL_FALLBACK=1 it goes on:
+    Claude calls are paused in this process (each refused as a usage limit: no verdict, the row check waits for the
+    morning), and the first-pass page reads go to the local model (their rows carry 'local:<model>' and stay held
+    until the row check passes them). Without it the run ends with stopped 'weekly_share'. True: stop now.
+    A meter that cannot be read never stops the loop (the usage-limit answer still does)."""
+    from .. import llm, usage
+    try:
+        why = usage.share_passed(usage.share_setting(), meter() if meter else None)
+    except Exception as ex:  # noqa: BLE001 - a meter failure is not a reason to stop or to go on blind: logged
+        log(f"  national: weekly share not checked ({type(ex).__name__}: {str(ex)[:120]})")
+        return False
+    if not why:
+        if llm.claude_paused():         # a new week (the reset) or a raised share: Claude again
+            llm.resume_claude()
+            log("  national: under the weekly share again: Claude calls resumed")
+        return False
+    if llm.fallback_on():
+        if not llm.claude_paused():
+            llm.pause_claude(why)
+            log(f"  national: {why}: Claude calls paused; first-pass reads go to the local model "
+                f"({llm.fallback_model()}), checks wait for the morning")
+        out["weekly_share"] = why + " (local fallback on)"
+        return False
+    out["weekly_share"] = why
+    out["stopped"] = "weekly_share"
+    log(f"  national: {why}: no more model work this run (ATLAS_LOCAL_FALLBACK=1 would go on with the local model)")
+    return True
+
+
 def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, hours: float | None = None,
         max_areas: int | None = None, min_venues: int = 0, backup: bool = True, log=_log, report: bool = True,
         hold_min: float | None = None, now=None, quiet: str | None = None, mode: str = "auto",
@@ -605,6 +638,8 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
     busy = O.morning_busy(con)
     if busy:
         return {**out, "stopped": f"busy: {busy}"}
+    if weekly_share_stop(out, log):
+        return out
     if backup:
         out["backup"] = _backup_once_a_day(con, log)
     # (2026-12-15) once every queue area is onboarded the loop maintains instead: a bounded daily budget, then it ends
@@ -629,6 +664,8 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
             break
         if morning_wants():
             out["stopped"] = "the morning job is waiting for the lock"
+            break
+        if weekly_share_stop(out, log):
             break
         done = done_areas(con)
         todo = [c for c in q["queue"] if c["key"] not in done and c["key"] not in tried

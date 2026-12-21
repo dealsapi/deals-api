@@ -43,6 +43,8 @@ mkdir -p "$LOG_DIR" "$REPO/data/reports"
 exec >>"$LOG" 2>&1
 
 export PYTHONUNBUFFERED=1
+# (2026-12-21, dealfinder/usage.py) the call ledger's job label; each step below sets ATLAS_USAGE_STEP to its name
+export ATLAS_USAGE_JOB=morning
 # (2026-12-08) The switches adopted after their blind reads (ATLAS_DEEP_FIND, ATLAS_CENT_PRICES, ATLAS_OFFER_TERMS,
 # ATLAS_NOT_DEAL, ATLAS_CHAIN_TERMS, ATLAS_CHAIN_FIXES, ATLAS_PAGE_STORE) are code defaults now; this script no longer
 # exports them. An operator can still turn one off by exporting it as 0 before the run (docs/DECISIONS.md 2026-12-08
@@ -115,7 +117,7 @@ last_rc=0
 step() {
   local name=$1; shift
   say "start $name: $*"
-  "$PY" -m dealfinder.atlas.jobs "$@"
+  ATLAS_USAGE_STEP="$name" "$PY" -m dealfinder.atlas.jobs "$@"
   local rc=$?
   say "end $name (exit $rc)"
   (( rc != 0 )) && failed=1
@@ -139,7 +141,7 @@ step chains watch --chains --due --extract
 # fetched. ATLAS_CHAIN_EMAIL=0 skips it
 if [[ "${ATLAS_CHAIN_EMAIL:-1}" != "0" ]]; then
   say "start chain-email: pull + ingest"
-  "$PY" -m dealfinder.atlas.chain_email morning
+  ATLAS_USAGE_STEP=chain-email "$PY" -m dealfinder.atlas.chain_email morning
   rc=$?
   say "end chain-email (exit $rc)"
   (( rc != 0 )) && failed=1
@@ -151,7 +153,7 @@ step chain-review chain-review "${REVIEW_ARGS[@]}"
 # non-fatal, no venue or chain site fetched. ATLAS_EVENT_TRIGGERS=0 skips it
 if [[ "${ATLAS_EVENT_TRIGGERS:-1}" != "0" ]]; then
   say "start event-triggers"
-  "$PY" -m dealfinder.atlas.event_triggers morning
+  ATLAS_USAGE_STEP=event-triggers "$PY" -m dealfinder.atlas.event_triggers morning
   rc=$?
   say "end event-triggers (exit $rc)"
   (( rc != 0 )) && failed=1
@@ -231,5 +233,8 @@ fi
 if [[ -x "$REPO/ops/public-sync.sh" ]]; then
   zsh "$REPO/ops/public-sync.sh" || { say "public-sync failed"; failed=1; }
 fi
-say "morning sequence end (failed=$failed)"
+# (2026-12-21, dealfinder/usage.py) the day's usage line for the owner, last: weekly % used (the CLI's own reading),
+# projected % at reset and the top 3 consumers; also written to deals-api-data/usage/today.json. Non-fatal
+usage_line=$(ATLAS_USAGE_STEP=usage "$PY" -m dealfinder.atlas.jobs usage --today 2>/dev/null | tail -1)
+say "morning sequence end (failed=$failed) | ${usage_line:-usage: not read}"
 exit $failed

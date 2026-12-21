@@ -3501,6 +3501,103 @@ def test_wedge_happy_hour_ask_wants_a_happy_hour():
     assert R.match_detail(D(1, "$12.50 medium cheese pizza", venue_extra=rest, start_time="11:30", end_time="22:30"),
                           {"dayparts": ["lunch"], "daypart_source": "text"}, tue.replace(hour=12))["matched"]
 
+
+# ------------------------------------------------------------------ chain fill in sparse areas (2026-12-20)
+
+def test_chain_fill_best_mode_sparse_area_fills_to_ten_one_row_per_chain():
+    """the owner, 2026-12-20: "Definitely show chain deals." Broken Arrow, OK served 5 rows while Taco Bell's Luxe Box (9 min
+    walk) and Sonic's $7 meal were held back by THE chain rule's cap of 2. In a sparse area (ctx area_locals under
+    CHAIN_FILL_LOCALS) chain rows on at the asked time fill the slots the locals leave, up to CHAIN_FILL_TO rows, one
+    per chain; locals keep their places. Rows that need the app or a rewards account, third-party reports and a
+    chain's second offer never take a fill slot."""
+    chains = [CH(100 + i, f"$5 meal deal {i}", f"chain{i}", dist=300 + 50 * i) for i in range(10)]
+    chains.append(CH(120, "$4 drafts in the app", "appchain", dist=150, tags={"gate": ["app"]}))
+    chains.append(CH(121, "Half off wings for rewards members", "loyalchain", dist=160, tags={"gate": ["loyalty"]}))
+    chains.append(CH(122, "$3 tacos", "thirdchain", dist=170, trust="reported", tags={"origin": ["third_party"]}))
+    chains.append(CH(123, "$6 combo", "chain0", dist=180))                   # chain0's second offer
+    local = [D(i, "$5 drafts and $3 tacos", dist=700 + i) for i in range(1, 4)]
+    sparse = R.rank_all(chains + local, {**CTX, "area_locals": 12})
+    rows = sparse["deals"]
+    keys = [R.chain_key(d) for d in rows if R.chain_key(d)]
+    assert len(rows) == R.CHAIN_FILL_TO == 10, [d["title"] for d in rows]
+    assert sum(1 for d in rows if not R.chain_key(d)) == 3, "every local row stays"
+    assert len(keys) == 7 and len(set(keys)) == 7, ("one row per chain", keys)
+    # an app or rewards offer may hold one of THE chain rule's own two slots, labelled, as before; never a fill slot
+    assert "thirdchain" not in keys and not any(d["why"].get("chain_fill") and d.get("needs") for d in rows), keys
+    assert sum(1 for d in rows if d.get("needs")) <= R.CHAINS_IN_FIRST
+    assert [bool(R.chain_key(d)) for d in rows[:3]] == [False] * 3, "the locals lead"
+    assert all(rows[i]["score"] >= rows[i + 1]["score"] for i in range(len(rows) - 1)
+               if rows[i]["rank_tier"] == rows[i + 1]["rank_tier"]), "scores never rise inside a tier"
+    assert sum(1 for d in rows if d["why"].get("chain_fill")) == 7 - R.CHAINS_IN_FIRST
+    # the same rows where locals are plentiful (no area count, or one at or over CHAIN_FILL_LOCALS): as before
+    for ctx in (CTX, {**CTX, "area_locals": R.CHAIN_FILL_LOCALS}):
+        r = R.rank_all(chains + local, ctx)
+        assert sum(1 for d in r["deals"] + r["chains"] if R.chain_key(d)) == R.CHAIN_ROWS_MAX, \
+            [d["title"] for d in r["deals"] + r["chains"]]
+        assert len(r["deals"]) == 5
+    # a full page of locals: no fill at all, even in a sparse area
+    many = [D(10 + i, "$5 drafts and $3 tacos", dist=200 + 10 * i) for i in range(10)]
+    r = R.rank_all(chains + many, {**CTX, "area_locals": 12})
+    assert sum(1 for d in r["deals"] + r["chains"] if R.chain_key(d)) <= R.CHAIN_ROWS_MAX
+    # later pages are not filled (paging serves everything in order already)
+    assert R.chain_room({"area_locals": 12, "paging": True}, 0) == 0 and R.chain_room({"area_locals": 12}, 3) == 7
+    assert R.chain_room({}, 0) == 0 and R.chain_room({"area_locals": 12}, 12) == 0
+
+
+def test_chain_fill_best_mode_only_rows_on_then_that_answer_the_ask():
+    """Fill rows answer the ask at the asked time: a chain offer that starts later today, or one that does not match
+    a drinks ask, is not padding, even with room left."""
+    on = [CH(200 + i, f"$5 drafts and $6 margaritas {i}", f"bar{i}", dist=300 + 40 * i) for i in range(4)]
+    later = [D(210 + i, f"$5 drafts {i}", scope="brand", brand=f"late{i}", brand_key=f"late{i}", dist=250,
+               start_time="21:00", end_time="23:00") for i in range(3)]
+    food = [CH(220 + i, f"$5 burger meal {i}", f"burger{i}", dist=200) for i in range(3)]
+    local = [D(1, "$4 drafts", dist=600)]
+    r = R.rank_all(on + later + food + local, {**CTX, "area_locals": 5, "intent": {"categories": ["drinks"]}})
+    keys = {R.chain_key(d) for d in r["deals"] if R.chain_key(d)}
+    assert keys == {f"bar{i}" for i in range(4)}, keys
+    assert not any(d["rank_tier"] not in R.ON_TIERS and R.chain_key(d) for d in r["deals"])
+
+
+def test_chain_fill_find_mode_sparse_fills_dense_keeps_the_cap():
+    """Find mode: a lunch ask in a sparse area with one local lunch special gets the chain lunch offers on then, one
+    per chain, up to CHAIN_FILL_TO rows in all; an app-only offer, a later-today one and a group bundle stay out of
+    the fill. Where locals are plentiful the cap of CHAIN_ROWS_MAX holds (the Jersey City rule)."""
+    from dealfinder.atlas import intent as I
+    now = datetime(2026, 11, 10, 12, 30, tzinfo=NY)
+    q = I.parse("lunch", now)
+    on = {"start_time": "11:00", "end_time": "16:00"}
+    names = ["Wendys", "Sonic", "Arbys", "Zaxbys", "Tacobell", "Subway", "Dennys", "Ihop", "Kfc", "Popeyes", "Culvers"]
+    rows = [D(10 + i, f"$6 lunch combo at {n}", scope="brand", brand=n.lower(), dist=200 + 100 * i,
+              venue_extra={"name": n}, **on) for i, n in enumerate(names)]
+    rows += [D(40, "$5 lunch combo in the app", scope="brand", brand="appco", dist=150, venue_extra={"name": "Appco"},
+               tags={"gate": ["app"]}, **on),
+             D(41, "$6 lunch combo at Laterco", scope="brand", brand="laterco", dist=160,
+               venue_extra={"name": "Laterco"},
+               start_time="17:00", end_time="20:00"),
+             D(42, "Lunch party pack: 20 wings and 4 sides for $39.99", scope="brand", brand="packco", dist=170,
+               venue_extra={"name": "Packco"}, **on),
+             D(43, "$7 lunch combo at Wendys", scope="brand", brand="wendys", dist=900, venue_extra={"name": "Wendys"},
+               **on)]
+    local = D(5, "$9 lunch special: sandwich and soup", dist=900, **on)
+    res = R.rank_find(rows + [local], {"now": now, "intent": q, "near_m": 1600, "area_locals": 8})
+    got = res["deals"]
+    keys = [R.chain_key(d) for d in got if R.chain_key(d)]
+    assert len(got) == R.CHAIN_FILL_TO and len(keys) == 9 and len(set(keys)) == 9, [d["title"] for d in got]
+    assert any(not R.chain_key(d) for d in got), "the local lunch special stays"
+    assert not {"appco", "laterco", "packco"} & set(keys), keys
+    assert keys[:3] == ["wendys", "sonic", "arbys"], ("nearest first", keys)
+    # dense: the same rows, the cap holds
+    for ctx in ({"now": now, "intent": q, "near_m": 1600},
+                {"now": now, "intent": q, "near_m": 1600, "area_locals": 400}):
+        res = R.rank_find(rows + [local], ctx)
+        assert sum(1 for d in res["deals"] if R.chain_key(d)) == R.CHAIN_ROWS_MAX, [d["title"] for d in res["deals"]]
+    # the Jersey City sandwich fixture with a dense area count is unchanged
+    jq = datetime(2026, 11, 21, 12, 15, tzinfo=NY)
+    jres = R.rank_find(_jc_sandwich_rows(), {"now": jq, "ref_now": jq, "near_m": 1600, "area_locals": 600,
+                                             "intent": I.parse("best deal on sandwiches near me", jq)})
+    assert sum(1 for d in jres["deals"] if R.chain_key(d)) == R.CHAIN_ROWS_MAX
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

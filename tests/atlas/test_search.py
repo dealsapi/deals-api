@@ -1419,20 +1419,32 @@ def test_chains_have_their_own_section_and_cold_areas_say_so():
     key = (round(base[0], 2), round(base[1], 2))
     COV["reply"][key] = "real"                        # nobody has read it: no site read
     try:
-        r = S.search(*base)
+        r = S.search(*base, when=local(base, 13))   # pinned: unpinned it failed before the offers open (8am PT)
         assert r["coverage"]["status"] == "partial" and r["coverage"]["only_chains"] is True
-        assert len(r["deals"]) == 2 and all(d["chain"] for d in r["deals"]) and len(r["chains"]) == 2
+        # (2026-12-20, rank.chain_room) a sparse area's chain rows fill `deals` (one per chain) instead of waiting in
+        # the `chains` section: all four are on now, so all four are rows
+        assert len(r["deals"]) == 4 and all(d["chain"] for d in r["deals"]) and not r.get("chains"), r["deals"]
+        assert len({d.get("brand") or d["venue"]["name"] for d in r["deals"]}) == 4
         assert r["say"].startswith("Local spots here have not been checked; chain offers: "), r["say"]
         assert "search" not in r["say"].lower(), r["say"]
         assert "next" not in r, "everything known is on this page"
-        # once local deals exist they lead, and THE chain rule holds: two chain rows in the whole answer (2026-11-19)
+        # once local deals exist they lead; THE chain rule's two-row cap holds where locals are plentiful (2026-11-19),
+        # and here, one local deal known, the four chain offers fill the page behind it (2026-12-20)
         d = deal(vs[-1], "$5 drafts and $3 tacos", cats=("drinks", "food"))
         ds.append(d)
         con.commit()
         COV["reply"][key] = "fresh"
         r = S.search(*base, when=local(base, 17))
         assert r["deals"][0]["title"] == "$5 drafts and $3 tacos" and "chain" not in r["deals"][0]
-        assert "only_chains" not in r["coverage"] and sum(1 for x in r["deals"] if x.get("chain")) == 2 and not r.get("chains")
+        assert "only_chains" not in r["coverage"] and sum(1 for x in r["deals"] if x.get("chain")) == 4 and not r.get("chains")
+        old = R.CHAIN_FILL_LOCALS
+        R.CHAIN_FILL_LOCALS = 1                   # the same area counted as plentiful: the cap of 2 as before
+        try:
+            r = S.search(*base, when=local(base, 17))
+        finally:
+            R.CHAIN_FILL_LOCALS = old
+        assert r["deals"][0]["title"] == "$5 drafts and $3 tacos"
+        assert sum(1 for x in r["deals"] if x.get("chain")) == 2 and not r.get("chains"), r["deals"]
     finally:
         del COV["reply"][key]
         for d in ds:

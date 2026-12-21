@@ -23,6 +23,9 @@ mkdir -p "$LOG_DIR" "$REPO/data/reports"
 exec >>"$LOG" 2>&1
 export PYTHONUNBUFFERED=1
 export ATLAS_NOMINATIM_RUN_CAP=0          # a scheduled job never asks Nominatim (LIMITS B51)
+# (2026-12-21, dealfinder/usage.py) the call ledger's job label. The loop stops its Claude work once the week's use
+# passes ATLAS_NATIONAL_WEEKLY_SHARE (default 60%); ATLAS_LOCAL_FALLBACK=1 goes on with the local model instead
+export ATLAS_USAGE_JOB=national ATLAS_USAGE_STEP=national
 # (2026-12-15, review of #257) signed like the morning job (docs/VERIFIED-BOT.md): Web Bot Auth on with our key, the
 # User-Agent linking the bot page; without the key file the run is unsigned and the log says so
 # (2026-12-15, docs/DECISIONS.md "Signing off until our bot is verified") OFF by default until Cloudflare verifies our
@@ -77,5 +80,5 @@ while true; do
   if print -r -- "$out" | grep -q '"stopped": "queue done"'; then exit 0; fi
   # (2026-12-15) maintenance mode: the day's budget is spent or its steps are done; the next window starts it again
   if print -r -- "$out" | grep -q '"stopped": "maintenance'; then exit 0; fi
-  if print -r -- "$out" | grep -qE '"stopped": "(busy|quiet window|the morning job)'; then sleep "$IDLE_S"; fi
+  if print -r -- "$out" | grep -qE '"stopped": "(busy|quiet window|the morning job|weekly_share)'; then sleep "$IDLE_S"; fi
 done

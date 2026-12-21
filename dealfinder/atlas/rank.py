@@ -3066,7 +3066,6 @@ def attach_brand_deals(brand_deals: list[dict], venues: list[dict], default_stat
     here = str(country).upper() if country else None
     for d in brand_deals:
         vs = by_brand.get(d.get("brand_key")) or []
-        regions = [str(r).upper() for r in _jlist(d.get("regions"))]
         if d.get("market") is not None:
             # (2026-12-16, atlas/event_triggers.py) a sponsor deal holds only in its market (circles / polygons around
             # the metro): attached to the nearest branch inside it, never to one outside, whatever the ask's radius
@@ -3079,10 +3078,13 @@ def attach_brand_deals(brand_deals: list[dict], venues: list[dict], default_stat
             own = d.get("country") or next(iter(_jlist(_tags(d).get("country"))), None) or "US"
             if str(own).upper() != here:
                 continue
-        if regions:
-            st = state_of(v) or (default_state or "").upper() or None
-            if not st or st not in regions:
-                continue
+        # (2026-12-21, atlas/chain_regions.py) where the offer runs: its states or metro areas, never a state or metro
+        # it excludes, never "select markets" it does not name; an app / rewards offer only where that is known; the
+        # national price not said where the offer's price is higher
+        from . import chain_regions as _cr
+        d = _cr.serve_here(d, v, default_state)
+        if d is None:
+            continue
         # (2026-11-20) a chain happy hour's drink prices as the branch's state law allows them (chain_offers)
         from . import chain_offers as _co
         if "dine_in" in {str(g) for g in _jlist(_tags(d).get("gate"))} and \
@@ -3090,13 +3092,8 @@ def attach_brand_deals(brand_deals: list[dict], venues: list[dict], default_stat
             # (review of PR #52, blind panel) Buffalo Wild Wings' dine-in happy hour was served at its "GO" stores
             # (takeout and delivery only, Phoenix 44th St, DC Rhode Island Place)
             continue
-        if _tags(d).get("not_region"):
-            # (review of PR #52) the chain's own page: "not valid in oklahoma, massachusetts, north carolina"
-            st = state_of(v) or (_onto.law_state_at(round(float(v["lat"]), 4), round(float(v["lon"]), 4))
-                                 if v.get("lat") is not None and v.get("lon") is not None else None) or \
-                (default_state or "").upper() or None
-            if _co.not_served_in(d, st):
-                continue
+        # (review of PR #52) the chain's own page: "not valid in oklahoma, massachusetts, north carolina": tags
+        # not_region, read in chain_regions.serve_here above
         d = _co.law_at_branch(d, v, default_state)
         if d is None:
             continue
@@ -3168,6 +3165,37 @@ def is_chain_offer(deal: dict) -> bool:
 # Norfolk showed Wendy's and Sonic, held back McDonald's $8 Quarter Pounder meal and said "Only 2 burger deals known".
 CHAIN_ROWS_MAX = 2
 CHAIN_ROWS_CEIL = 5
+# (2026-12-20, the owner: "Definitely show chain deals"; docs/DECISIONS.md) The cap scales with local supply. Where the area
+# is sparse (fewer than CHAIN_FILL_LOCALS local deals known in the circle searched: ctx["area_locals"], set by
+# search.py) and the first page holds fewer than CHAIN_FILL_TO local rows, chain rows fill the slots the locals leave:
+# up to CHAIN_FILL_TO - (local rows) chain rows in all, still one per chain, ranked where the ranker puts them. Only a
+# chain row fit to fill does (fill_ok: on the asked thing at the asked time, terms stated, nothing to sign up for, not
+# a third-party report, not a delivery promo, not a group offer). Where locals are plentiful (Jersey City, NYC, San
+# Diego: 250+ local deals in the circle) nothing changes. Broken Arrow, OK served 5 rows while Taco Bell's Luxe Box
+# (9 min walk) and Sonic's $7 meal (1.1 mi) were held back by the cap of 2.
+CHAIN_FILL_TO = 10
+CHAIN_FILL_LOCALS = 100
+
+
+def chain_room(ctx: dict | None, local_rows: int) -> int:
+    """How many chain rows the first page may hold under the fill (0: the fill is off, THE chain rule as before).
+    local_rows: the local (non-chain) rows the page holds without it."""
+    ctx = ctx or {}
+    area = ctx.get("area_locals")
+    if area is None or ctx.get("paging") or int(area) >= CHAIN_FILL_LOCALS:
+        return 0
+    return max(0, CHAIN_FILL_TO - int(local_rows))
+
+
+def fill_ok(x: dict) -> bool:
+    """A chain row that may take a fill slot (chain_room) beyond THE chain rule's cap: terms stated, open to anyone
+    walking in (no app, rewards account, membership or other gate; no sign-up reward), the brand's own word (not a
+    third-party report), not a delivery or fee promo, not an offer for a group on one person's ask, not one this
+    client was just shown, and not an offer the table holds as uncertain. The time and ask fit are the caller's (its
+    tiers or groups)."""
+    return not (x.get("_termless") or x.get("_third") or x.get("third_party") or x.get("_fee") or x.get("_gated")
+                or x.get("needs") or x.get("_for_group") or x.get("_seen") or x.get("rank_tier") == TIER_SIGNUP
+                or (x.get("offer") or {}).get("status") == "uncertain")
 
 
 def chain_key(x: dict) -> str | None:
@@ -3179,19 +3207,24 @@ def chain_key(x: dict) -> str | None:
     return str(bk) if bk else "name:" + re.sub(r"[^a-z0-9]+", " ", str(v.get("name") or "").lower()).strip()
 
 
-def chain_gate(lift: bool = False):
+def chain_gate(lift: bool = False, room: int = 0):
     """ok(row) for one answer under THE chain rule: True when the row may be served (a chain row is then counted).
     Call it only for rows actually served, in order. lift: no local deal is known in the circle; direct: the row is
-    the asked item on at the asked time (both: up to CHAIN_ROWS_CEIL chain rows instead of CHAIN_ROWS_MAX)."""
+    the asked item on at the asked time (both: up to CHAIN_ROWS_CEIL chain rows instead of CHAIN_ROWS_MAX).
+    room (chain_room): a sparse area's fill; fill: the row may take a fill slot (fill_ok and the caller's time and
+    ask fit), up to `room` chain rows in all."""
     used: set = set()
 
-    def ok(x: dict, direct: bool = False) -> bool:
+    def ok(x: dict, direct: bool = False, fill: bool = False) -> bool:
         if x.get("rank_tier") == TIER_FOCUS:
             return True                  # the venue (or chain) the ask names
         k = chain_key(x)
         if k is None:
             return True
-        if k in used or len(used) >= (CHAIN_ROWS_CEIL if lift or direct else CHAIN_ROWS_MAX):
+        cap = CHAIN_ROWS_CEIL if lift or direct else CHAIN_ROWS_MAX
+        if fill:
+            cap = max(cap, room)
+        if k in used or len(used) >= cap:
             return False
         used.add(k)
         return True
@@ -3794,7 +3827,7 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
       one page to the next (rows of a tier the pages have passed are served last, as REPEAT).
     National chain offers: never tier 1; in a tier they follow the local deals; at most CHAINS_IN_FIRST in the
       first CHAIN_WINDOW rows (then one per CHAIN_EVERY). The rest go to `chains` (at most CHAINS_MAX, one per
-      brand), never padding `deals`.
+      brand), never padding `deals`, except a sparse area's fill (chain_room: up to CHAIN_FILL_TO rows, one per chain).
     Variety: when the ask named nothing, a category that already outnumbers the others in the list so far costs the
       next deal of it 15% per extra row (why.variety).
     Scores never rise down the list inside a tier: a row placed after a higher class is capped at the score above
@@ -4100,8 +4133,33 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
                 today_rows += 1
 
     # THE chain rule (chain_gate) over the first page: `deals`, then the `chains` options, together
-    chain_ok = (lambda x: True) if paging else chain_gate(lift=not _local_count(deals))
-    out = [x for x in out if chain_ok(x)]
+    # (2026-12-20) a sparse area's fill (chain_room): chain rows on at the asked time that answer the ask fill the
+    # slots the local rows leave, up to CHAIN_FILL_TO rows, one per chain, each in its own tier after that tier's rows
+    room = 0 if paging else chain_room({**ctx, "paging": paging}, sum(1 for x in out if chain_key(x) is None))
+
+    def fills(x: dict) -> bool:
+        return x["rank_tier"] in (TIER_NOW_NEAR, TIER_NOW) and fill_ok(x) and \
+            (x["intent_matched"] or not is_specific) and not (drinks_ask and not profile(x)["alcohol"])
+    chain_ok = (lambda x, *a, **k: True) if paging else chain_gate(lift=not _local_count(deals), room=room)
+    out = [x for x in out if chain_ok(x, fill=fills(x))]
+    if room:
+        used_v = {x["_vid"] for x in out}
+        # in tier order, then nearer (400 m bands, uncapped: Dave & Buster's 7 km out had beaten Sonic at 1.7 km on
+        # score), then the score
+        for x in sorted(deferred_chains, key=lambda x: (x["rank_tier"], int(x["_dist"] // BAND_M), -x["score"])):
+            if x["_vid"] in used_v or not fills(x) or not chain_ok(x, fill=True):
+                continue
+            pos = max((i + 1 for i, y in enumerate(out) if y["rank_tier"] <= x["rank_tier"]), default=0)
+            above = out[pos - 1] if pos else None
+            if above is not None and above["rank_tier"] == x["rank_tier"]:
+                if x["score"] > above["score"]:
+                    x["score"] = above["score"]      # scores never rise down the list inside a tier
+                if above["_cls"] != CLASS_CHAIN:
+                    x["why"]["below"] = "local deals"
+            x["why"]["chain_fill"] = True
+            out.insert(pos, x)
+            used_v.add(x["_vid"])
+        deferred_chains = [x for x in deferred_chains if not x["why"].get("chain_fill")]
     chains: list[dict] = []
     seen_chains: list[dict] = []
     shown_brands = {x["_bk"] for x in out if x["_bk"]}
@@ -4871,7 +4929,9 @@ def everyday_label(deal: dict, prof: dict, intent: dict, kind: str = "everyday p
     # (round 10) a floor the page prints ("$23.10+", "from $12") is said as one
     frm = "from " if re.search(rf"^\s*from\s+[$£€]|[$£€]\s?\d+(?:\.\d\d)?\+|\bfrom\s+[$£€]\s?\d", title, re.I) else ""
     lab = kind + (f": {frm}{_money(p)}" + (f" {word}" if word else "") if known and p and p > 0 else "")
-    if "prices_vary" in {str(c).lower() for c in _jlist(_tags(deal).get("caveat"))}:
+    if deal.get("price_note"):
+        lab += "; price varies here"          # (2026-12-21, chain_regions.unpriced_here) higher-priced here
+    elif "prices_vary" in {str(c).lower() for c in _jlist(_tags(deal).get("caveat"))}:
         lab += "; prices vary"
     return lab
 
@@ -5262,6 +5322,12 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             x["_f"] = f
             rows.append(x)
     held_chains = [0]                        # chain rows that answer the ask nearby, held back by THE chain rule
+    fill_room = [0]                          # (2026-12-20) a sparse area's fill (chain_room), set after a first select
+
+    def fills(x: dict) -> bool:
+        # a chain row fit to fill (fill_ok) that answers the ask at the asked time: on then or an everyday price on
+        # then, near or in the far ring (never later today, another day, a venue match, a walk-in or a gated row)
+        return x.get("_sub", x["group"]) in ("match_now", "everyday") and fill_ok(x)
 
     def select():
         order = {g: i for i, g in enumerate(FIND_GROUPS)}
@@ -5396,13 +5462,14 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             # at the asked time first (the far ring's included), then the rest: in page order an "another day" chain
             # row took the slot of Wendy's on-time burger combo at 2.0 km (seed-5 replay, 2026-11-19). The asked item
             # itself on then nearby (on_item) first; it may go past the cap (up to CHAIN_ROWS_CEIL), the rest may not
-            chain_ok = chain_gate(lift=no_local)
+            chain_ok = chain_gate(lift=no_local, room=fill_room[0])
             # (seed 7) the far ring's too (1.6-2.5 km, still the ask's circle): Wendy's Dave's Single combo for "burgers"
             # at 1.7 km, shown at lunch, lost its slot to McDonald's and Checkers everyday prices beside it
             on_item = lambda x: x["_direct"] and x.get("_sub", x["group"]) == "match_now"  # noqa: E731
             slots = {i for i in sorted(range(len(full)), key=lambda i: (not on_item(full[i]), full[i]["group"] not in _FIT_GROUPS,
                                                                          full[i]["_slot"]))
-                     if chain_key(full[i]) is not None and not hidden(full[i]) and chain_ok(full[i], on_item(full[i]))}
+                     if chain_key(full[i]) is not None and not hidden(full[i])
+                     and chain_ok(full[i], on_item(full[i]), fills(full[i]))}
             held_chains[0] = sum(1 for i, x in enumerate(full) if i not in slots and chain_key(x) is not None
                                  and not hidden(x) and x["group"] in ("match_now", "everyday", "match_later"))
             for i, x in enumerate(full):
@@ -5475,6 +5542,16 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
         full, totals, out = select()
     elif far_deals:                         # not scored: still counted as local deals known here
         local_known += _local_count(far_deals)
+    # (2026-12-20) a sparse area whose first page holds fewer than CHAIN_FILL_TO local rows: chain rows that answer the
+    # ask at the asked time fill the rest (chain_room, fill_ok), once more through the same selection
+    room = 0 if paging else chain_room({**ctx, "paging": paging}, sum(1 for x in out if chain_key(x) is None))
+    was = {id(x) for x in out}
+    if room > CHAIN_ROWS_MAX and any(id(x) not in was and chain_key(x) is not None and fills(x) for x in full):
+        fill_room[0] = room
+        full, totals, out = select()
+        for x in out:
+            if id(x) not in was:
+                x["why"]["chain_fill"] = True
 
     # the served score is the find score, never rising down the list inside a group
     last: dict = {}
@@ -5534,9 +5611,9 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                key=lambda x: (-x["_base"], str(x.get("deal_id"))))
     # THE chain rule counts `also` too (one answer, at most CHAIN_ROWS_MAX chain rows): Jersey City "wings" kept two
     # chain rows in `deals` and added Checkers and Dairy Queen as "a chicken deal, not wing"
-    also_ok = chain_gate(lift=no_local)
+    also_ok = chain_gate(lift=no_local, room=fill_room[0])
     for x in out:
-        also_ok(x, x["_direct"] and x.get("_sub", x["group"]) == "match_now")
+        also_ok(x, x["_direct"] and x.get("_sub", x["group"]) == "match_now", True)
     for x in near + rest:
         if len(also) >= ALSO_MAX:
             break

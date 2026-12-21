@@ -19,7 +19,7 @@ The verdict, per row, over the page text as stored now (page_store; no fetch):
   reader A  the independent checker (unit_check via row_check.check_row: the block around the quotes, the LISTING,
             strict yes / no questions, the owner's rules, sonnet; its code facts first: every price, day word and hour
             of the row in the block).
-  reader B  a different framing and model (PROMPT_B, ATLAS_ADJ_MODEL_B default opus): a guide editor deciding
+  reader B  a different framing and model (PROMPT_B, ATLAS_ADJ_MODEL_B default sonnet since 2026-12-21, opus before): a guide editor deciding
             whether to print the offer TODAY, shown the page around the quote (up to PAGE_CHARS) and today's date;
             one of show | wrong_terms | not_offered | not_current | not_a_deal | other_location | unclear, with the
             page words it relies on. A `show` whose words are not on the page (folded) counts as unclear.
@@ -67,7 +67,7 @@ ELIGIBLE = DERIVED + ("not_a_deal", "pageset_absent") + TIER_REASONS   # not_a_d
 VERDICTS = ("serve", "drop", "split", "none")
 RECHECK_D = 14                                # a drop / split / none is read again after this many days
 PAGE_CHARS = 16_000
-MODEL_B = os.environ.get("ATLAS_ADJ_MODEL_B") or "opus"
+MODEL_B = os.environ.get("ATLAS_ADJ_MODEL_B") or "sonnet"   # 2026-12-21 the owner: Sonnet, was opus (usage)
 B_REJECT = ("wrong_terms", "not_offered", "not_current", "not_a_deal", "other_location")
 B_VERDICTS = ("show",) + B_REJECT + ("unclear",)
 

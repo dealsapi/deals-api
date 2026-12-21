@@ -452,6 +452,17 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m dealfinder.atlas.jobs")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="the jobs table by status, upkeep's spend and limits (read-only)")
+    x = sub.add_parser("usage", help="(2026-12-21, dealfinder/usage.py) the subscription's weekly limit: %% used (the "
+                                     "CLI's own reading), split by job and step from the call ledger (estimate), the "
+                                     "reset time and the projection; --estimate NAME --n N: a run's %% of the week")
+    x.add_argument("--week", action="store_true", help="also the last 7 days by day and job")
+    x.add_argument("--estimate", default=None, help="row-check-recheck | row-check | adjudicate | carried-recheck | "
+                                                    "any ledger step name (then --n is model calls)")
+    x.add_argument("--n", type=int, default=None, help="rows (or calls) for --estimate")
+    x.add_argument("--today", action="store_true", help="write deals-api-data/usage/today.json, print the one line")
+    x.add_argument("--json", action="store_true")
+    x.add_argument("--no-probe", action="store_true", help="no fresh reading (one tiny Haiku call) when the ledger's "
+                                                           "newest is older than 15 minutes")
     o = sub.add_parser("outcomes", help="what log_outcome recorded: helped / did not help / saved (no LLM, no network)")
     o.add_argument("--days", type=int, default=30)
     x = sub.add_parser("housekeep", help="the operator's DB tidy-up (housekeep()): meta families nothing reads, tier rows "
@@ -1008,7 +1019,11 @@ def main(argv=None) -> int:
     national.add_parser(sub)        # (2026-12-14) national / coverage: the national onboarding loop and coverage report
     from . import chain_repair
     chain_repair.add_parser(sub)    # (2026-12-06) chain-repair: chain offers' terms repaired / held from stored text
+    from . import chain_regions
+    chain_regions.add_parser(sub)   # (2026-12-21) chain-regions: where chain offers run / cost more, from stored text
     a = ap.parse_args(argv)
+    from .. import usage as _usage
+    _usage.set_step(a.cmd)          # (2026-12-21) the call ledger's step label when ATLAS_USAGE_STEP is not set
     raise_open_files()
     # (review of #82) every `jobs` command is a batch job: none may ask Nominatim (typed places in asks only; its usage
     # policy bans systematic and bulk use). thirdparty.run_cap is 0 under ATLAS_REPLAY=1, whatever any cap says, so a
@@ -1079,6 +1094,8 @@ STORE_ONLY = ("rolling-rebuild", "drop-non-us", "housekeep", "request-log-prune"
               "price-terms",
               # (2026-12-06, atlas/chain_repair.py) stored chain offers and pages only
               "chain-repair",
+              # (2026-12-21, atlas/chain_regions.py) stored chain offers and pages only
+              "chain-regions",
               # (2026-12-06, atlas/not_deal.py) stored rows only
               "not-deals",
               # (2026-12-07, atlas/other_location.py) stored pages and rows only
@@ -1131,8 +1148,50 @@ def store_only_job(a) -> str | None:
     return None
 
 
+def usage_cli(a) -> int:
+    """`jobs usage` (2026-12-21, dealfinder/usage.py): the weekly meter, a run's estimate, the morning's line."""
+    from .. import usage
+    if a.estimate:
+        n = a.n
+        if n is None:
+            print("jobs usage --estimate needs --n", file=sys.stderr)
+            return 2
+        print(json.dumps(usage.estimate(a.estimate, n), indent=1))
+        return 0
+    m = usage.meter(do_probe=not a.no_probe, week=a.week)
+    if a.today:
+        p = usage.write_today(m)
+        print(usage.line(m) + (f" ({p})" if p else ""))
+        return 0
+    if a.json:
+        print(json.dumps(m, indent=1, default=str))
+        return 0
+    used = m["used_pct"]
+    print(f"weekly limit: {used if used is not None else '?'}% used ({m['used_source']}, read {m['reading_at']})")
+    print(f"  resets {m['resets_at']} (in {m['hours_to_reset']} h); burn {m['burn_pct_per_h']} pts/h "
+          f"({m['burn_source']}); projected at reset: {m['projected_pct']}%"
+          + (f"; limit hit at about {m['projected_limit_at']}" if m.get("projected_limit_at") else ""))
+    print(f"  split (estimate: ledger cost x {m['pct_per_usd']} %/USD, {m['pct_per_usd_source']}):")
+    for k, v in m["by_job"].items():
+        print(f"    {k:<28} {v['pct']:>6.2f}%  ${v['cost_usd']:>9.2f}  {v['calls']:>6} calls")
+    if m["interactive_other_pct"] is not None:
+        print(f"    {'interactive/other':<28} {m['interactive_other_pct']:>6.2f}%  (the real total minus the pipeline)")
+    print("  by step:")
+    for k, v in list(m["by_step"].items())[:20]:
+        print(f"    {k:<40} {v['pct']:>6.2f}%  ${v['cost_usd']:>9.2f}  {v['calls']:>6} calls")
+    if m["local_calls"]["calls"]:
+        print(f"  local model calls (no subscription use): {m['local_calls']['calls']}")
+    if a.week:
+        print("  last 7 days, % of a week by day and job (estimate):")
+        for d, v in m.get("last_7_days_pct_by_day", {}).items():
+            print(f"    {d}  " + ", ".join(f"{j} {p:.1f}%" for j, p in sorted(v.items(), key=lambda kv: -kv[1])))
+    return 0
+
+
 def _run(a, ap) -> int:
     from . import onboard, scope
+    if a.cmd == "usage":
+        return usage_cli(a)
     if a.cmd == "onboard":
         return onboard.cli(a)
     if a.cmd == "eval-recall":      # (2026-12-04) the change test's recall half: result files only
@@ -1202,6 +1261,9 @@ def _run(a, ap) -> int:
     if a.cmd == "chain-repair":
         from . import chain_repair
         return chain_repair.cli(a)
+    if a.cmd == "chain-regions":
+        from . import chain_regions
+        return chain_regions.cli(a)
     if a.cmd == "quote-times":
         from . import quote_times
         return quote_times.cli(a)

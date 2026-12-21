@@ -5857,7 +5857,18 @@ EXTRACT_PROMPT = EXTRACT_PROMPT.replace("<<STAPLES>>", ", ".join(
     f"{fam} ${cap:.2f}".replace(".00", "") for fam, _rx, cap in EVERYDAY_CEILINGS))
 # (evidence v2) the page extraction's version as stored with each row's evidence (deal_field.extractor): the prompt's
 # hash and the model, so "everything extracted before fix X" is a query
-EXTRACTOR_ID = "extract:" + __import__("hashlib").sha1(EXTRACT_PROMPT.encode()).hexdigest()[:8] + ":" + MODEL_EXTRACT
+# (2026-12-20) with the optional local backend on (dealfinder/llm.py, ATLAS_LLM_BACKEND=ollama) the model part reads
+# "local:<model>" (2026-12-21; was "ollama/<model>"); off (the default) it is MODEL_EXTRACT, so the id is unchanged
+from ..llm import model_label as _model_label  # noqa: E402
+EXTRACTOR_BASE = "extract:" + __import__("hashlib").sha1(EXTRACT_PROMPT.encode()).hexdigest()[:8]
+EXTRACTOR_ID = EXTRACTOR_BASE + ":" + _model_label(MODEL_EXTRACT)
+
+
+def extractor_for(by: str | None) -> str:
+    """(2026-12-21) the extractor id of one read: EXTRACTOR_ID, or with the model part 'local:<model>' when the local
+    fallback answered that call (dealfinder/llm.py run(local_ok=True)). writer.write_local stages a row read locally
+    for the row check even when it rewrites an existing row (writer.LOCAL_MARK). Pure."""
+    return EXTRACTOR_BASE + ":" + by if by else EXTRACTOR_ID
 
 
 def _url_key(u) -> str:
@@ -5995,13 +6006,18 @@ def _extract_rows(snips: list[dict], label: str, now: datetime, key: str) -> tup
         with (_extract_bg if getattr(_tl, "background", False) else contextlib.nullcontext()), _extract_sem:
             got = llm.extract(EXTRACT_PROMPT.format(weekday=now.strftime("%A"), today=now.strftime("%Y-%m-%d"),
                                                     label=label, pages="\n\n".join(blocks_)),
-                              EXTRACT_SCHEMA, model=MODEL_EXTRACT, timeout=EXTRACT_TIMEOUT_S, meta=m, offpath=True)
+                              EXTRACT_SCHEMA, model=MODEL_EXTRACT, timeout=EXTRACT_TIMEOUT_S, meta=m, offpath=True,
+                              **({"local_ok": True} if llm.fallback_on() else {}))   # (2026-12-21) local fallback
         for k in ("cost_usd", "wall_s"):
             meta[k] = round((meta.get(k) or 0.0) + (m.get(k) or 0.0), 6)
         _dump(f"{key}:pages", MODEL_EXTRACT, got, m, f"{len(part)} page excerpts (text not kept): " +
               " ".join(x["url"] for x in part))
         if not isinstance(got, dict):   # (2026-12-06) no answer is a failed read (meta error), never "no deal"
             raise llm.AnswerError(f"no answer ({type(got).__name__})")
+        by = llm.answered_locally(m)    # (2026-12-21) the local fallback answered: its rows carry the marker
+        if by:
+            got = dict(got, _by=by)
+            meta["local"] = meta.get("local", 0) + 1
         return got
 
     def take(got):
@@ -6033,7 +6049,10 @@ def _extract_rows(snips: list[dict], label: str, now: datetime, key: str) -> tup
             d.update(venue_name=v["name"], address=v.get("addr") or "", venue_website=v.get("website"),
                      evidence=[dict(e, kind="venue_site", source_date=None) for e in ev[:2]],
                      ended_or_uncertain=False, prev_ref=None, _from_page=True, _venue_id=v["venue_id"],
-                     _cdn_hosts=[x["owned"]] if x.get("owned") else [], _extractor=EXTRACTOR_ID)
+                     _cdn_hosts=[x["owned"]] if x.get("owned") else [],
+                     _extractor=extractor_for(got.get("_by")))
+            if got.get("_by"):
+                d["_by"] = got["_by"]
             rows.append(d)
             seen.add(_url_key(x["url"]))
         for n in got.get("no_deal_pages") or []:

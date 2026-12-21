@@ -120,6 +120,9 @@ def log_change(con, did: str, status: str, source: str | None, before: dict | No
                  json.dumps(after, default=str) if after is not None else None, page_hash, extractor))
 
 
+LOCAL_MARK = ":local:"      # (2026-12-21) in an extractor id: a local model read the row (dealfinder/llm.local_label)
+
+
 def extractor_of(source: str | None, extractor: str | None) -> str:
     """'<extractor>|locator:<v>': the prompt and model that read the row (discover sets '_extractor'), else the job
     key's kind, and the version of the code that located its spans."""
@@ -516,9 +519,10 @@ def write_local(con, row: dict, tags: dict, evidence: list[dict], *, source: str
         except Exception as ex:  # noqa: BLE001 - the class is a record, never a condition of the write
             LOCATE_ERRORS["n"] += 1
             LOCATE_ERRORS["last"] = f"{did}: not_deal {type(ex).__name__}: {str(ex)[:160]}"
-    if status == "created":
+    if status == "created" or (status == "rewritten" and LOCAL_MARK in ext):
         # (2026-12-09, atlas/row_check.py; default on 2026-12-10) a NEW row on any path is held until the independent
-        # checker passes it as stored (ATLAS_ROW_CHECK=0: not staged)
+        # checker passes it as stored (ATLAS_ROW_CHECK=0: not staged). (2026-12-21) So is a row the local fallback
+        # model rewrote (extractor '...:local:<model>', dealfinder/llm.py): its terms are a new read, like a new row's
         from . import row_check
         if row_check.staging() or row_check.on():
             try:

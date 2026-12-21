@@ -7,8 +7,14 @@ DEALFINDER_LLM=api: Anthropic Messages API with server-side web_search (no web_f
     `ant auth login` profile). Metered, so budgets are enforced by the caller.
 
 Model aliases: haiku | sonnet | opus | fable (resolved per backend).
+
+Optional local first pass (2026-12-20, docs/DECISIONS.md "Local model for the first pass", OFF by default):
+ATLAS_LLM_BACKEND=ollama sends the no-web calls of the aliases in ATLAS_OLLAMA_ALIASES (default: haiku) to a local
+Ollama server (ATLAS_OLLAMA_URL, default http://127.0.0.1:11434) running ATLAS_OLLAMA_MODEL, with the schema as
+Ollama's structured `format`. Web-search runs and every other alias (the Sonnet checkers) stay on the backend above.
+A local call is never refused by the subscription's usage latch (it uses none of it). See docs/eval/LOCAL-MODEL-*.md.
 """
-import json, os, subprocess, tempfile, time
+import json, os, subprocess, sys, tempfile, time
 
 MODEL = "haiku"
 # ids checked against the claude-api skill's model table (cached 2026-11-03) on 2026-11-09
@@ -57,12 +63,21 @@ def _cli_cmd(schema: dict, model: str, web: bool, effort: str | None = None) -> 
     tools = "WebSearch" if web else ""
     cmd = ["claude", "-p", "--model", model, "--tools", tools, "--disallowedTools", DENIED_TOOLS,
            "--setting-sources", "", "--no-session-persistence", "--strict-mcp-config",
-           "--output-format", "json", "--json-schema", json.dumps(schema)]
+           *_output_format(), "--json-schema", json.dumps(schema)]
     if web:
         cmd += ["--allowedTools", tools]
     if effort:
         cmd += ["--effort", effort]
     return cmd
+
+
+def _output_format() -> list[str]:
+    """(2026-12-21, dealfinder/usage.py) stream-json (with --verbose, which -p needs for it): the same result object on
+    the last line, plus a rate_limit_event line with the seven-day window's utilization and reset time (checked on
+    Claude Code 2.1.345). ATLAS_CLI_STREAM=0: the plain json result (no reading)."""
+    from .switches import switch
+    return ["--output-format", "stream-json", "--verbose"] if switch("ATLAS_CLI_STREAM", default=True) else \
+        ["--output-format", "json"]
 
 
 def _cli_env() -> dict:
@@ -105,17 +120,27 @@ def _cli(prompt: str, schema: dict, model: str, web: bool, timeout: int, meta: d
     except subprocess.TimeoutExpired as e:
         raise LLMError("timeout") from e
     wall = time.monotonic() - t0
+    from . import usage
     try:
-        out = json.loads(p.stdout)
-    except json.JSONDecodeError as e:
-        raise LLMError(f"bad CLI output: {p.stdout[:200]} {p.stderr[:200]}") from e
-    if meta is not None:  # wall vs the CLI's own timer: wall - duration_ms is process start-up/teardown overhead
-        for k in USAGE_KEYS:  # (review of the model A/B) a retried call keeps no tokens of an earlier attempt
-            meta.pop(k, None)
-        dur = (out.get("duration_ms") or 0) / 1000
-        meta.update({"backend": "cli", "wall_s": round(wall, 3), "cli_duration_s": dur,
-                     "api_s": (out.get("duration_api_ms") or 0) / 1000, "cli_overhead_s": round(wall - dur, 3),
-                     "cost_usd": out.get("total_cost_usd"), **usage_of(out)})
+        out, info = usage.parse_cli_stdout(p.stdout)
+    except ValueError as e:
+        usage.record({"backend": "cli", "wall_s": round(wall, 3)}, model, web, ok=False, err="bad CLI output")
+        # the tail: in a stream-json transcript the error (a usage-limit wording) is on the last lines
+        raise LLMError(f"bad CLI output: {p.stdout[-300:]} {p.stderr[-200:]}") from e
+    meta = meta if meta is not None else {}
+    # wall vs the CLI's own timer: wall - duration_ms is process start-up/teardown overhead
+    for k in USAGE_KEYS:  # (review of the model A/B) a retried call keeps no tokens of an earlier attempt
+        meta.pop(k, None)
+    dur = (out.get("duration_ms") or 0) / 1000
+    meta.update({"backend": "cli", "wall_s": round(wall, 3), "cli_duration_s": dur,
+                 "api_s": (out.get("duration_api_ms") or 0) / 1000, "cli_overhead_s": round(wall - dur, 3),
+                 "cost_usd": out.get("total_cost_usd"), **usage_of(out)})
+    rate = usage.rate_reading(info)
+    if rate:
+        meta["weekly"] = rate
+    # (2026-12-21, dealfinder/usage.py) one ledger line a call, outside the repo
+    usage.record(meta, model, web, ok=not out.get("is_error") and out.get("structured_output") is not None,
+                 err=str(out.get("result"))[:160] if out.get("is_error") else None, rate=rate)
     if out.get("is_error"):
         raise LLMError(f"{out.get('subtype')}: {str(out.get('result'))[:300]}")
     if out.get("structured_output") is None:      # (review of #84) answered off-schema: the model's own words
@@ -238,9 +263,14 @@ def _note_usage(msg: str) -> None:
 
 
 def usage_latched() -> str | None:
-    """The usage-limit message while the latch holds (USAGE_LATCH_S since it last answered), else None: what a job's
-    stop checks read, so a long-lived process starts again after the reset."""
-    return _usage_latched()
+    """The usage-limit message while the latch holds (USAGE_LATCH_S since it last answered), or the weekly-share pause
+    (pause_claude), else None: what a job's stop checks read, so a long-lived process starts again after the reset.
+    (2026-12-21) None while the local fallback can take this process's first-pass calls (local_fallback_ready): the
+    screens go on with Haiku's reads on the local model; every Claude call is still refused at once in run()."""
+    msg = _usage_latched() or claude_paused()
+    if msg and local_fallback_ready():
+        return None
+    return msg
 
 
 def _usage_latched() -> str | None:
@@ -274,19 +304,285 @@ def _call_with_backoff(call, sleep=time.sleep):
 
 
 def run(prompt: str, schema: dict, *, model: str = MODEL, web: bool = False, timeout: int = 600,
-        effort: str | None = None, meta: dict | None = None, offpath: bool = False) -> dict:
+        effort: str | None = None, meta: dict | None = None, offpath: bool = False, local_ok: bool = False) -> dict:
     """offpath=True: a background / prewarm read, never a request. Public mode refuses every call except those, and
-    those only when DEALFINDER_LLM_BACKGROUND=1 (Atlas discovery passes offpath=True; docs/ATLAS.md)."""
+    those only when DEALFINDER_LLM_BACKGROUND=1 (Atlas discovery passes offpath=True; docs/ATLAS.md).
+    local_ok=True: a first-pass read whose rows carry the backend that answered (discover._extract_rows): with
+    ATLAS_LOCAL_FALLBACK=1 it goes to the local model once the usage limit answered or the weekly share is passed."""
     if os.environ.get("DEALFINDER_PUBLIC") == "1" and not (offpath and os.environ.get("DEALFINDER_LLM_BACKGROUND") == "1"):
         raise LLMError("LLM calls are disabled in public mode")
     from .atlas import netguard           # (2026-11-27) a store-only job (atlas/netguard.py) makes no model call
     if not netguard.llm_allowed():
         raise LLMError(f"LLM calls are disabled inside the store-only job `{netguard.active()}`")
     _refuse_in_test_mode()              # (review of #81) never in a test run
-    latched = _usage_latched()
+    if ollama_routes(model, web):       # (2026-12-20) local: no subscription limit to latch on, no back-off needed
+        return _local_call(prompt, schema, timeout, meta, ollama_model())
+    latched = _usage_latched() or claude_paused()
     if latched:                         # (2026-12-06) the limit answered already: no call that is sure to fail
+        if fallback_routes(model, web, local_ok):
+            return _local_call(prompt, schema, timeout, meta, fallback_model())
         raise LLMError(f"usage_limit: {latched} (met earlier in this run; no call made)")
-    return _call_with_backoff(lambda: _run_once(prompt, schema, model, web, timeout, effort, meta))
+    try:
+        return _call_with_backoff(lambda: _run_once(prompt, schema, model, web, timeout, effort, meta))
+    except LLMError as e:               # (2026-12-21) the limit answered this call: the fallback reads it instead
+        if str(e).startswith("usage_limit") and fallback_routes(model, web, local_ok):
+            return _local_call(prompt, schema, timeout, meta, fallback_model())
+        raise
+
+
+# ---------------- weekly-share pause and local fallback (2026-12-21) ----------------
+# docs/DECISIONS.md "Usage meter, weekly share and local fallback". pause_claude(why): the national loop passed its
+# weekly share (dealfinder/usage.py), so this process makes no more Claude calls; each is refused as "usage_limit: ..."
+# (no verdict, like the real limit). With ATLAS_LOCAL_FALLBACK=1, the no-web first-pass calls that opted in
+# (local_ok=True, aliases ATLAS_LOCAL_FALLBACK_ALIASES, default haiku) go to the local Ollama model instead, during
+# the pause or once the real limit answered. Sonnet / Opus calls (the checkers) never go local: they wait.
+# One heavy local job at a time: the first local call takes an exclusive lock file for the life of the process
+# (LOCAL_LOCK; a second process gets "local model busy" and falls back to waiting), and the process runs at most
+# ATLAS_LOCAL_PARALLEL local calls at once (default 1: the 2026-12-20 eval saw no gain from parallel requests). A
+# thread waits at most ATLAS_LOCAL_WAIT_S for its turn, and a process spends at most ATLAS_LOCAL_FALLBACK_WALL_S of
+# local call time (default 4 h) before the fallback turns off for it (about 33 pages an hour: a morning refresh's
+# thousands of calls must not run for days).
+LOCAL_FALLBACK_MODEL = "qwen3.8:27b-q4_K_M"
+_claude_pause = {"msg": None}
+_local = {"fd": None, "busy_by": None, "spent_s": 0.0, "off": None}
+_local_lock = _threading.Lock()
+_local_sem: dict = {"sem": None, "n": 0}
+
+
+def pause_claude(msg: str) -> None:
+    _claude_pause["msg"] = str(msg)[:240]
+
+
+def resume_claude() -> None:
+    _claude_pause["msg"] = None
+
+
+def claude_paused() -> str | None:
+    return _claude_pause["msg"]
+
+
+def fallback_on() -> bool:
+    from .switches import switch
+    return switch("ATLAS_LOCAL_FALLBACK", default=False)
+
+
+def fallback_model() -> str:
+    return (os.environ.get("ATLAS_LOCAL_FALLBACK_MODEL") or os.environ.get("ATLAS_OLLAMA_MODEL") or
+            LOCAL_FALLBACK_MODEL).strip()
+
+
+def fallback_routes(model: str, web: bool, local_ok: bool) -> bool:
+    """This Claude call goes to the local model instead of waiting: the caller opted in, no web search, the alias is
+    one of ATLAS_LOCAL_FALLBACK_ALIASES (default haiku), the fallback is on and not spent for this process. Never a
+    Sonnet / Opus alias unless an operator lists it."""
+    if not local_ok or web or not fallback_on() or _local["off"]:
+        return False
+    aliases = {a.strip() for a in (os.environ.get("ATLAS_LOCAL_FALLBACK_ALIASES") or "haiku").split(",") if a.strip()}
+    return model in aliases
+
+
+def local_fallback_ready() -> bool:
+    """The fallback is on, not spent and no other process holds the local model (this one may). Takes nothing."""
+    if not fallback_on() or _local["off"]:
+        return False
+    if _local["fd"] is not None:
+        return True
+    return _try_local_lock(keep=False)
+
+
+def _local_lock_path() -> str:
+    from . import usage
+    d = usage.usage_dir()
+    base = str(d) if d is not None else tempfile.gettempdir()
+    os.makedirs(base, exist_ok=True)
+    return os.path.join(base, "local-model.lock")
+
+
+def _try_local_lock(keep: bool = True) -> bool:
+    import fcntl
+    try:
+        fd = os.open(_local_lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            _local["busy_by"] = os.pread(fd, 64, 0).decode(errors="replace").strip() or "another process"
+        except OSError:
+            pass
+        os.close(fd)
+        return False
+    if not keep:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        return True
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, f"pid {os.getpid()} {' '.join(sys.argv[1:3])}".encode(), 0)
+    _local["fd"] = fd               # held until the process ends (the OS releases it)
+    return True
+
+
+def _local_call(prompt: str, schema: dict, timeout: int, meta: dict | None, model: str | None) -> dict:
+    """One local call under the one-job lock and the per-process slot (see above)."""
+    with _local_lock:
+        if _local["fd"] is None and not _try_local_lock():
+            raise LLMError(f"usage_limit: local model busy ({_local['busy_by']} holds it); no call made")
+        if _local_sem["sem"] is None:
+            n = max(1, int(os.environ.get("ATLAS_LOCAL_PARALLEL") or 1))
+            _local_sem.update(sem=_threading.BoundedSemaphore(n), n=n)
+    wait_s = float(os.environ.get("ATLAS_LOCAL_WAIT_S") or 900)
+    if not _local_sem["sem"].acquire(timeout=wait_s):
+        raise LLMError(f"usage_limit: local model queue longer than {wait_s:.0f} s; no call made")
+    t0 = time.monotonic()
+    try:
+        return _ollama(prompt, schema, timeout, meta, model=model)
+    finally:
+        _local_sem["sem"].release()
+        with _local_lock:
+            _local["spent_s"] += time.monotonic() - t0
+            cap = float(os.environ.get("ATLAS_LOCAL_FALLBACK_WALL_S") or 4 * 3600)
+            if _local["spent_s"] >= cap and not _local["off"]:
+                _local["off"] = f"local fallback spent its {cap:.0f} s for this process"
+                print(f"  ! {_local['off']}", flush=True)
+
+
+# ---------------- optional local backend (ollama) ----------------
+# (2026-12-20, docs/DECISIONS.md "Local model for the first pass") off unless ATLAS_LLM_BACKEND=ollama. Only no-web
+# calls of the aliases in ATLAS_OLLAMA_ALIASES go local; the page text stays on this machine either way.
+OLLAMA_URL = "http://127.0.0.1:11434"
+
+
+def ollama_on() -> bool:
+    return os.environ.get("ATLAS_LLM_BACKEND", "").strip().lower() == "ollama"
+
+
+def ollama_model() -> str | None:
+    return (os.environ.get("ATLAS_OLLAMA_MODEL") or "").strip() or None
+
+
+def ollama_routes(model: str, web: bool) -> bool:
+    """This call goes to the local model: the backend is on, a model is named, the call needs no web search and its
+    alias is one of ATLAS_OLLAMA_ALIASES (default haiku). Pure (reads the environment)."""
+    if web or not ollama_on() or not ollama_model():
+        return False
+    aliases = {a.strip() for a in (os.environ.get("ATLAS_OLLAMA_ALIASES") or "haiku").split(",") if a.strip()}
+    return model in aliases
+
+
+def model_label(model: str, web: bool = False) -> str:
+    """What answers calls for this alias, for lineage ids such as discover.EXTRACTOR_ID: the alias itself, or
+    local_label() when the local backend takes it. With the backend off this is `model`, unchanged."""
+    return local_label(ollama_model()) if ollama_routes(model, web) else model
+
+
+def local_label(model: str | None) -> str:
+    """(2026-12-21) the marker of a local model's read in lineage ids: 'local:<model>' (was 'ollama/<model>')."""
+    return f"local:{model}"
+
+
+def answered_locally(meta: dict | None) -> str | None:
+    """local_label of the model that answered a call, from its meta, or None when Claude answered."""
+    if isinstance(meta, dict) and meta.get("backend") == "ollama":
+        return local_label(meta.get("local_model") or (meta.get("model_ids") or [None])[0])
+    return None
+
+
+def schema_notes(schema: dict, prefix: str = "") -> list[str]:
+    """The schema's field rules as short lines ("deals[].days: Mon=0..Sun=6, ..."; a short enum's values). Claude's
+    structured output shows the model the schema's descriptions; Ollama's `format` only constrains the grammar, so a
+    local model never sees them (the eval of 2026-12-20: without them both local models wrote Sunday=0 days and
+    guessed `channel`). Long enums (the ontology lists) are left to the grammar. Pure."""
+    out: list[str] = []
+    if not isinstance(schema, dict):
+        return out
+    for k, v in (schema.get("properties") or {}).items():
+        if not isinstance(v, dict):
+            continue
+        path = f"{prefix}{k}"
+        enum = v.get("enum") or ((v.get("items") or {}).get("enum") if isinstance(v.get("items"), dict) else None)
+        bits = [str(v["description"])] if v.get("description") else []
+        if enum and len(enum) <= 8:
+            bits.append("one of " + ", ".join(map(str, enum)))
+        if bits:
+            out.append(f"{path}: " + "; ".join(bits))
+        items = v.get("items") if isinstance(v.get("items"), dict) else None
+        if items and items.get("properties"):
+            out += schema_notes(items, path + "[].")
+        elif v.get("properties"):
+            out += schema_notes(v, path + ".")
+    return out
+
+
+def _ollama_body(prompt: str, schema: dict, model: str | None = None) -> dict:
+    """The /api/chat request. think false: the first pass wants the answer, not a reasoning trace (a thinking model
+    takes ATLAS_OLLAMA_THINK=1). temperature 0: the same page reads the same way. The schema's field rules
+    (schema_notes) follow the prompt unless ATLAS_OLLAMA_SCHEMA_NOTES=0. Pure."""
+    from .switches import switch
+    think = switch("ATLAS_OLLAMA_THINK", default=False)
+    notes = schema_notes(schema) if switch("ATLAS_OLLAMA_SCHEMA_NOTES", default=True) else []
+    if notes:
+        prompt = prompt + "\n\nAnswer as JSON. Field rules:\n" + "\n".join(f"- {n}" for n in notes)
+    return {"model": model or ollama_model(), "stream": False, "think": think, "format": schema,
+            "keep_alive": os.environ.get("ATLAS_OLLAMA_KEEP_ALIVE") or "30m",
+            "messages": [{"role": "user", "content": prompt}],
+            "options": {"temperature": 0, "num_ctx": int(os.environ.get("ATLAS_OLLAMA_NUM_CTX") or 16384),
+                        "num_predict": int(os.environ.get("ATLAS_OLLAMA_NUM_PREDICT") or 6144)}}
+
+
+def _ollama_post(url: str, body: dict, timeout: int) -> dict:
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raise LLMError(f"ollama HTTP {e.code}: {e.read()[:200]!r}") from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise LLMError(f"ollama unreachable: {str(e)[:200]}") from e
+    except json.JSONDecodeError as e:
+        raise LLMError(f"ollama bad response: {e}") from e
+
+
+def _ollama(prompt: str, schema: dict, timeout: int, meta: dict | None = None, post=None,
+            model: str | None = None) -> dict:
+    """One local structured call (model: default ATLAS_OLLAMA_MODEL). meta gets backend, wall_s, in_tok, out_tok,
+    tok_s (generation), model_ids, cost_usd 0. An unreachable server or an HTTP error is an LLMError (no verdict); text
+    that is not the schema's JSON object is an AnswerError, like the other backends."""
+    _refuse_in_test_mode()
+    from . import usage
+    model = model or ollama_model()
+    base = (os.environ.get("ATLAS_OLLAMA_URL") or OLLAMA_URL).rstrip("/")
+    t0 = time.monotonic()
+    try:
+        out = (post or _ollama_post)(base + "/api/chat", _ollama_body(prompt, schema, model), timeout)
+    except LLMError as e:
+        usage.record({"backend": "ollama", "wall_s": round(time.monotonic() - t0, 3), "cost_usd": 0.0},
+                     f"local:{model}", ok=False, err=str(e))
+        raise
+    wall = time.monotonic() - t0
+    meta = meta if meta is not None else {}
+    for k in USAGE_KEYS:
+        meta.pop(k, None)
+    ev_n, ev_ns = out.get("eval_count") or 0, out.get("eval_duration") or 0
+    meta.update({"backend": "ollama", "wall_s": round(wall, 3), "cli_overhead_s": 0.0, "cost_usd": 0.0,
+                 "in_tok": out.get("prompt_eval_count") or 0, "out_tok": ev_n,
+                 "tok_s": round(ev_n / (ev_ns / 1e9), 1) if ev_ns else None,
+                 "model_ids": [str(out.get("model") or model)], "local_model": model})
+    usage.record(meta, f"local:{model}", ok=not out.get("error"), err=out.get("error"))
+    if out.get("error"):
+        raise LLMError(f"ollama: {str(out['error'])[:300]}")
+    text = str((out.get("message") or {}).get("content") or "")
+    if out.get("done_reason") == "length":
+        raise AnswerError(f"ollama: answer cut at num_predict ({len(text)} chars)")
+    try:
+        got = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise AnswerError(f"ollama non-JSON output: {text[:200]}") from e
+    if not isinstance(got, dict):
+        raise AnswerError(f"ollama answer is not an object: {text[:200]}")
+    return got
 
 
 def _run_once(prompt, schema, model, web, timeout, effort, meta) -> dict:
@@ -300,9 +596,10 @@ def _run_once(prompt, schema, model, web, timeout, effort, meta) -> dict:
 
 
 def extract(prompt: str, schema: dict, *, model: str = MODEL, timeout: int = 180, meta: dict | None = None,
-            offpath: bool = False) -> dict:
-    """No-tools structured extraction. `meta`, when given, gets timings (wall, CLI duration, CLI start-up overhead)."""
-    return run(prompt, schema, model=model, web=False, timeout=timeout, meta=meta, offpath=offpath)
+            offpath: bool = False, local_ok: bool = False) -> dict:
+    """No-tools structured extraction. `meta`, when given, gets timings (wall, CLI duration, CLI start-up overhead).
+    local_ok: see run (meta['backend'] == 'ollama' says the local model answered)."""
+    return run(prompt, schema, model=model, web=False, timeout=timeout, meta=meta, offpath=offpath, local_ok=local_ok)
 
 
 def agent(prompt: str, schema: dict, *, model: str = MODEL, timeout: int = 600, effort: str | None = None,

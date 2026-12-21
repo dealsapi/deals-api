@@ -138,10 +138,11 @@ def test_reread_is_asked_when_a_reader_says_the_terms_differ():
                               {"verdict": "not_a_deal"})
 
 
-def test_reader_b_is_another_framing_and_model_than_the_checker():
+def test_reader_b_is_another_framing_than_the_checker():
+    # (2026-12-21) reader B moved from Opus to Sonnet for usage (the owner), so it may share the checker's model; its
+    # independence now rests on the framing alone. ATLAS_ADJ_MODEL_B=opus restores a second model.
     from dealfinder.atlas import unit_check
     assert A.PROMPT_B != unit_check.PROMPT and "Today is" in A.PROMPT_B
-    assert A.MODEL_B != unit_check.MODEL
     assert A.MEASURE_PROMPT not in (A.PROMPT_B, unit_check.PROMPT)
 
 

@@ -2448,8 +2448,14 @@ def area_note(d: dict) -> str | None:
     elif "prices_vary" in cav:
         parts.append("prices may vary by location")
     regions = [str(r).upper() for r in _rank._jlist(d.get("regions")) if r]
-    if regions:
-        parts.append("only in " + ", ".join(regions[:8]))
+    # (2026-12-21, atlas/chain_regions.py) the metro areas it runs in, said with its states
+    from . import chain_regions as _chain_regions
+    metros = [_chain_regions.METROS[m][0] for m in _rank._jlist(tags.get("metro")) if m in _chain_regions.METROS]
+    if regions or metros:
+        parts.append("only in " + ", ".join((regions + metros)[:8]))
+    if d.get("price_note"):
+        # its price is higher where this branch is: the national price is not served (chain_regions.unpriced_here)
+        parts.insert(0, d["price_note"])
     # (2026-11-20) a hand-read offer (ontology.json chain_offer_terms) says what each of its sources says: McDonald's $8
     # Quarter Pounder meal is "at participating restaurants" in its release and "$8 today in the app" on its deals page
     e = _chain_offers.release_terms(d.get("brand_key") or (d.get("venue") or {}).get("brand_key"), d.get("title"))
@@ -2631,6 +2637,8 @@ def _shape(d: dict, evidence: list[dict], brand_names: dict, full: bool = False,
                 out["items"] = [{"name": pa.get("item") or "this branch's price", "price": pa["price"]}]
             out["branch_note"] = pa.get("note") or f"${pa['price']:g} at this branch"
         out["area_note"] = area_note(d)
+        if d.get("price_note"):
+            out["price_note"] = d["price_note"]       # (2026-12-21) "price varies here (higher in CA)"
         if d.get("law"):
             out["law"] = {k: d["law"].get(k) for k in ("state", "rule", "source", "read")}
         e = _chain_offers.release_terms(bk, d.get("title"))
@@ -4762,7 +4770,10 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     # ---- rank once per circle; widen at most once, and only when the caller set no radius
     ctx = {"now": at, "ref_now": now, "intent": intent, "exclude": exclude, "seen": seen, "exclude_venues": ex_venues,
            "exclude_brands": ex_brands, "seen_places": seen_places, "paging": paging, "row_memo": {},
-           "focus": {"venues": focus["venues"], "brand": focus["brand"]} if focus else None}
+           "focus": {"venues": focus["venues"], "brand": focus["brand"]} if focus else None,
+           # (2026-12-20, rank.chain_room) the area's local supply: local deals known in the widest circle searched,
+           # whatever they are for. Under rank.CHAIN_FILL_LOCALS the area is sparse and chain rows fill the first page
+           "area_locals": _rank._local_count(_within(deals_all, radii[-1]))}
     radius = radii[0]
     near_m = None
     widened = False

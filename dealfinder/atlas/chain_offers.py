@@ -370,6 +370,10 @@ def _put(con, o: dict) -> None:
                            "chain terms from the offer's own words (" + ", ".join(kinds) + "; rule: only narrows)",
                            "auto_applied", "rules")
         o = o2
+    # (2026-12-21, atlas/chain_regions.py) where it runs and where its price is higher, from its own words (only narrows;
+    # the limits that module stored on the row before are kept)
+    from . import chain_regions
+    o = chain_regions.at_write(con, o)
     con.execute(f"INSERT OR REPLACE INTO chain_offer ({','.join(_COLS)}) VALUES ({','.join('?' * len(_COLS))})",
                 [o.get(c) for c in _COLS])
     brand_row(con, o.get("brand_key"))
