@@ -37,6 +37,7 @@ import json
 import os
 from ..switches import switch as _switch
 import re
+import threading
 import time
 
 from . import store
@@ -322,6 +323,7 @@ _LOCATED = re.compile(rf"^[^$]{{0,60}}?(?:,\s*[a-z .'-]{{2,30}},?\s*(?:{_ST_ALT}
                       r"\(?\b[2-9]\d{2}\)?[\s.-]{0,2}\d{3}[\s.-]?\d{4}\b)")
 
 
+@functools.lru_cache(maxsize=1 << 19)      # (2026-12-21) pure; site_index asks it for every website on file
 def site_key(url: str | None) -> str:
     """The site a page belongs to: its registrable domain, or host + first path part on a shared host (a Square or
     Wix site, popmenu.com/<venue>)."""
@@ -1036,7 +1038,22 @@ def site_index(con) -> dict[str, list[tuple]]:
     return out
 
 
+def _index_added(con, index: dict, since: tuple) -> dict:
+    """site_index's `index` (left as it is: other threads read it) with the venues and website facts whose rowid is past
+    `since` (their largest rowids when it was built)."""
+    out = dict(index)
+    for r in con.execute("SELECT venue_id, addr, lat, lon, website FROM venues WHERE rowid > ? AND website IS NOT NULL AND "
+                         "website != '' UNION ALL SELECT v.venue_id, v.addr, v.lat, v.lon, f.value FROM venue_facts f "
+                         "JOIN venues v ON v.venue_id=f.venue_id WHERE f.rowid > ? AND f.field='website' AND f.value IS "
+                         "NOT NULL AND f.value != ''", since):
+        k = site_key(r[4])
+        if k:
+            out[k] = [x for x in out.get(k, ()) if x[0] != r[0]] + [(r[0], r[1], r[2], r[3])]
+    return out
+
+
 _SIDX: dict[str, tuple[float, tuple, dict]] = {}
+_SIDX_LOCK = threading.Lock()
 
 
 def site_index_cached(con) -> dict[str, list[tuple]]:
@@ -1046,11 +1063,18 @@ def site_index_cached(con) -> dict[str, list[tuple]]:
     scan of venues and of venue_facts' website rows, ~0.1 s on the 1 GB store) once per venue tiered: the morning
     refresh paid it for every carried deal's venue, about half of tier_deal's time."""
     k = str(store.DB)
-    mark = tuple(con.execute("SELECT (SELECT MAX(rowid) FROM venues), "
+    mark = tuple(r or 0 for r in con.execute("SELECT (SELECT MAX(rowid) FROM venues), "
                              "(SELECT MAX(rowid) FROM venue_facts WHERE field='website')").fetchone())
-    got = _SIDX.get(k)
-    if got is None or got[1] != mark or time.monotonic() - got[0] > STREETS_TTL_S:
-        _SIDX[k] = got = (time.monotonic(), mark, site_index(con))
+    with _SIDX_LOCK:            # (2026-12-21) one thread builds it; the others wait for that build instead of their own
+        got = _SIDX.get(k)
+        if got is not None and got[1] != mark and mark[0] >= got[1][0] and mark[1] >= got[1][1] and \
+                time.monotonic() - got[0] <= STREETS_TTL_S:
+            # (2026-12-21, docs/DECISIONS.md "The crawl and the database lock") rows were only added: they are read alone and put in
+            # a copy. Beside a map load, which adds venues all the time, every tiered row built all of it again (~1 s
+            # of Python over 300,000 websites), inside ingest's write transaction
+            _SIDX[k] = got = (got[0], mark, _index_added(con, got[2], got[1]))
+        elif got is None or got[1] != mark or time.monotonic() - got[0] > STREETS_TTL_S:
+            _SIDX[k] = got = (time.monotonic(), mark, site_index(con))
     return got[2]
 
 
@@ -1816,6 +1840,16 @@ def load(con, deal_ids: list[str], now: str | None = None, decay: bool = True, h
                 t = {**t, "tier": "unserved", "third_party_only": True,
                      "reasons": ",".join(x for x in (t.get("reasons"), why) if x)}
             out[did] = t
+    # (2026-12-21; atlas/past_dated.py) a row whose own source is dated in the past: over (its words say it ended, or
+    # its only page is an old one-off post) is not served; a menu file or event page of a past year or season is a
+    # lead at most, labelled with its date and ranked after the current rows of its group (rank.py reads `past_dated`)
+    if decay and hold:
+        from . import past_dated
+        for did, (kind, said) in past_dated.of_rows(con, [i for i in deal_ids if (out.get(i) or {}).get("tier") != "unserved"],
+                                                    past_dated.day(now)).items():
+            t = out.get(did) or {"tier": "stated", "page_checked": None, "src": None, "reasons": ""}
+            out[did] = {**t, "tier": "unserved" if kind == past_dated.OVER else "stated", "past_dated": said,
+                        "reasons": ",".join(x for x in (t.get("reasons"), kind) if x)}
     # (2026-11-23) the owner's decisions (`jobs deal-override`, atlas/overrides.py) on the read path: a rejected or
     # unserved deal is never served, whatever another writer did to its status or tier since
     from . import overrides

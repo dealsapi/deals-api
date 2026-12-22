@@ -83,6 +83,26 @@ def third_party_only(row: dict, evidence: list[dict], venue: dict | None) -> boo
     return bool(ev) and not any(own_source(e, venue) for e in ev)
 
 
+def other_site(d: dict, evidence: list[dict] | None = None) -> bool:
+    """(2026-12-21, plain wording) Whether a row may be described as another site's report: judged by where its evidence
+    comes from, never by its trust alone (a chain offer read on the chain's own page is `reported` too, when uncertain).
+    THE one decision for the words of every surface, served as `other_site`; `third_party`, trust and ranking do not
+    read it. A price read off the shop's own name is not a report. Pure."""
+    from . import chain_offers
+    if d.get("trust") == "confirmed" or d.get("name_row"):
+        return False
+    o = d.get("offer")
+    if isinstance(o, dict) and o.get("sources"):
+        return chain_offers.third_party_only(o) or chain_offers.news_source(o) is not None
+    ev = [e for e in (d.get("evidence") if evidence is None else evidence) or [] if isinstance(e, dict)]
+    own = [e for e in ev if e.get("kind") in chain_offers.OWN_SOURCE_KINDS or is_own_page(e.get("url"), d.get("venue"))]
+    # its own page is the source when the deal was found there, or when no other site has it either (a blog that carries
+    # the deal, beside an own page read without it, is the source)
+    if own and (any(e.get("page_confirmed") for e in own) or not any(e.get("page_confirmed") for e in ev)):
+        return False
+    return third_party_only(d, ev, d.get("venue")) if d.get("scope") == "venue" else bool(ev)
+
+
 def held(con, deal_ids: list[str], force: bool = False) -> dict[str, str]:
     """{deal_id: REASON} of the given rows the rule holds (active venue rows only), a latest owner `restore` lifting
     it. {} when the rule is off (force: judged anyway). Reads only."""

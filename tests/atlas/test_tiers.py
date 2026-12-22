@@ -421,12 +421,13 @@ def test_wording_per_tier():
     assert one.startswith("Happy hour: $5 drafts at The Gin Mill (on now until 7pm") and "per the bar's site, checked Nov 19" in one
     raw, d = _shaped("stated")
     assert d["tier"] == "stated" and d["when"]["status"] == "unconfirmed" and d["when"]["window"] == "now"
-    assert "on now" not in d["when"]["text"] and d["when"]["text"].startswith("times not confirmed")
+    # (2026-12-21, owner: plain wording) the page's hours are said; the machine fields still tell the tier
+    assert d["when"]["text"] == "on now until 7pm" and d["when"]["hedged"] is True, d["when"]
     assert "schedule" not in d["when"] and "minutes" not in d["when"]
     one = S._one(d, raw, "America/New_York", True)
-    assert one.startswith("The Gin Mill's site mentions happy hour: $5 drafts (times not confirmed") and "on now" not in one, one
+    assert one.startswith("Happy hour: $5 drafts at The Gin Mill (on now until 7pm") and "confirmed" not in one, one
     raw, d = _shaped("stated", title="Sunday-Thursday bar menu: $9 mini burgers")      # a day keeps its capital
-    assert "site mentions Sunday-Thursday bar menu" in S._one(d, raw, "America/New_York", True)
+    assert "Sunday-Thursday bar menu: $9 mini burgers at The Gin Mill" in S._one(d, raw, "America/New_York", True)
 
 
 def test_panel53_a_lead_listed_for_later_says_when():
@@ -435,11 +436,11 @@ def test_panel53_a_lead_listed_for_later_says_when():
     raw, d = _shaped("stated", when={"text": "later today, 10-11pm", "status": "later_today", "minutes": 330,
                                      "schedule": "Thu-Sat 10-11pm"})
     assert d["when"]["window"] == "later" and d["when"]["status"] == "unconfirmed"
-    assert d["when"]["text"].startswith("listed for later: Thu-Sat 10-11pm; not confirmed"), d["when"]
+    assert d["when"]["text"].startswith("later today, 10-11pm"), d["when"]
     one = S._one(d, raw, "America/New_York", True)
-    assert "listed for later: Thu-Sat 10-11pm" in one and "on now" not in one, one
-    raw, d = _shaped("stated")                              # listed for now: as before
-    assert d["when"]["text"].startswith("times not confirmed")
+    assert "later today, 10-11pm" in one and "on now" not in one, one
+    raw, d = _shaped("stated")                              # listed for now
+    assert d["when"]["text"] == "on now until 7pm"
 
 
 def test_wedge_a_lead_that_starts_soon_says_its_listed_start():
@@ -449,13 +450,13 @@ def test_wedge_a_lead_that_starts_soon_says_its_listed_start():
     raw, d = _shaped("stated", when=dict(soon), start_time="17:00", end_time="19:00")
     w = d["when"]
     assert w["status"] == "unconfirmed" and w["hedged"] and w["window"] == "later", w
-    assert w["text"].startswith("listed from 5pm: Mon-Fri 5-7pm; not confirmed"), w
+    assert w["text"].startswith("starts at 5pm, until 7pm"), w
     assert w["schedule"] == "Mon-Fri 5-7pm" and "minutes" not in w
     one = S._one(d, raw, "America/New_York", True)
-    assert "listed from 5pm" in one and "on now" not in one, one
-    # no stored start (an end only, the start assumed from opening hours): still "times not confirmed"
+    assert "starts at 5pm" in one and "on now" not in one, one
+    # no stored start (an end only, the start assumed from opening hours): no schedule field
     raw, d = _shaped("stated", when=dict(soon), end_time="19:00")
-    assert d["when"]["text"].startswith("times not confirmed") and "schedule" not in d["when"]
+    assert "not confirmed" not in d["when"]["text"] and "schedule" not in d["when"]
     # a confirmed row is untouched
     raw, d = _shaped("confirmed", when=dict(soon), start_time="17:00", end_time="19:00")
     assert d["when"]["status"] == "starts_soon" and d["when"]["text"] == "starts at 5pm, until 7pm"
@@ -510,7 +511,7 @@ def test_panel53_a_page_about_another_business_is_unserved():
         T._BRAND_SLUGS = None
 
 
-def test_summary_says_nothing_confirmed_and_lists_at_most_two_leads():
+def test_summary_leads_with_the_best_stated_rows():
     leads = []
     for i in range(3):
         raw, d = _shaped("stated", deal_id=f"s{i}")
@@ -521,8 +522,8 @@ def test_summary_says_nothing_confirmed_and_lists_at_most_two_leads():
     cov = {"status": "fresh", "searched_at": "2026-11-19T00:00:00+00:00"}
     say = S._say([d for _r, d in leads], [], raws, cov, "Testville", {"dayparts": ["happy_hour"]}, 1600, False,
                  "America/New_York", local_known=20, on_total=0)
-    assert say.startswith("No deal is confirmed on right now near here. Leads to check: Bar 0's site mentions"), say
-    assert "Bar 1's site" in say and "Bar 2" not in say and "on now" not in say, say
+    assert say.startswith("Happy hour: $5 drafts at Bar 0 (on now until 7pm"), say
+    assert "Bar 1 (on now until 7pm" in say and "confirmed" not in say and "check before" not in say, say
 
 
 def test_unserved_rows_are_never_read():
@@ -706,6 +707,41 @@ def test_identity_ctx_reads_the_cached_site_index_not_a_like_scan():
         con.execute("DELETE FROM venues WHERE venue_id=?", (vid,))
     con.execute("DELETE FROM venue_facts WHERE layer='test'")
     con.commit()
+
+
+def test_the_site_index_reads_only_the_rows_added_since():
+    """(2026-12-21) beside a map load every tiered row built the whole site index again. Added venues and website facts
+    are read alone: the same index as a full build, the dict other threads hold unchanged; rows gone at the end of the
+    table (a tile taken back) still mean a full build."""
+    con = store.connect()
+    same = lambda d: {k: sorted(map(tuple, v)) for k, v in d.items() if v}     # noqa: E731
+    put = lambda vid, site: con.execute("INSERT OR REPLACE INTO venues (venue_id, name, addr, lat, lon, cell, website) "    # noqa: E731
+                                        "VALUES (?,?,?,40,-73,'c',?)", (vid, vid, "1 Main St", site))
+    put("node/ix1", "https://ixa.example/")
+    con.commit()
+    T._SIDX.clear()
+    built, real = [], T.site_index
+    T.site_index = lambda c: built.append(1) or real(c)
+    try:
+        first = T.site_index_cached(con)
+        held = same(first)
+        put("node/ix2", "https://ixa.example/menu")
+        put("node/ix3", "https://ixb.example/")
+        put("node/ix4", None)
+        con.execute("INSERT INTO venue_facts (venue_id, field, value, layer) VALUES ('node/ix4','website','https://ixa.example','ix')")
+        put("node/ix1", "https://ixa.example/")         # replaced: the same venue once
+        got = T.site_index_cached(con)
+        assert built == [1] and same(got) == same(real(con)) and same(first) == held != same(got)
+        assert T.site_index_cached(con) is got
+        con.execute("DELETE FROM venues WHERE venue_id IN ('node/ix1','node/ix3')")
+        assert same(T.site_index_cached(con)) == same(real(con)) and built == [1, 1]
+    finally:
+        T.site_index = real
+        con.execute("DELETE FROM venue_facts WHERE layer='ix'")
+        con.execute("DELETE FROM venues WHERE venue_id LIKE 'node/ix%'")
+        con.commit()
+        T._SIDX.clear()
+
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

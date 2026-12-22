@@ -68,7 +68,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import dead_pages, doubt, lineage, modelpool, page_set, page_store, render, rolling, siblings, site_pages, store, verify, watch, writer
+from . import dead_pages, doubt, lineage, modelpool, page_set, page_store, plain, render, rolling, siblings, site_pages, store, verify, watch, writer
 
 DAILY_H = 20.0              # a page that supports a stored deal is due again this soon: the next morning's run sees it
 HELD_CHECK_H = 24 * 7       # hash-only re-check of a no_offer_stored site
@@ -120,7 +120,12 @@ SUBPAGES_PER_SITE = 3   # per site over all runs: what one host is asked for -- 
 # (2026-11-27, "Pacing limits removed") was 300 new enrolments a run ("the first run's catch-up spreads over several
 # mornings"): no run cap; each site still gets at most SUBPAGES_PER_SITE
 SUBPAGE_RUN_CAP = float("inf")
-SLICE = 200                 # pages fetched together (a slice waits for its slowest page; 500 timed out 9% of reads)
+SLICE = 200                 # pages written together (one commit), and fetched together in a run with a wall
+# (2026-12-21, docs/DECISIONS.md "A faster crawl and morning") pages fetched together: a slice waits for its slowest
+# page, so 193 slices of 200 spent most of their 53 s each with a few requests in flight. The 9% timeouts seen at 500
+# in November came from pages waiting for their network inside their own time budget; since watch.HOST_PARALLEL at most
+# 12 pages' budgets run at once, whatever the slice's size. Still 12 in flight, same pace per host and per /24
+FETCH_SLICE = 1000
 
 # ------------------------------------------------------------------------------------------------ noise filter
 _WD = r"(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?\.?"
@@ -1212,6 +1217,11 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
             # (only where the plain body lacks a stored quote: THIN_MATCH confirms the others from it)
             want = {t["url"] for t in chunk if linked.get(t["url"]) and not t["held"]}
             render.upgrade(got, want, res, quotes={u: [d.get("r_quote") or "" for d in linked[u]] for u in want})
+        for i in range(0, len(chunk), SLICE):       # a commit per SLICE pages: other writers wait 15 s at most
+            lock_beat(con)
+            write(chunk[i:i + SLICE], got)
+
+    def write(chunk, got):
         for t in chunk:
             g = got.get(t["url"]) or {"status": 0, "error": "not fetched", "skipped": True}
             if g.get("capped"):
@@ -1223,14 +1233,16 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
         # (2026-12-07, "Venue page store", switch ATLAS_PAGE_STORE) every page read, its visible text kept (after
         # _page, so a 304 is checked against the version page_watch now has)
         res["page_store"] = res.get("page_store", 0) + page_store.keep_fetched(
-            con, got, "refresh", {t["url"]: t.get("owner") for t in chunk}, watch_now=True)
+            con, {t["url"]: got.get(t["url"]) for t in chunk}, "refresh", {t["url"]: t.get("owner") for t in chunk},
+            watch_now=True)
         con.commit()
 
-    for i in range(0, len(tg), SLICE):
+    size = max(SLICE, FETCH_SLICE) if max_run_s == float("inf") else SLICE      # a wall is checked between slices
+    for i in range(0, len(tg), size):
         if time.monotonic() - t_start > max_run_s:
             res["left_due"] += len(tg) - i
             break
-        read(tg[i:i + SLICE])
+        read(tg[i:i + size])
     # happy-hour / specials pages enrolled during this run's reads: read now, so an offer that moved there is seen
     # the same morning (the run's ceilings apply; a page not read stays due for the next run)
     new_sub = res.pop("_sub_new")
@@ -3229,6 +3241,7 @@ def status(con=None) -> dict:
             # (2026-11-27) active rows held from serving because the refresh itself doubts them (atlas/doubt.py)
             "held_on_doubt": doubt.counts(con, iso),
             "adjudicated": _adjudicated(con),
+            "plain_hours": _plain_hours(con),
             "rescreen": _rescreen_status(con),
             "areas": _areas(con)}
 
@@ -3300,6 +3313,7 @@ def status_text(s: dict) -> str:
         f"{s.get('past_dated_leads', 0)}",
         _hold_line(s.get("held_on_doubt") or {}),
         _adjudicated_line(s.get("adjudicated") or {}),
+        plain.hours_line(s.get("plain_hours") or {}),
     ]
     for a in s.get("areas") or []:
         lines.append(f"  area {a['name']} ({a['status']}): sites screened {a['screened']} of {a['sites']}, offer sites "
@@ -3333,6 +3347,14 @@ def _hold_line(h: dict) -> str:
     return (f"  held from serving on doubt: {h.get('total', 0)} doubted active rows ({by(h)}); of these "
             f"{sv.get('total', 0)} would otherwise be served ({by(sv)}); each clears when a later read confirms or "
             f"rewrites the row")
+
+
+def _plain_hours(con) -> dict:
+    """(2026-12-21, atlas/plain.py) of the rows an answer can call "on now", how many a re-read found wrong."""
+    try:
+        return plain.hours_report(con)
+    except Exception as ex:  # noqa: BLE001 - the status page never fails on one figure
+        return {"error": f"{type(ex).__name__}: {ex}"}
 
 
 def _adjudicated(con) -> dict:

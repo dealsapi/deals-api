@@ -264,6 +264,68 @@ def test_loop_yields_quiet_window_morning_wait_hold_and_default_hours():
         O.run_parallel, O.morning_busy, jobs.backup_db = real
 
 
+def test_the_feed_gives_the_next_areas_under_the_same_stops():
+    """(2026-12-21) run_parallel asks N.run's feed for the next area: queue order, never one twice, none past max_areas,
+    in the quiet window or while the morning job waits; an area cut before its screen is taken again."""
+    from dealfinder.atlas import jobs
+    con = fresh_db()
+    _queue(6)
+    K = [f"census:07000{i}0" for i in range(6)]
+    real = (O.run_parallel, O.morning_busy, jobs.backup_db)
+    clock = [datetime(2026, 12, 15, 12, 0)]
+    calls, mode = [], ["all"]
+    want = O.LOCK.with_name(O.LOCK.name + ".want")
+
+    def fake_rp(specs, parallel=2, log=None, feed=None, **kw):
+        got = list(specs)
+        if mode[0] == "all":
+            while (s := feed()) is not None:
+                got.append(s)
+        elif mode[0] == "want":
+            got.append(feed())
+            want.write_text("1")
+            assert feed() is None
+        elif mode[0] == "quiet":
+            clock[0] = datetime(2026, 12, 15, 2, 31)
+            assert feed() is None
+        calls.append(got)
+        areas = {s: {"status": "complete", "sites_read": 1} for s in got}
+        if mode[0] == "mapped" and len(calls) == 1:
+            areas[got[0]] = {"status": "partial", "stopped": "stop time (after mapping)"}
+        if mode[0] == "locked":
+            areas[got[0]] = {"status": "error", "error": "OperationalError: database is locked"}
+        for s, g in areas.items():
+            con.execute("INSERT OR REPLACE INTO onboarded_area (area_key, name, status) VALUES (?,?,?)", (s, s, g["status"]))
+        con.commit()
+        return {"areas": areas, "sites_read": len(got)}
+
+    def go(m, **k):
+        mode[0] = m
+        calls.clear()
+        con.execute("DELETE FROM onboarded_area")
+        con.commit()
+        return N.run(parallel=2, log=lambda *_: None, report=False, now=lambda: clock[0], quiet="02:30-06:00", **k)
+    try:
+        O.run_parallel, O.morning_busy, jobs.backup_db = fake_rp, (lambda con=None: None), (lambda *a, **k: "b.db")
+        r = go("all")
+        assert calls == [K] and r["stopped"] == "queue done" and r["sites_read"] == 6, (calls, r)
+        r = go("all", max_areas=3)
+        assert calls == [K[:3]] and r["stopped"] == "max_areas", (calls, r)
+        r = go("want")
+        assert calls == [K[:3]] and r["stopped"] == "the morning job is waiting for the lock", (calls, r)
+        want.unlink()
+        r = go("mapped", max_areas=3)
+        assert calls[0] == K[:2] and calls[1][0] == K[0], calls
+        r = go("locked", max_areas=2)      # the store's lock cut an area off: taken once more this run, not for ever
+        assert calls == [K[:2], K[:1]] and r["stopped"] == "max_areas", (calls, r)
+        clock[0] = datetime(2026, 12, 15, 2, 20)
+        r = go("quiet")
+        assert calls == [K[:2]] and r["stopped"].startswith("quiet window"), (calls, r)
+    finally:
+        want.unlink(missing_ok=True)
+        O.run_parallel, O.morning_busy, jobs.backup_db = real
+
+
 def test_quiet_window_parsing():
     assert N.in_quiet(datetime(2026, 1, 1, 23, 30), "23:00-01:00") and N.in_quiet(datetime(2026, 1, 1, 0, 30), "23:00-01:00")
     assert not N.in_quiet(datetime(2026, 1, 1, 12, 0), "23:00-01:00") and not N.in_quiet(datetime(2026, 1, 1, 3), "off")
@@ -365,7 +427,7 @@ def test_the_committed_first_list_names_census_places():
     f = json.loads((ROOT / "data" / "seed" / "national_first.json").read_text())
     keys = [a["key"] for a in f["areas"]]
     assert len(keys) == len(set(keys)) and all(re.fullmatch(r"census:\d{7}", k) for k in keys), keys
-    assert keys[0] == "census:4009050" and all(a.get("why") and a.get("name") for a in f["areas"])
+    assert keys and all(a.get("why") and a.get("name") for a in f["areas"])     # its order is data, not a rule
     assert N.first_areas(ROOT / "data" / "seed" / "national_first.json") == f["areas"]
 
 

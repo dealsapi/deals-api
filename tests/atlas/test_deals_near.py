@@ -264,7 +264,9 @@ def test_radius_is_the_callers():
     assert r["trace"]["radius"]["rule"] == "caller's radius"
     # a caller's radius is kept (no backoff); with fewer than 10 options the answer offers the next step
     assert [t["mi"] for t in r["trace"]["radius"]["tried"]] == [0.5]
-    assert r["trace"]["radius"]["next_step_mi"] == 3 and "radius_mi 3" in r["radius_note"] and r["say"].startswith("Only")
+    assert r["trace"]["radius"]["next_step_mi"] == 3 and "radius_mi 3" in r["radius_note"] and r["radius_note"] in r["say"]
+    # (2026-12-21, plain wording) the answer leads, how far it looked follows
+    assert not r["say"].startswith("Only") and r["say"].endswith(r["radius_note"]), r["say"]
 
 
 # (plan PR 16) the radius rule: twelve deals within 1 mile of DENSE; six within 2 miles of RING and six more 4 miles out
@@ -296,7 +298,7 @@ def test_radius_rule_default_three_miles_and_backoff():
     r = V.deals_near_v2(near={"lat": RING[0], "lon": RING[1]}, at=T.on_weekday(RING, 1, 17))
     assert [t["mi"] for t in r["trace"]["radius"]["tried"]] == [3, 5] and r["trace"]["radius"]["used_mi"] == 5
     assert set(RING_FAR) & set(ids(r)) and r["radius_note"].startswith("Fewer than 10 options within 3 miles")
-    assert r["say"].startswith(r["radius_note"])
+    assert r["say"].endswith(r["radius_note"]) and not r["say"].startswith(r["radius_note"]), r["say"]
     h = near()                                       # five deals, and nothing else within 25 miles
     assert [t["mi"] for t in h["trace"]["radius"]["tried"]] == [3, 5, 10, 25]
     assert "the widest this searches" in h["radius_note"]

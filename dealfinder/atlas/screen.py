@@ -42,6 +42,7 @@ REST_X_DAYS = 7               # the sweep's refusal code 'x' rests a site to its
 CHUNK_WALL_S = 420.0          # fetching per slice (sites left when it runs out are tried again on the next pass)
 CHECK_WALL_S = 90.0           # the website check of a slice's unchecked addresses
 PASSES = 2
+LOCK_RETRIES = 2       # times a slice the store's lock cut off is taken again at once
 # website-check verdicts (venue_facts site_check) reused as a screen reason, no fetch
 _VERDICT_REASON = {"fail:dead": "dead", "fail:parked": "parked", "fail:spam": "parked", "fail:empty": "script_only",
                    "fail:blocked": "refused", "fail:closed": "closed", "fail:not_venue": "not_own_site",
@@ -406,15 +407,22 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                     bits = [x.strip() for x in discover._area_label(lat, lon).split(",") if x.strip()]
                     label = ", ".join(bits[-2:]) if len(bits) >= 2 else (bits[0] if bits else city)
                 now = discover._local_today(lat, lon)
-                sites: list[dict] = []
-                try:
-                    r = discover.read_venue_sites([p["venue_id"] for p in part], f"screen:{sl}",
-                                                  now.strftime("%Y-%m-%d"), now, label, (lat, lon), wall_s=CHUNK_WALL_S,
-                                                  check_wall_s=CHECK_WALL_S, parallel=extract_parallel or modelpool.workers(), sites_out=sites,
-                                                  deep=deep)
-                except Exception as ex:  # noqa: BLE001 - a failed slice is read again on the next pass or run
-                    print(f"  ! screen slice: {type(ex).__name__}: {str(ex)[:160]}", flush=True)
-                    return None
+                for left in range(LOCK_RETRIES, -1, -1):
+                    sites: list[dict] = []
+                    try:
+                        r = discover.read_venue_sites([p["venue_id"] for p in part], f"screen:{sl}",
+                                                      now.strftime("%Y-%m-%d"), now, label, (lat, lon), wall_s=CHUNK_WALL_S,
+                                                      check_wall_s=CHECK_WALL_S, parallel=extract_parallel or modelpool.workers(), sites_out=sites,
+                                                      deep=deep)
+                        break
+                    except Exception as ex:  # noqa: BLE001 - a failed slice is read again on the next pass or run
+                        # (2026-12-21) nothing stays open on this thread's connection, and a slice the store's lock cut
+                        # off is taken again now (before its model calls: ingest's own lock errors are retried there)
+                        store.connect().rollback()
+                        again = left and store.lock_error(ex) and not stop.is_set() and not (halt_if and halt_if())
+                        print(f"  ! screen slice: {store.err(ex)}" + (": taken again" if again else ""), flush=True)
+                        if not again:
+                            return None
                 with lock:
                     # refusals rest their host before the next slice starts (ex.map runs slices ahead of the
                     # loop that records them)
@@ -456,6 +464,10 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                             # the usage or a rate limit: not the site's doing, retried on a later pass or run and
                             # never counted towards 'failed' (two of those end a site's screen)
                             pass
+                        elif reason is None and str(s.get("model_error") or "").startswith("ingest_error: OperationalError"):
+                            # (2026-12-21) read, but our own store was locked when its rows were written: retried later,
+                            # never counted towards 'failed'
+                            res["store_locked"] = res.get("store_locked", 0) + 1
                         elif reason is None and s.get("own_wait"):
                             # (2026-12-07, review) its shared network had no room before the slice ended (our own
                             # queue; nothing was sent): read on a later pass or run, never counted towards 'failed'

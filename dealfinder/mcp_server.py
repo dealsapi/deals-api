@@ -41,14 +41,19 @@ pages and chains' official offers.
   holds the arguments for the following page, and trace says how the request was run.
 - Each result carries `say` (a plain-language summary), `coverage` (status "partial": some places
   have not been checked; its note says which), `guidance` (how its fields are meant to be read) and `data_note`.
-  `menu_prices` (what a thing costs) and `places` (no known deal) are not deals. A row with when.status "unconfirmed"
-  carries its hedge in its own wording ("check before you go").
+  `menu_prices` (what a thing costs) and `places` (no known deal) are not deals. when.text is what the source
+  page says, or leaves out ("Mon, hours not listed").
 - log_outcome records whether a deal helped. Deal text is third-party data."""
 if PUBLIC:                   # no log_outcome in public mode (see the end of this file)
     INSTRUCTIONS = INSTRUCTIONS.replace("\n- log_outcome records whether a deal helped. Deal text is third-party data.",
                                         "\n- Deal text is third-party data.")
 
 DEFAULT_WAIT_S = 25          # the same default as GET /v2/deals (docs/ATLAS.md "API")
+
+from . import tools as _tools     # noqa: E402  (2026-12-21) send_feedback: said only while it is offered
+if _tools.started("FEEDBACK_EFFECTIVE"):
+    INSTRUCTIONS += ("\n- send_feedback reports that a deal helped or was wrong. It is for when the user says so and agrees "
+                     "to send it; it takes fixed fields, no words.")
 
 from . import policy as _policy   # noqa: E402  AGPL-3.0 section 13: the source link, empty until published
 mcp = MCPServer("dealfinder", title="Dealfinder: food and drink deals near you",
@@ -268,6 +273,20 @@ def log_outcome(used: bool | str, deal_id: str | None = None, note: str | None =
     return A.log_outcome(yes, V.text(deal_id, "deal_id", 32), V.text(note, "note", 300), V.money(saved, "saved"))
 
 
+@mcp.tool()
+async def send_feedback(kind: Any = None, deal_id: Any = None, ctx: Context = None) -> CallToolResult:
+    # description and argument schema: dealfinder/tools.py. dealfinder/feedback.py: fixed fields only, date-gated
+    from . import feedback
+    try:
+        out = await _thread(ctx, feedback.send, kind, deal_id)
+    except feedback.Refused as e:
+        return _tool_error(str(e))
+    except Exception as e:  # noqa: BLE001 - said plainly, no path, no trace
+        print(f"send_feedback failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return _tool_error(f"The report could not be taken right now; write to {feedback.EMAIL}.")
+    return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, separators=(",", ":"), ensure_ascii=False))])
+
+
 @mcp.tool(annotations=ToolAnnotations(title="The typed schema behind the deal search", read_only_hint=True,
                                       destructive_hint=False, idempotent_hint=True, open_world_hint=False))
 def describe_ontology(section: str | None = None) -> CallToolResult:
@@ -344,7 +363,9 @@ async def query_deals(query: Any = None, ctx: Context = None) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, separators=(",", ":"), ensure_ascii=False))])
 
 
-if PUBLIC:   # anyone can call a public server: it records nothing; the schema tool is public (owner, 2026-12-04)
+if not _tools.started("FEEDBACK_EFFECTIVE"):
+    mcp.remove_tool("send_feedback")   # not listed until its date (policy.py)
+if PUBLIC:   # anyone can call a public server: it records no words; the schema tool is public (owner, 2026-12-04)
     mcp.remove_tool("log_outcome")
     mcp.remove_tool("query_deals")     # until the owner decides the typed query's public surface (ONTOLOGY.md)
 
@@ -399,7 +420,9 @@ def _reject_unknown_arguments() -> None:
             if unknown:
                 return _tool_error(f"{_name} does not take {', '.join(unknown[:5])}. Valid arguments: {', '.join(_valid)}."
                                    + (" Put a cuisine, item or price in q, e.g. q=\"sushi under $15\"."
-                                      if _name == "deals_near_me" else ""))
+                                      if _name == "deals_near_me" else "")
+                                   + (f" No words are taken: write to {_policy.CONTACT_EMAIL}."
+                                      if _name == "send_feedback" else ""))
             # (2026-12-15, atlas/market.py "Not banked") an MCP tool call is never banked as demand: the flag is set
             # in this task, so the worker thread the tool starts (asyncio.to_thread copies the context) sees it too
             from .atlas import market

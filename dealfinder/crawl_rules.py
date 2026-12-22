@@ -61,9 +61,11 @@ def meta_host(url_or_host: str | None) -> bool:
 OPT_OUT_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "seed",
                             "opt_out_hosts.txt")
 OPT_OUT_WHY = "opted out (permanent)"
+OPT_OUT_UNREAD_WHY = "opt-out list could not be read (nothing is fetched until it is)"
+OPT_RETRY_S = 5.0
 # robots.txt product tokens that are ours: a group naming any of them is a group for us (obeyed, never overridden)
 OUR_TOKENS = ("dealfinder-live", "dealfinder-atlas", "dealfinder")
-_OPT: dict = {"sig": None, "hosts": frozenset()}
+_OPT: dict = {"sig": None, "hosts": frozenset(), "good": None, "failed": 0.0}   # good: the (file, db) last read whole
 _OPT_LOCK = threading.Lock()
 
 
@@ -77,7 +79,9 @@ def _norm_host(h: str) -> str:
 
 
 def opt_out_hosts() -> frozenset:
-    """Every opted-out host (file and table), re-read only when either changed. Never raises."""
+    """Every opted-out host (file and table), re-read only when either changed. Never raises. (2026-12-21) A failed read
+    (a locked or damaged log) is never kept: the last good list stands and the read is tried again OPT_RETRY_S later;
+    with no good list yet, opt_out_unread() is true and nothing is fetched."""
     f = _opt_file()
     db = log_path()
     sig = []
@@ -89,28 +93,44 @@ def opt_out_hosts() -> frozenset:
             sig.append(None)
     sig = tuple(sig)
     with _OPT_LOCK:
-        if _OPT["sig"] == sig:
+        if _OPT["sig"] == sig or (_OPT["failed"] and time.monotonic() - _OPT["failed"] < OPT_RETRY_S):
             return _OPT["hosts"]
     hosts: set[str] = set()
+    ok = True
     try:
         with open(f, encoding="utf-8") as fh:
             for ln in fh:
                 ln = ln.split("#", 1)[0].strip()
                 if ln:
                     hosts.add(_norm_host(ln))
-    except OSError:
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError):
+        ok = False
     if db and os.path.exists(db):
         try:
             with _db() as con:
                 hosts.update(_norm_host(r[0]) for r in con.execute("SELECT host FROM opt_out"))
-        except sqlite3.Error:
-            pass
+        except (sqlite3.Error, OSError):
+            ok = False
     hosts.discard("")
     out = frozenset(hosts)
     with _OPT_LOCK:
-        _OPT.update(sig=sig, hosts=out)
+        if ok:
+            _OPT.update(sig=sig, hosts=out, good=(f, db), failed=0.0)
+        else:
+            if _OPT["good"] == (f, db):
+                out |= _OPT["hosts"]
+            else:
+                _OPT["good"] = None
+            _OPT.update(sig=None, hosts=out, failed=time.monotonic())
     return out
+
+
+def opt_out_unread() -> bool:
+    """The list could not be read and this process has no good copy: no host can be cleared for a fetch."""
+    opt_out_hosts()
+    return _OPT["good"] is None
 
 
 def opted_out(url_or_host: str | None) -> bool:
@@ -135,7 +155,7 @@ def record_opt_out(host: str, source: str, note: str = "") -> bool:
             con.execute("INSERT OR IGNORE INTO opt_out(host, source, note, at) VALUES (?,?,?,?)",
                         (h, source[:80], note[:300], _now()))
         with _OPT_LOCK:
-            _OPT["sig"] = None
+            _OPT.update(sig=None, failed=0.0)
         return True
     except sqlite3.Error:
         return False

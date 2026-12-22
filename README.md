@@ -7,6 +7,9 @@ restaurants and bars, for AI agents and for people. This repository is the sourc
 server at `https://api.dealsapi.dev/mcp` and a plain HTTP endpoint (`/v2/deals`). The hosted service has the data;
 this repository has the code only. Deal content is not in the repository (see "Data" below).
 
+Building something with this? Tell me what you're making and what's missing: hello@dealsapi.dev. If it got a bar
+near you wrong, send the link and I'll fix it.
+
 ## What it does
 
 - **Map.** Venues come from OpenStreetMap, Overture Maps, Foursquare OS Places and city open data (see `NOTICE`).

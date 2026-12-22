@@ -316,7 +316,9 @@ def test_personal_use_tools_skill_and_plugin():
     from dealfinder.atlas import store as AS
     names = {t.name for t in asyncio.run(M.mcp.list_tools())}
     # (plan PR 13) deals_near replaces deals_near_me and query_deals in the list; both stay callable for older callers
-    assert names == {"deals_near", "locate", "log_outcome", "describe_ontology", "get_object"}, names
+    from dealfinder import tools as T
+    dated = {"send_feedback"} if T.started("FEEDBACK_EFFECTIVE") else set()      # policy.py date
+    assert names == {"deals_near", "locate", "log_outcome", "describe_ontology", "get_object"} | dated, names
     assert {"deals_near_me", "query_deals"} <= {t.name for t in M.mcp._tool_manager.list_tools()}
     skill = (ROOT / "plugin/dealfinder/skills/before-you-order/SKILL.md").read_text()
     for t in (M.INSTRUCTIONS, M.deals_near_me.__doc__, skill):
@@ -1152,6 +1154,20 @@ def test_review41_inline_code_drop_is_linear():
     out = bytes(vf._drop_inline_code(bytearray(page)))
     assert b"openingHours" in out and b"a{}" not in out and b"<scripts> b" in out and b" c " not in out
     assert b"path" not in out and b"<script>x" not in out and b"happy hour" in out and out.endswith(b"<style>open")
+
+
+def test_model_calls_use_the_5_minute_prompt_cache_unless_told_otherwise():
+    from dealfinder import llm
+    k = "FORCE_PROMPT_CACHING_5M"
+    old = os.environ.pop(k, None)
+    try:
+        assert llm._cli_env()[k] == "1"
+        os.environ[k] = "0"
+        assert llm._cli_env()[k] == "0"
+    finally:
+        os.environ.pop(k, None)
+        if old is not None:
+            os.environ[k] = old
 
 
 if __name__ == "__main__":

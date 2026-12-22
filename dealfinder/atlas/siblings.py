@@ -12,6 +12,7 @@ the pipeline already knows for the venue. (The "upcoming days" widget rule, `kep
 Pure helpers here; the DB lookups take a connection and only read."""
 from __future__ import annotations
 
+import math
 import os
 from ..switches import switch as _switch
 import re
@@ -159,8 +160,13 @@ def kin(con, venue_id: str | None, site: str) -> dict[str, str]:
         return {}
     like = f"%{site.split('/')[0]}%"
     others: set[str] = set()
-    for (o,) in con.execute("SELECT DISTINCT owner FROM page_watch WHERE scope='venue' AND url LIKE ? AND owner<>?",
-                            (like, venue_id)):
+    # (2026-12-21) only the owners near the venue (a box a little wider than SAME_PLACE_M, which every record kept
+    # below must be within): the same answer as every owner of the site, without reading all of page_watch per page
+    dy = SAME_PLACE_M * 1.2 / 111_000
+    dx = dy / max(0.01, math.cos(math.radians(float(me[4]))))
+    for (o,) in con.execute("SELECT DISTINCT p.owner FROM venues v CROSS JOIN page_watch p ON p.owner=v.venue_id WHERE "
+                            "v.lat BETWEEN ? AND ? AND v.lon BETWEEN ? AND ? AND p.scope='venue' AND p.url LIKE ? AND "
+                            "p.owner<>?", (me[4] - dy, me[4] + dy, me[5] - dx, me[5] + dx, like, venue_id)):
         others.add(o)
     for (o,) in con.execute("SELECT DISTINCT venue_id FROM site_page WHERE site=? AND venue_id IS NOT NULL AND venue_id<>?",
                             (site, venue_id)):

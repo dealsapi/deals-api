@@ -84,6 +84,18 @@ def staged():
             _STAGE["depth"] -= 1
 
 
+def take(con, ids: list[str]) -> list[str]:
+    """The staged ids this read settles, removed from the shared list, so overlapping reads check each row once
+    (2026-12-21: 9,547 checks for 4,840 rows). A row another read has not committed yet is left for that read."""
+    with _lock:
+        seen = list(dict.fromkeys(ids))
+    ready = {d for d in seen if (_mark_of(con, d) or {}).get("class") == PENDING}
+    with _lock:
+        mine = [d for d in dict.fromkeys(ids) if d in ready]
+        ids[:] = [d for d in ids if d not in ready]
+    return mine
+
+
 def staging() -> bool:
     return _STAGE["depth"] > 0
 
@@ -186,6 +198,12 @@ def unit_for(con, did: str) -> dict | None:
             body = page[lo:hi1] + " ... " + page[lo2:hi]
         else:
             body = page[lo:hi]
+        # (2026-12-21) a row stored for the dates its page lists it under: the entries of its later dates, which a
+        # week's list prints far below the first (3 of 28 such rows failed for a date outside the block)
+        from . import one_day
+        for s, e in one_day.entries(con, did, [q for u, q in ev if u == url], page)[:7]:
+            if e > hi or s < lo:
+                body += " ... " + page[s:min(e, s + 900)]
         crumb = [x for x in (E.title_of(page), E.path_words(url)) if x]
         return {"url": url, "body": body, "breadcrumb": crumb, "hours": E.hours_near(page, lo, hi),
                 "footnotes": E.footnotes_of(page, lo, hi), "page_type": E.page_type(url, text)}
@@ -334,7 +352,7 @@ def facts_failed(con, since: str | None = None) -> list[str]:
     return out
 
 
-def requeue(con, ids: list[str]) -> int:
+def requeue(con, ids: list[str], why: str = "re-check: the code facts check that failed it was fixed") -> int:
     """Turn this module's failed mark on these rows back into the pending mark, so settle() checks them again. Only
     marks by row-check of class row_check are touched. Caller commits. Returns how many."""
     from . import not_deal
@@ -342,8 +360,7 @@ def requeue(con, ids: list[str]) -> int:
     for did in ids:
         m = _mark_of(con, did)
         if m and m.get("by") == SOURCE and m.get("class") == FAILED:
-            not_deal._mark(con, did, {"class": PENDING, "why": "re-check: the code facts check that failed it was "
-                                                               "fixed"}, SOURCE)
+            not_deal._mark(con, did, {"class": PENDING, "why": why}, SOURCE)
             n += 1
     return n
 
@@ -370,6 +387,10 @@ def cli(a) -> int:
     from . import netguard, store
     con = store.connect()
     ids = a.ids
+    if not a.dry_run and not ids:
+        # (2026-12-21) rows stored for one date move to the next date their page now lists them under (store only)
+        from . import one_day
+        print(json.dumps({"one_day": one_day.renew(con)}))
     if getattr(a, "recheck_facts", False):
         ids = facts_failed(con, a.since)
         print(json.dumps({"recheck_facts": len(ids)}))

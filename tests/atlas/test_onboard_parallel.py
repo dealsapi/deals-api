@@ -349,6 +349,198 @@ def test_the_usage_limit_stops_every_area_and_leaves_no_verdict():
     assert len(WEB.log) > n0 and len(set(homes)) == N_AREAS * (OWN + PLAT) + 1, (len(set(homes)), len(homes))
 
 
+def test_a_feed_replaces_a_finished_area_at_once_and_never_more_than_parallel_screen():
+    """(2026-12-21) feed: the areas after the first two come from it as places free up; at most `parallel` areas read
+    sites at once though more threads load maps; the per-host and per-/24 limits hold; the same verdicts."""
+    from dealfinder.atlas import screen
+    con = fresh()
+    live, peak_live, lock, order = [0], [0], threading.Lock(), []
+    real = screen.run
+
+    def counted(cities, *a, **k):
+        with lock:
+            live[0] += 1
+            peak_live[0] = max(peak_live[0], live[0])
+            order.append(("start", cities[0]))
+        try:
+            return real(cities, *a, **k)
+        finally:
+            with lock:
+                live[0] -= 1
+                order.append(("end", cities[0]))
+    rest = [SPECS[1], SPECS[2], SPECS[2], SPECS[3]]       # one named twice: once
+    screen.run = counted
+    try:
+        out = onboard.run_parallel(SPECS[:1], 2, stop_at="none", report_dir=str(TMP / "rf"),
+                                   feed=lambda: rest.pop(0) if rest else None)
+    finally:
+        screen.run = real
+    assert set(out["areas"]) == set(SPECS) and not out.get("stopped"), out
+    assert all(a.get("status") == "complete" for a in out["areas"].values()), out
+    assert peak_live[0] == 2, order
+    check_host_and_net_limits(list(WEB.log), dict(WEB.max_busy), "fed", robots_too=True)
+    # the third area started when the first ended, not when both had
+    kinds = [k for k, _ in order]
+    assert kinds[:4] == ["start", "start", "end", "start"], order
+    # a feed that raises ends the intake, not the run; a finite ceiling cannot be split over an open list
+    fresh()
+
+    def bad():
+        raise OSError("no queue")
+    out = onboard.run_parallel(SPECS[:1], 2, stop_at="none", report_dir=str(TMP / "rf"), feed=bad)
+    assert out["areas"][SPECS[0]]["status"] == "complete", out
+    try:
+        onboard.run_parallel(SPECS[:1], 2, stop_at="none", usd=1.0, feed=bad)
+        raise AssertionError("a finite usd with a feed must be refused")
+    except ValueError:
+        pass
+
+
+def test_an_area_cut_off_by_the_stores_lock_is_taken_again():
+    """(2026-12-21) "database is locked" says nothing about an area: it is taken again at once, up to LOCK_RETRIES times,
+    and other errors are not. The run's threads wait PARALLEL_BUSY_S for the lock; other jobs wait 15 s as before."""
+    import sqlite3
+    con = fresh()
+    real, left, waits = onboard._onboard_close, [1], []
+
+    def close(c, area, *a, **k):
+        waits.append(c.execute("PRAGMA busy_timeout").fetchone()[0])
+        if left[0]:
+            left[0] -= 1
+            c.execute("INSERT OR REPLACE INTO meta VALUES ('half','written')")
+            raise sqlite3.OperationalError("database is locked")
+        return real(c, area, *a, **k)
+    onboard._onboard_close = close
+    try:
+        out = onboard.run_parallel(SPECS[:2], 2, stop_at="none", report_dir=str(TMP / "rl"))
+        assert all(out["areas"][x]["status"] == "complete" for x in SPECS[:2]) and len(waits) == 3, (out, waits)
+        assert set(waits) == {int(onboard.PARALLEL_BUSY_S * 1000)}, waits
+        assert store.BUSY_S == 15 and con.execute("PRAGMA busy_timeout").fetchone()[0] == 15000
+        assert con.execute("SELECT 1 FROM meta WHERE k='half'").fetchone() is None, "the failed try's write is undone"
+        check_host_and_net_limits(list(WEB.log), dict(WEB.max_busy), "retried", robots_too=True)
+        fresh()
+        left[0], waits[:] = 99, []
+        out = onboard.run_parallel(SPECS[:1], 2, stop_at="none", report_dir=str(TMP / "rl"))
+        assert store.lock_error(out["areas"][SPECS[0]]["error"]) and len(waits) == 1 + onboard.LOCK_RETRIES, (out, waits)
+        fresh()
+        waits.clear()
+
+        def broken(*a, **k):
+            waits.append(1)
+            raise ValueError("a bug")
+        onboard._onboard_close = broken
+        out = onboard.run_parallel(SPECS[:1], 2, stop_at="none", report_dir=str(TMP / "rl"))
+        assert "a bug" in out["areas"][SPECS[0]]["error"] and waits == [1], (out, waits)
+    finally:
+        onboard._onboard_close = real
+
+
+def test_the_half_of_a_step_that_failed_is_not_stored():
+    """(2026-12-21) _onboard records a failed area 'error' and commits: until then that also stored whatever the failed
+    step had written so far. Any error, one area alone (run) and a parallel run: the step's writes are undone, what was
+    committed before it stays, and the area is recorded 'error'."""
+    real = onboard._onboard_close
+
+    def half(c, *a, **k):
+        c.execute("INSERT OR REPLACE INTO meta VALUES ('done','step')")
+        c.commit()
+        c.execute("INSERT OR REPLACE INTO meta VALUES ('half','step')")
+        raise ValueError("halfway")
+    onboard._onboard_close = half
+    try:
+        for alone in (True, False):
+            con = fresh()
+            if alone:
+                try:
+                    onboard.run(SPECS[0], stop_at=None, report_dir=str(TMP / "rh"), lock=False)
+                    raise AssertionError("the error is passed on")
+                except ValueError:
+                    pass
+            else:
+                assert "halfway" in onboard.run_parallel(SPECS[:1], 2, stop_at="none",
+                                                         report_dir=str(TMP / "rh"))["areas"][SPECS[0]]["error"]
+            assert [r[0] for r in con.execute("SELECT k FROM meta WHERE v='step'")] == ["done"], alone
+            assert [r[0] for r in con.execute("SELECT status FROM onboarded_area")] == ["error"], alone
+    finally:
+        onboard._onboard_close = real
+
+
+def test_a_swallowed_lock_error_does_not_fail_every_later_write():
+    """(2026-12-21) SQLite's two errors behind "database is locked". Python's default transaction stays open after a write
+    that waited in vain; the next read pins a snapshot, and once another writer commits, every write there fails at
+    once (SQLITE_BUSY_SNAPSHOT). A parallel run's connections open transactions IMMEDIATE: nothing is left open."""
+    import sqlite3
+    fresh()
+    seen = {}
+    for iso in ("", "IMMEDIATE"):
+        kept = store.ISOLATION, store.BUSY_S
+        store.ISOLATION, store.BUSY_S = iso, 0.05
+        try:
+            a, b = V._own_con(), V._own_con()
+        finally:
+            store.ISOLATION, store.BUSY_S = kept
+        names = []
+        for step in (1, 2):
+            if step == 1:
+                b.execute("INSERT OR REPLACE INTO meta VALUES ('other','1')")
+            try:
+                a.execute("INSERT OR REPLACE INTO meta VALUES ('mine','1')")
+                names.append("ok")
+            except sqlite3.OperationalError as ex:
+                names.append(store.err(ex).rsplit("[", 1)[1].rstrip("]"))
+            a.execute("SELECT COUNT(*) FROM meta").fetchone()
+            b.commit()
+        a.rollback(), a.close(), b.close()
+        seen[iso] = names
+    assert seen == {"": ["SQLITE_BUSY", "SQLITE_BUSY_SNAPSHOT"], "IMMEDIATE": ["SQLITE_BUSY", "ok"]}, seen
+
+
+def test_a_slice_or_a_batch_cut_off_by_the_stores_lock_is_taken_again():
+    """(2026-12-21) a site slice the lock cut off is read again at once, and a batch whose rows could not be written is
+    written again without a second model call; neither counts towards a site's 'failed'."""
+    import sqlite3
+    reads, writes = discover.read_venue_sites, discover.ingest
+    n = {"read": 0, "write": 0, "model": 0, "fail_reads": 1, "fail_writes": 1}
+    iso = set()
+
+    def read(*a, **k):
+        n["read"] += 1
+        iso.add(store.connect().isolation_level)
+        if n["read"] <= n["fail_reads"]:
+            store.connect().execute("INSERT OR REPLACE INTO meta VALUES ('half','slice')")
+            raise sqlite3.OperationalError("database is locked")
+        return reads(*a, **k)
+
+    def write(key, rows, **k):
+        n["write"] += 1
+        if n["write"] <= n["fail_writes"]:
+            rows.clear()                    # a try that changed its rows before it failed
+            raise sqlite3.OperationalError("database is locked")
+        assert rows, "the rows as the model gave them"
+        return {"n_stored": 0, "deal_ids": []}
+
+    def extract(part, *a, **k):
+        n["model"] += 1
+        return [{"title": "x"}], {}
+    kept = discover._extract_rows
+    discover.read_venue_sites, discover.ingest, discover._extract_rows = read, write, extract
+    try:
+        con = fresh()
+        out = onboard.run_parallel(SPECS[:1], 2, stop_at="none", report_dir=str(TMP / "rs"))["areas"][SPECS[0]]
+        assert out["status"] == "complete" and n["write"] == n["model"] + 1, (out, n)
+        assert iso == {"IMMEDIATE"} and store.ISOLATION == "" and con.isolation_level == "", iso
+        assert con.execute("SELECT 1 FROM meta WHERE k='half'").fetchone() is None
+        check_host_and_net_limits(list(WEB.log), dict(WEB.max_busy), "slice again", robots_too=True)
+        con = fresh()
+        n.update(read=0, write=0, model=0, fail_reads=0, fail_writes=10 ** 6)       # locked for good: no strike
+        onboard.run_parallel(SPECS[:1], 2, stop_at="none", report_dir=str(TMP / "rs"))
+        st = [json.loads(r[0]) for r in con.execute("SELECT v FROM meta WHERE k LIKE 'screen:%'")]
+        assert n["write"] and not any((x.get("failed") if isinstance(x, dict) else None) for x in st), st
+        assert any((x.get("totals") or {}).get("store_locked") for x in st if isinstance(x, dict)), st
+    finally:
+        discover.read_venue_sites, discover.ingest, discover._extract_rows = reads, writes, kept
+
+
 def test_one_lock_one_area_named_twice_and_the_cli():
     con = fresh()
     onboard.LOCK.mkdir()

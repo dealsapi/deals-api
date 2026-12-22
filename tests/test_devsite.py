@@ -38,6 +38,17 @@ def _read(out, name):
         return f.read()
 
 
+def test_invite_to_write_in():
+    """(2026-12-21) the owner's invitation: home, quickstart, every guide and both llms.txt files."""
+    from dealfinder import guides, web
+    inp = {"built": "2026-12-21", "built_day": "2026-12-21"}
+    for fn in [d.page_home, d.page_quickstart, *guides.PAGES]:
+        body = fn(dict(inp))[4]
+        assert "Building something with this?" in body and "mailto:hello@dealsapi.dev" in body, body[:80]
+    assert d.INVITE.format(email=d.HELLO) in d.llms_txt("")
+    assert d.INVITE.format(email="{HELLO}") in " ".join(web.LLMS.split())     # filled in when served
+
+
 def test_every_page_and_document_is_written():
     out = _build()
     for name in ("index.html", "quickstart.html", "reference.html", "coverage.html", "limits.html", "data.html",
@@ -254,6 +265,36 @@ def test_shared_assets_are_copied_and_self_hosted():
     for bad in ("localStorage", "sessionStorage", "document.cookie", "sendBeacon", "XMLHttpRequest", "indexedDB"):
         assert bad not in js, bad                                  # the position is never stored or sent
     assert not any("google" in h for h in hosts)
+
+
+def test_terms_change_is_under_notice_until_its_date():
+    """Terms section 14: a change that adds to a user's duties is posted on /terms and in /llms.txt at least
+    policy.TERMS_NOTICE_DAYS days before it applies. Until policy.TERMS_NEXT_EFFECTIVE the wording in force stays, beside
+    the notice and the wording to come; from that day a build prints the new wording alone. /privacy keeps its own dates."""
+    from datetime import date, timedelta
+    from dealfinder import policy, web
+    eff, ver = date.fromisoformat(policy.TERMS_NEXT_EFFECTIVE), date.fromisoformat(policy.TERMS_NEXT_VERSION)
+    assert (eff - ver).days >= policy.TERMS_NOTICE_DAYS and policy.TERMS_NEXT_EFFECTIVE > policy.POLICY_EFFECTIVE
+    flat = lambda x: re.sub(r"\s+", " ", x)
+    new, old = flat(d.TERMS_SHOW_NEW), flat(d.TERMS_SHOW_OLD)
+    before = {"built": f"{eff - timedelta(days=1)} 23:59 UTC"}
+    t = flat(d.page_terms(before)[4])
+    assert f"Version {d.LEGAL_VERSION}, in effect from" in t and "id=notice" in t and old in t and new in t
+    assert f"From {eff}, this point will read:" in t and f"From {eff}, added:" in t and flat(d.TERMS_PLAIN_NEW) in t
+    assert f"at least {policy.TERMS_NOTICE_DAYS} days before it applies" in t
+    assert f"Terms notice: from {eff}" in d.llms_txt(before["built"]) and "/terms#notice" in d.llms_txt(before["built"])
+    on = {"built": f"{eff} 00:00 UTC"}
+    t = flat(d.page_terms(on)[4])
+    assert f"Version {ver}, in effect from {eff}." in t and "id=notice" not in t and old not in t and new in t
+    assert "From " + str(eff) not in t and flat(d.TERMS_PLAIN_NEW) in t and "Always check with the venue" in t
+    assert "Terms notice" not in d.llms_txt(on["built"])
+    assert f"Version {d.LEGAL_VERSION}, in effect from {d.LEGAL_EFFECTIVE}" in flat(d.page_privacy(on)[4])
+    # the fields the clause names are the answer's own, as the API's guide documents them
+    for f in ("`tier`", "`trust`", "`when.status`", "`when.hedged", "`stated`", "`unconfirmed`", "`conditional`"):
+        assert f in web.LLMS, f
+    for f in ("tier", "trust", "when.status", "when.hedged", "when.text"):
+        assert f"<code>{f}</code>" in new, f
+    assert "last_checked" in web.LLMS and "guaranteed by us or by the venue" in new
 
 
 if __name__ == "__main__":

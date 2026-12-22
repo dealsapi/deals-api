@@ -996,6 +996,8 @@ def main(argv=None) -> int:
     unit_check.add_parser(sub)      # (2026-12-08) unit-check: the independent checker; exit code pass / fail
     from . import row_check
     row_check.add_parser(sub)       # (2026-12-09) row-check: new rows checked as stored; staged rows settled
+    from . import one_day
+    one_day.add_parser(sub)         # (2026-12-21) one-day: held rows their page lists under a date, stored for it
     from . import adjudicate
     adjudicate.add_parser(sub)      # (2026-12-11) adjudicate: held rows read by two machine readers, no human step
     x = sub.add_parser("carried-audit", help="(2026-12-10, atlas/carried_audit.py) N random carried served deals: page "
@@ -1021,6 +1023,8 @@ def main(argv=None) -> int:
     chain_repair.add_parser(sub)    # (2026-12-06) chain-repair: chain offers' terms repaired / held from stored text
     from . import chain_regions
     chain_regions.add_parser(sub)   # (2026-12-21) chain-regions: where chain offers run / cost more, from stored text
+    from . import growth_report
+    growth_report.add_parser(sub)   # (2026-12-21) growth: external clients, asks, channels; reads Cloudflare analytics
     a = ap.parse_args(argv)
     from .. import usage as _usage
     _usage.set_step(a.cmd)          # (2026-12-21) the call ledger's step label when ATLAS_USAGE_STEP is not set
@@ -1038,7 +1042,7 @@ def main(argv=None) -> int:
             from . import netguard
             with netguard.store_only(job, allow_llm=job in ("rolling-rebuild --classify", "page-set --ask", "catch-up",
                                                             "page-set-replay --second-look", "unit-read",
-                                                            "unit-check", "row-check", "carried-recheck",
+                                                            "unit-check", "row-check", "one-day", "carried-recheck",
                                                             "adjudicate", "restore-retired")):
                 return _usage_exit(a, _run(a, ap))
         return _usage_exit(a, _run(a, ap))
@@ -1109,6 +1113,8 @@ STORE_ONLY = ("rolling-rebuild", "drop-non-us", "housekeep", "request-log-prune"
               "evidence-units", "unit-read", "unit-check",
               # (2026-12-09, atlas/row_check.py) stored rows and page texts; asks the model, no socket of its own
               "row-check",
+              # (2026-12-21, atlas/one_day.py) stored rows and page texts; --apply runs the row check
+              "one-day",
               # (2026-12-10, atlas/carried_audit.py) stored rows and page texts; asks the model, no socket of its own
               "carried-recheck",
               # (2026-12-11, atlas/adjudicate.py) stored rows and page texts; asks the model, no socket of its own
@@ -1242,6 +1248,9 @@ def _run(a, ap) -> int:
     if a.cmd == "row-check":
         from . import row_check
         return row_check.cli(a)
+    if a.cmd == "one-day":
+        from . import one_day
+        return one_day.cli(a)
     if a.cmd == "adjudicate":
         from . import adjudicate
         return adjudicate.cli(a)
@@ -1261,6 +1270,9 @@ def _run(a, ap) -> int:
     if a.cmd == "chain-repair":
         from . import chain_repair
         return chain_repair.cli(a)
+    if a.cmd == "growth":
+        from . import growth_report
+        return growth_report.cli(a)
     if a.cmd == "chain-regions":
         from . import chain_regions
         return chain_regions.cli(a)
@@ -1677,12 +1689,21 @@ def _run(a, ap) -> int:
             print(json.dumps({"error": "backup failed: nothing was written and the refresh did not run",
                               "prelude": pre}, default=str))
             return 2
+        reports = None
+        if not a.dry_run:                                 # (2026-12-21) pages of reported deals, read first
+            from .. import feedback
+            try:
+                reports = feedback.queue_rechecks(con)
+            except Exception as ex:  # noqa: BLE001 - never stops the refresh
+                reports = {"error": f"{type(ex).__name__}: {ex}"}
         out = refresh.run(due_only=not a.all, extract=not a.no_extract, usd=a.usd, dry_run=a.dry_run,
                           max_run_s=a.wall or refresh.MAX_RUN_S, report=a.report or None,
                           save_pages=a.save_pages or None, net_cap=a.net_cap or refresh.NET_CAP,
                           identity_cap=a.identity_cap, page_set_max=a.page_set_max)
         if pre is not None:
             out["prelude"] = pre
+        if reports:
+            out["reports"] = reports
         print(json.dumps(out, default=str))
         return 1 if out.get("error") else 0
     if a.cmd == "watch":

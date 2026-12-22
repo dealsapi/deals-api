@@ -51,6 +51,8 @@ Sources and ToS, plainly:
 from __future__ import annotations
 
 import contextvars
+import copy
+import functools
 import json
 import os
 from ..switches import switch as _switch
@@ -3818,6 +3820,7 @@ def _visible(raw: str) -> str:
     return text
 
 
+@functools.lru_cache(maxsize=1 << 19)      # (2026-12-21) pure; the screen asks it for every page_watch url, per area and pass
 def _site_key(url: str) -> str:
     from urllib.parse import urlparse
     u = urlparse(url.strip())
@@ -6120,7 +6123,8 @@ def _site_verdict(con, r: dict, state: dict, key: str) -> str:
                               f"sweep {site['url']}"[:300], now_) for v in site["venues"] if v.get("website")])
             con.commit()
         except Exception as ex:  # noqa: BLE001
-            print(f"  ! site verdict {key}: {type(ex).__name__}: {str(ex)[:120]}", flush=True)
+            con.rollback()
+            print(f"  ! site verdict {key}: {store.err(ex)}", flush=True)
     return code
 
 
@@ -6165,8 +6169,9 @@ def read_venue_sites(venue_ids: list[str], key: str, today: str, now: datetime, 
     with row_check.staged() as staged_ids:
         res = _read_venue_sites(venue_ids, key, today, now, label, centre, wall_s=wall_s, check_wall_s=check_wall_s,
                                 parallel=parallel, sites_out=sites_out, deep=deep)
-    if staged_ids:
-        got = row_check.settle(store.connect(), list(staged_ids), workers=max(1, int(parallel or 1)))
+    mine = row_check.take(store.connect(), staged_ids) if staged_ids else []
+    if mine:
+        got = row_check.settle(store.connect(), mine, workers=max(1, int(parallel or 1)))
         res["row_check"] = {k: got[k] for k in ("checked", "pass", "fail", "none", "stopped")}
     return res
 
@@ -6242,7 +6247,7 @@ def _read_venue_sites(venue_ids: list[str], key: str, today: str, now: datetime,
             try:
                 res["hours"] = res.get("hours", 0) + store_site_facts(con, r["facts"], today)["hours"]
             except Exception:  # noqa: BLE001
-                pass
+                con.rollback()      # (2026-12-21) a write left open here would hold the store's lock while sites are read
         summaries.append({"url": r["site"]["url"], "venue_ids": [v["venue_id"] for v in r["site"]["venues"]],
                           "code": code, "error": r.get("error"), "unusable": r.get("unusable"),
                           "pages_seen": r.get("pages_seen") or [], "snips": r["snips"],
@@ -6291,13 +6296,20 @@ def _read_venue_sites(venue_ids: list[str], key: str, today: str, now: datetime,
             for sn in part:
                 if sn["url"] in bad:
                     sn["_model_error"] = meta["error"]
-        try:
-            ing = ingest(key, rows_, scope="venue", today=today, centre=centre, expire=False) if rows_ else {}
-        except Exception as ex:  # noqa: BLE001 - one batch's write (a locked DB) loses that batch, not the read
-            print(f"  ! read_venue_sites ingest {key}: {type(ex).__name__}: {str(ex)[:120]}", flush=True)
-            ing = {"dropped": {"ingest_error": len(rows_)}}
-            for sn in part:     # (review) rows read but not written: no verdict on their pages either
-                sn.setdefault("_model_error", f"ingest_error: {type(ex).__name__}")
+        for left in range(2, -1, -1):
+            try:
+                ing = ingest(key, copy.deepcopy(rows_), scope="venue", today=today, centre=centre, expire=False) if rows_ else {}
+                break
+            except Exception as ex:  # noqa: BLE001 - one batch's write (a locked DB) loses that batch, not the read
+                store.connect().rollback()
+                again = left and store.lock_error(ex)       # (2026-12-21) the rows are read: only the write goes again
+                print(f"  ! read_venue_sites ingest {key}: {store.err(ex)}" + (": taken again" if again else ""), flush=True)
+                if again:
+                    continue
+                ing = {"dropped": {"ingest_error": len(rows_)}}
+                for sn in part:     # (review) rows read but not written: no verdict on their pages either
+                    sn.setdefault("_model_error", f"ingest_error: {type(ex).__name__}")
+                break
         return rows_, meta, ing
 
     with ThreadPoolExecutor(max(1, parallel)) as ex:
@@ -6335,7 +6347,7 @@ def _read_venue_sites(venue_ids: list[str], key: str, today: str, now: datetime,
                 con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"sweep:{c}", json.dumps(st)))
             con.commit()
     except Exception:  # noqa: BLE001
-        pass
+        con.rollback()
     if sites_out is not None:
         for s in summaries:     # per page: offers the page states (offer_statements) and those the rows cover
             s["pages"] = [{"url": sn["url"], "venue_id": sn.get("venue_id"),
@@ -6529,13 +6541,27 @@ def _sibling_named(con, d: dict, venue: dict) -> dict | None:
     return None
 
 
+_OTHER_BRANCH: dict[tuple, tuple] = {}
+
+
 def _has_other_branch(con, venue: dict) -> bool:
     """The map knows another venue on the same website more than about 300 m away: a multi-location business."""
     host = verify.reg_domain(verify.host_of(venue.get("website") or ""))
     if not host or verify._in(host, verify.SHARED_HOSTS):
         return False
-    return bool(con.execute("SELECT 1 FROM venues WHERE website LIKE ? AND venue_id != ? AND (ABS(lat - ?) > 0.003 OR "
-                            "ABS(lon - ?) > 0.004) LIMIT 1", (f"%{host}%", venue["venue_id"], venue["lat"], venue["lon"])).fetchone())
+    # (2026-12-21) kept while no venue is added, as tiers._far_twin_memo: one ingest asks it for every row of one venue,
+    # and each ask reads the whole venues table (70 ms)
+    k = (str(store.DB), venue["venue_id"], host, venue["lat"], venue["lon"])
+    mark = con.execute("SELECT MAX(rowid) FROM venues").fetchone()[0]
+    got = _OTHER_BRANCH.get(k)
+    if got is None or got[0] != mark or time.monotonic() - got[1] > 3600.0:
+        if len(_OTHER_BRANCH) > 4000:
+            _OTHER_BRANCH.clear()
+        got = (mark, time.monotonic(), bool(con.execute(
+            "SELECT 1 FROM venues WHERE website LIKE ? AND venue_id != ? AND (ABS(lat - ?) > 0.003 OR ABS(lon - ?) > "
+            "0.004) LIMIT 1", (f"%{host}%", venue["venue_id"], venue["lat"], venue["lon"])).fetchone()))
+        _OTHER_BRANCH[k] = got
+    return got[2]
 
 
 # (review of PR #39) "hours and participation vary by location" (cabocantina.com's late-night 2-for-1, stored on the

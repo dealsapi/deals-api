@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2013,6 +2014,60 @@ def test_venue_layers_per_tile_and_site_check():
     assert L.ensure_tiles(tiles) == {"applied": {}, "failed": {}, "check": {"due": 0, "checked": 0, "ok": 0, "fail": {}}}
 
 
+def _undo_before(con, layer, box):
+    """layers.undo with a box as it was until 2026-12-21 (each statement read every venue)."""
+    inbox = " AND venue_id IN (SELECT venue_id FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?)"
+    args = (layer, box[0], box[2], box[1], box[3])
+    con.execute("UPDATE venues SET website=(SELECT value FROM venue_facts p WHERE p.venue_id=venues.venue_id AND "
+                "p.layer=? AND p.field='website_prev') WHERE venue_id || char(1) || website IN (SELECT venue_id || "
+                "char(1) || value FROM venue_facts WHERE layer=? AND field='website'" + inbox + ") AND venue_id IN "
+                "(SELECT venue_id FROM venue_facts WHERE layer=? AND field='website_prev')", (layer,) + args + (layer,))
+    n_site = con.execute("UPDATE venues SET website=NULL WHERE venue_id || char(1) || website IN (SELECT venue_id || "
+                         "char(1) || value FROM venue_facts WHERE layer=? AND field='website'" + inbox + ")", args).rowcount
+    n_venue = con.execute("DELETE FROM venues WHERE venue_id IN (SELECT venue_id FROM venue_facts WHERE layer=? AND "
+                          "field='added'" + inbox + ") AND venue_id NOT IN (SELECT venue_id FROM deals WHERE venue_id IS "
+                          "NOT NULL)", args).rowcount
+    con.execute("DELETE FROM venue_facts WHERE layer=? AND NOT (field='added' AND venue_id IN (SELECT venue_id FROM "
+                "venues)) AND (" + inbox[5:] + " OR venue_id NOT IN (SELECT venue_id FROM venues))", args)
+    return {"websites_removed": n_site, "venues_removed": n_venue}
+
+
+def test_undo_in_a_box_equals_the_whole_table_statements():
+    """(2026-12-21) layers.undo names the box's own venues in every statement: the same rows change as before, on made
+    stores with websites changed since, website_prev, venues a deal hangs on, facts of venues that are gone and
+    venues on the box's edge."""
+    import random
+    from dealfinder.atlas import layers as L
+    box, seen = (40.0, -100.0, 40.12, -99.88), {"websites_removed": 0, "venues_removed": 0}
+    for seed in range(12):
+        got = []
+        for f in (_undo_before, L.undo):
+            rnd, con = random.Random(seed), fresh_db()
+            for i in range(120):
+                lat, lon = rnd.choice([40.0, 40.12, rnd.uniform(39.9, 40.2)]), rnd.uniform(-100.1, -99.8)
+                vid, site = f"node/{i}", rnd.choice([None, "https://a.example", "https://b.example"])
+                if rnd.random() < .85:      # else: only its facts are left
+                    con.execute("INSERT INTO venues (venue_id, name, lat, lon, cell, website) VALUES (?,?,?,?,?,?)",
+                                (vid, f"V{i}", lat, lon, "c", site))
+                for field in ("website", "website_prev", "added", "phone"):
+                    for layer in ("overture", "sla"):
+                        if rnd.random() < .4:
+                            con.execute("INSERT INTO venue_facts VALUES (?,?,?,?,'r','x','t')",
+                                        (vid, field, rnd.choice(["https://a.example", "https://b.example"]), layer))
+                if rnd.random() < .2:
+                    con.execute("INSERT INTO deals (deal_id, venue_id, title, scope, status, trust) VALUES (?,?,'t','venue','active','x')",
+                                (f"d{i}", vid))
+            con.commit()
+            r = f(con, "overture", box)
+            con.commit()
+            got.append((r, *([tuple(x) for x in con.execute(q)] for q in (
+                "SELECT * FROM venues ORDER BY venue_id", "SELECT * FROM venue_facts ORDER BY venue_id, field, layer"))))
+        assert got[0] == got[1], (seed, got[0][0], got[1][0])
+        for k in seen:
+            seen[k] += r[k]
+    assert min(seen.values()) > 20, seen
+
+
 def test_overture_download_retries_and_uses_a_file_another_process_finished():
     """2026-11-18: with the local extract a place's tiles load together, and the server and the worker asked the
     Overture CLI for the same block at once: 3 downloads failed and those tiles stayed OSM-only for 6 hours."""
@@ -2067,6 +2122,12 @@ def _fresh_layers():
     L = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(L)
     return L
+
+
+def test_a_fresh_start_has_no_failed_release_lookup_however_short_the_uptime():
+    code = "from dealfinder.atlas import layers as L; assert 5.0 - L._release_failed[0] >= 600"     # 5 s after boot
+    r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-300:]
 
 
 def test_overture_block_never_lets_the_cli_ask_stac_and_fetches_the_index_once_per_release():

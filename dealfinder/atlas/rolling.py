@@ -651,14 +651,19 @@ def page_rows(con, cu: str) -> list[dict]:
     """The active venue deals whose refresh link (deal_refresh) or cited evidence is this page (canonical URL)."""
     host = cu.split("/")[0]
     out, seen = [], set()
-    q = ("SELECT d.*, r.url AS r_url FROM deals d JOIN deal_refresh r USING(deal_id) WHERE d.status='active' AND "
-         "d.scope='venue' AND r.url LIKE ? UNION ALL SELECT d.*, e.url AS r_url FROM deals d JOIN evidence e "
-         "USING(deal_id) WHERE d.status='active' AND d.scope='venue' AND e.url LIKE ?")
-    for r in con.execute(q, (f"%{host}%", f"%{host}%")):
-        if r["deal_id"] in seen or canon(r["r_url"]) != cu:
-            continue
-        seen.add(r["deal_id"])
-        out.append(dict(r))
+    # (2026-12-21) the spellings of this page on file first (each table's url index), then only their rows: the same
+    # rows in the same order as reading every active deal against LIKE (0.1-0.3 s, twice a specials page)
+    for table, last in (("deal_refresh", ""), ("evidence", ", x.url")):
+        urls = [u for (u,) in con.execute(f"SELECT DISTINCT url FROM {table} WHERE url LIKE ?", (f"%{host}%",))
+                if canon(u) == cu]
+        for i in range(0, len(urls), 400):
+            part = urls[i:i + 400]
+            for r in con.execute(f"SELECT d.*, x.url AS r_url FROM {table} x JOIN deals d USING(deal_id) WHERE x.url IN "
+                                 f"({','.join('?' * len(part))}) AND d.status='active' AND d.scope='venue' "
+                                 f"ORDER BY d.rowid{last}", part):
+                if r["deal_id"] not in seen:
+                    seen.add(r["deal_id"])
+                    out.append(dict(r))
     return out
 
 

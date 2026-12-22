@@ -29,6 +29,8 @@ html.js .panel{position:absolute;z-index:3;left:0;right:0;bottom:0;max-height:46
 html.js .panel.open{max-height:86%}
 html.js .phead h1{font-size:1.7rem;margin:.2rem 0 .1rem;display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap}
 html.js .phead h1 .sub{display:inline;font-size:.88rem;margin:0}
+.mapped .agentline{color:var(--dim);font-size:.8rem;margin:0 0 .5rem}.mapped .agentline a,.mapped .agents a{color:#ff9d90}
+.mapped .agents{border-color:var(--rule);scroll-margin-top:56px}
 html.js .asof{font-size:.8rem;margin-bottom:.4rem}
 html.js .panel:not(.open) .asof,html.js .panel:not(.open) #lochelp,html.js .panel:not(.open) .selects,
 html.js .panel:not(.open) .list,html.js .panel:not(.open) .pfoot,html.js .panel:not(.open) .chips{display:none}

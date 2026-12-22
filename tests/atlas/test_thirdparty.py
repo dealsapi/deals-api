@@ -130,6 +130,37 @@ def test_rate_limit_across_three_processes():
     print(f"   3 processes, 15 requests: smallest gap {min(gaps):.3f}s (gap 0.3s), mean {sum(gaps) / len(gaps):.3f}s")
 
 
+def test_a_late_wake_never_shortens_the_gap():
+    """(2026-12-21) a process woken late sent right before the next one's booked turn."""
+    import threading
+    import types
+    fresh()
+    tp.GAP_S["late.test"] = 0.3
+    starts, first, real = [], [True], tp.time
+
+    def sleep(s):
+        late = first[0]
+        first[0] = False
+        real.sleep(s + (0.2 if late else 0.0))          # the first sleeper oversleeps
+    tp.time = types.SimpleNamespace(time=real.time, sleep=sleep, monotonic=real.monotonic, strftime=real.strftime,
+                                    gmtime=real.gmtime)
+    try:
+        def ask():
+            tp._reserve("late.test", None)
+            starts.append(real.time())
+        ask()
+        ts = [threading.Thread(target=ask) for _ in range(3)]
+        for t in ts:
+            t.start()
+            real.sleep(0.02)
+        [t.join(10) for t in ts]
+    finally:
+        tp.time = real
+        tp.GAP_S.pop("late.test", None)
+    gaps = [b - a for a, b in zip(sorted(starts), sorted(starts)[1:])]
+    assert len(starts) == 4 and min(gaps) >= 0.3 - 0.02, gaps
+
+
 def child(out: str) -> None:
     tp.GAP_S["pace.test"] = 0.3
     tp.TRANSPORT = transport()

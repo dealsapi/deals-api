@@ -112,6 +112,8 @@ def blocked(url: str) -> str | None:
         return crawl_rules.META_WHY
     if crawl_rules.opted_out(h):        # (2026-12-11, docs/CRAWL-RULES.md rule 3) permanent, read before every fetch
         return crawl_rules.OPT_OUT_WHY
+    if crawl_rules.opt_out_unread():
+        return crawl_rules.OPT_OUT_UNREAD_WHY
     try:
         ipaddress.ip_address(h)
         return "IP literal"
@@ -614,6 +616,12 @@ def resting(url: str) -> tuple[int, str] | None:
             hit = shared.get(k)
             if hit and now < hit[0] and not robots_rest_lifted(url, hit[2]):
                 return int(hit[1]), f"{hit[2]} (rest shared by another process)"
+            # (2026-12-21) the ladder state holds the same rest: a lost plain entry never means "ask again"
+            v = shared.get(LADDER_PREFIX + k) if k else None
+            if v and _still_resting(LADDER_PREFIX + k, v, now):
+                s = _ladder_state(v)
+                if not robots_rest_lifted(url, s.get("why") or ""):
+                    return int(s.get("status") or 0), f"{s.get('why') or ''} (rest shared by another process)"
     return None
 
 
@@ -623,9 +631,10 @@ def resting(url: str) -> tuple[int, str] | None:
 # host (or shared host + path, or one page: a brand page's multi-day rest) with when it ends; every verify._get reads it
 # (resting) and every refusal writes it (rest, share_rest). Writers take an exclusive flock on a side lock file and
 # replace the file atomically; readers re-read it only when it changed (mtime and size). Expired keys are dropped on
-# each write; at most REST_FILE_MAX keys are kept (the soonest to end go first).
+# each write; at most REST_FILE_MAX keys are kept (ladder history whose rest is over goes first, never a running rest
+# while there is history to drop).
 REST_FILE = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "deals-api-data", "rests.json")
-REST_FILE_MAX = 20000      # (2026-11-23) ladder entries live here too (about 1,500 hosts on 2026-11-23)
+REST_FILE_MAX = 200_000    # (2026-12-21) was 20,000: full since about 12-20, and the trim dropped every running rest
 _SHARED: dict = {"sig": None, "path": None, "rests": {}}
 _SHARED_LOCK = threading.Lock()
 
@@ -692,6 +701,14 @@ def share_rest(key: str, until: float, status: int, why: str) -> None:
     _file_edit(edit)
 
 
+def _still_resting(key: str, v, now: float) -> bool:
+    """A file entry that keeps us away from a site now: a plain rest, or a ladder state whose rest is running."""
+    if not key.startswith(LADDER_PREFIX):
+        return True
+    s = _ladder_state(v)
+    return bool(s and int(s.get("level") or 0) and float(s.get("until") or 0) > now)
+
+
 def _file_edit(fn) -> None:
     """Apply fn(dict) to the shared file's live entries, under its lock, and replace the file atomically. Never
     raises."""
@@ -709,7 +726,7 @@ def _file_edit(fn) -> None:
                 d = {k: v for k, v in _read_rests(path, quarantine=True).items() if v[0] > now}
                 fn(d)
                 if len(d) > REST_FILE_MAX:
-                    d = dict(sorted(d.items(), key=lambda kv: -float(kv[1][0]))[:REST_FILE_MAX])
+                    d = dict(sorted(d.items(), key=lambda kv: (not _still_resting(*kv, now), -float(kv[1][0])))[:REST_FILE_MAX])
                 tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(d, f, separators=(",", ":"))

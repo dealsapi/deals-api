@@ -158,7 +158,7 @@ def test_named_local_venue_answers_with_its_own_deals():
     # a named venue outside the first circle: the circle widens until it is in it
     f = near(q="Harborview Oyster Grill")
     assert ids(f) == [ID_FAR] and f["match"]["venue"] == "Harborview Oyster Grill", (ids(f), f.get("match"), f["say"])
-    assert f["trace"]["radius"]["used_mi"] == 5 and f["say"].startswith(
+    assert f["trace"]["radius"]["used_mi"] == 5 and f["say"].endswith(
         "Harborview Oyster Grill is not within 3 miles, so this looks out to 5 miles."), f["say"]
     # a name known nowhere near: said, the first circle's rows are labelled alternatives
     u = near(q="Cafe Sevillana")

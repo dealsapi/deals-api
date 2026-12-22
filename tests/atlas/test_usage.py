@@ -370,6 +370,16 @@ def test_one_local_job_at_a_time():
         assert llm._local["fd"] is not None and llm._local_sem["n"] == 1
 
 
+def test_threads_of_one_process_do_not_refuse_each_other_the_local_model():
+    # (2026-12-21) four areas asked at once: flock refused one, and the national run ended with nothing read
+    from concurrent.futures import ThreadPoolExecutor
+    with env(ATLAS_LOCAL_FALLBACK="1"), fresh_llm(), stub_ollama([]):
+        llm.pause_claude("share")
+        with ThreadPoolExecutor(8) as ex:
+            got = list(ex.map(lambda _: llm.usage_latched(), range(4000)))
+        assert got == [None] * 4000, f"{sum(1 for x in got if x)} refused"
+
+
 def test_the_local_budget_turns_the_fallback_off():
     calls = []
     with env(ATLAS_LOCAL_FALLBACK="1", ATLAS_LOCAL_FALLBACK_WALL_S="0.000001"), fresh_llm(), stub_ollama(calls):

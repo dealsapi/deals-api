@@ -4,8 +4,23 @@
 # so the server answers it as usual but does not bank it as demand (dealfinder/atlas/market.py "Not banked").
 # Use it instead of a bare curl in the health check, after-job.sh and any snapshot check:
 #   c=$(zsh ops/atlas-public-check.sh)            # e.g. 200
+# With --state: one word, why, and an exit code that tells "still warming" from "broken" (2026-12-21):
+#   ok (0)        answers, and no warm-up is running in the server that is in service
+#   warming (3)   the server in service is still filling its caches (only after a cold start: a reboot, a crash, an
+#                 install). Slow or missing answers are expected; wait, do not roll back
+#   broken (1)    no good answer and no warm-up to explain it
+#   Where it looks: the answer itself, and the supervisor's own report ($ATLAS_PUBLIC_DATA/../logs/public-status.json)
 # Overrides: ATLAS_CHECK_URL (default a public Times Square ask), ATLAS_INTERNAL_KEYCHAIN_SERVICE.
 set -u
+if [[ "${1:-}" == --state ]]; then
+  c="$(zsh "${0:A}")"
+  s="$(zsh "${0:A:h}/public-switch.sh" --warm-state 2>/dev/null)"      # "ready", "warming 120/267", "starting", "none"
+  case "$s" in
+    warming*|starting*) print -r -- "warming: HTTP $c, $s"; exit 3 ;;
+  esac
+  [[ "$c" == 200 ]] && { print -r -- "ok: HTTP 200, server $s"; exit 0 }
+  print -r -- "broken: HTTP $c, server $s"; exit 1
+fi
 URL="${ATLAS_CHECK_URL:-https://api.dealsapi.dev/v2/deals?lat=40.758&lon=-73.985&limit=1}"
 KC_S="${ATLAS_INTERNAL_KEYCHAIN_SERVICE:-dealsapi-internal-check}"
 key="$(security find-generic-password -a deals-api -s "$KC_S" -w 2>/dev/null || true)"

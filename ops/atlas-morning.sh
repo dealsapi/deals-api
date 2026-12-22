@@ -168,14 +168,6 @@ trap - EXIT INT TERM
 # after the script releases it (inside it they exit Busy and apply nothing). Chain rules (#149/#152/#155) on offers
 # the chain cycle read; the non-deal hold (#147) on rows written by paths that bypass writer.write_local; the
 # no_stated_offer hold (#157) on served rows that state no price. Undo each with --undo --log <same file>.
-# (2026-12-14, docs/DECISIONS.md "Stale websites: the finder follows a rebrand, and its finds stay") the site finder
-# over every onboarded area's stale websites (dead, parked, another business's or branch's page), one wall for all
-# (ATLAS_FIND_SITES_WALL, default 1800 s), each venue at most once in 30 days; it takes the morning lock itself, so
-# it runs here, after the script released it. Renames only with the venue's phone on the new name's site (--renames
-# phone). Non-fatal: a failure is logged and the sequence goes on. ATLAS_FIND_SITES=0 skips it
-if [[ "${ATLAS_FIND_SITES:-1}" != "0" ]]; then
-  step find-sites find-sites --stale --all-areas --apply --renames phone --wall "${ATLAS_FIND_SITES_WALL:-1800}"
-fi
 step chain-repair chain-repair --apply --log "$REPO/data/logs/chain-repair-$STAMP.jsonl"
 step not-deals not-deals --apply --log "$REPO/data/logs/not-deals-$STAMP.jsonl"
 step hold-unpriced hold-unpriced --apply --log "$REPO/data/logs/hold-unpriced-$STAMP.jsonl"
@@ -188,6 +180,20 @@ if [[ "${UNPRICED_FILL:-1}" != "0" ]]; then
   step unpriced-fill unpriced-fill --apply --log "$REPO/data/logs/unpriced-fill-$STAMP.jsonl"
 fi
 step catch-up catch-up --no-tiers
+# (2026-12-14, docs/DECISIONS.md "Stale websites: the finder follows a rebrand, and its finds stay") the site finder
+# over every onboarded area's stale websites (dead, parked, another business's or branch's page), one wall for all
+# (ATLAS_FIND_SITES_WALL, default 1800 s), each venue at most once in 30 days; it takes the morning lock itself, so
+# it runs after the script released it. Renames only with the venue's phone on the new name's site (--renames
+# phone). Non-fatal: a failure is logged and the sequence goes on. ATLAS_FIND_SITES=0 skips it
+# (2026-12-21, docs/DECISIONS.md "A faster crawl and morning") it runs beside the row check, adjudicate and
+# carried-recheck (which fetch nothing and take no lock), after every step that takes the lock (chain-repair to
+# catch-up), and is waited for before the graph is built: it is the only fetching job then, as before
+FIND_PID=
+if [[ "${ATLAS_FIND_SITES:-1}" != "0" ]]; then
+  ( step find-sites find-sites --stale --all-areas --apply --renames phone --wall "${ATLAS_FIND_SITES_WALL:-1800}"
+    exit $last_rc ) &
+  FIND_PID=$!
+fi
 # (2026-12-10, docs/DECISIONS.md "Row check on by default") every row the steps above CREATED is held pending its row
 # check (atlas/row_check.py, ATLAS_ROW_CHECK default on): one `claude -p` call per new row on the subscription, no
 # fetch (about 120-270 a morning on the 12-04..12-07 runs, against 500-1,000 extraction calls). Pass: served; fail:
@@ -208,6 +214,9 @@ fi
 # 300-320 `claude -p` calls on the subscription, no fetch. CARRIED_RECHECK=0 skips it
 if [[ "${CARRIED_RECHECK:-1}" != "0" ]]; then
   step carried-recheck carried-recheck --n 300 --apply
+fi
+if [[ -n "$FIND_PID" ]]; then
+  wait $FIND_PID || failed=1
 fi
 # (plan PR 24) the graph is rebuilt last, from a snapshot of what every step above wrote; it writes only data/graph/.
 # The ask path reads its candidates from it (plan PR 27: on by default, ATLAS_GRAPH_READ=0 off). A failed check keeps
@@ -236,5 +245,9 @@ fi
 # (2026-12-21, dealfinder/usage.py) the day's usage line for the owner, last: weekly % used (the CLI's own reading),
 # projected % at reset and the top 3 consumers; also written to deals-api-data/usage/today.json. Non-fatal
 usage_line=$(ATLAS_USAGE_STEP=usage "$PY" -m dealfinder.atlas.jobs usage --today 2>/dev/null | tail -1)
-say "morning sequence end (failed=$failed) | ${usage_line:-usage: not read}"
+# (2026-12-21, atlas/growth_report.py) the growth report: external clients, asks, MCP clients and channels from the
+# public server's attribution files, site views and crawler hits from Cloudflare when its token exists. No model call;
+# writes deals-api-data/growth/today.json and the week's markdown. Non-fatal
+growth_line=$("$PY" -m dealfinder.atlas.jobs growth --days 7 2>/dev/null | tail -1)
+say "morning sequence end (failed=$failed) | ${usage_line:-usage: not read} | ${growth_line:-growth: not read}"
 exit $failed

@@ -361,10 +361,11 @@ _COLS = ("venue_id", "name", "norm_name", "brand_key", "amenity", "cuisine", "la
 _INSERT = f"INSERT OR REPLACE INTO venues ({','.join(_COLS)}) VALUES ({','.join('?' * len(_COLS))})"
 
 
-def _own_con(busy_s: float = 15) -> sqlite3.Connection:
+def _own_con(busy_s: float | None = None) -> sqlite3.Connection:
     """A private connection for a background thread (closed by the caller), so fetcher threads never leave a
     thread-local connection behind. store.connect() has already created the schema."""
-    con = sqlite3.connect(str(store.DB), timeout=busy_s)
+    con = sqlite3.connect(str(store.DB), timeout=store.BUSY_S if busy_s is None else busy_s,
+                          isolation_level=store.ISOLATION)
     con.row_factory = sqlite3.Row
     return con
 
@@ -599,7 +600,7 @@ def _list_held(con, vid: str, name: str | None, tile: str | None, now: str, data
         (vid, name, tile, now, now, data_at or now, d[1], d[0], why, old_name, json.dumps(refs), new_id))
 
 
-def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = None, busy_s: float = 15,
+def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = None, busy_s: float | None = None,
                  kinds: tuple = OVERPASS_KINDS) -> int:
     """Write one finished map answer (Overpass, or the local extract with kinds=EXTRACT_KINDS): venues, the tiles'
     rows, brands. One short transaction. A venue the map gives no website keeps the one already stored for it

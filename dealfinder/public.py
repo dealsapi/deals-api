@@ -10,6 +10,8 @@ import re
 import time
 from datetime import datetime
 
+from .atlas import plain as _plain
+
 MAX_STR = 200
 MAX_MONEY = 1000.0
 
@@ -991,7 +993,7 @@ def near_filter(f) -> tuple[dict, dict]:
     if f.get("on_now") in (True, "true", 1):
         out["open_only"] = True
         notes["on_now"] = ("on at `at` (default now) by our code: the offer's stated hours, else the venue's opening "
-                           "hours; an offer whose times are not confirmed is never 'on'")
+                           "hours; a row with when.status unconfirmed is left out")
     if f.get("chain") not in (None, "", "any"):
         out["chain"] = f["chain"]
     if f.get("trust") not in (None, "", "any"):
@@ -1172,15 +1174,15 @@ def guidance(out: dict) -> list:
     result rather than the tool description: tool descriptions say what a tool does and give no behavioural orders, and
     an agent reads its results anyway. Only the lines that apply to this answer, so a plain answer stays small."""
     rows = [d for k in ("deals", "also") for d in (out.get(k) or []) if isinstance(d, dict)]
-    g = ["`say` is a complete answer in plain language, ready to show as is: the rows' prices, hours, hedges and "
+    g = ["`say` is a complete answer in plain language, ready to show as is: the rows' prices, hours and "
          "sources, the radius, coverage and any substitution. The rows hold the same facts as fields."]
     if (out.get("coverage") or {}).get("status") == "partial":
         g.append("coverage.status is partial: some places here have not been read, so this answer cannot show that "
                  "there are no deals; coverage.note says what is unread.")
     if any((d.get("when") or {}).get("status") == "unconfirmed" or (d.get("when") or {}).get("hedged")
            for d in rows if isinstance(d.get("when"), dict)):
-        g.append("Rows with when.status \"unconfirmed\" or when.hedged carry their hedge in their own wording "
-                 "(\"check before you go\").")
+        g.append("when.status \"unconfirmed\" or when.hedged: the page leaves something out, a holiday, or a detail our "
+                 "check did not match.")
     if out.get("also"):
         g.append("`also` rows are other places' offers, labelled alternatives, not offers of the chain or venue in q.")
     if out.get("menu_prices") or out.get("places"):
@@ -1377,7 +1379,7 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
             # is not stated, labelled: 48% of served deals state none (docs/eval/FILTER-COVERAGE-2026-12-08.md)
             shown = {d["id"] for d in rows + chains}
             loose = {k: v for k, v in tq.items() if k not in ("cuisine", "limit", "exclude_ids")}
-            loose["limit"] = 25
+            loose["limit"] = S.MAX_LIMIT
             more = query_deals(loose, default_wait, _now=_now, _max_radius_m=cap).get("deals") or []
             cand = [d for d in more if d["id"] not in shown and d["id"] not in exclude]
             blank = _cuisine_unstated([d["id"] for d in cand])
@@ -1461,14 +1463,18 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
             note = (f"Only {n_last} option{'s' if n_last != 1 else ''} within {used_mi:g} miles; ask again with "
                     f"radius_mi {wider:g} for more.")
         elif not wider:
-            note = (f"Only {n_last} option{'s' if n_last != 1 else ''} within {used_mi:g} miles, the widest this "
+            note = (f"No options within {used_mi:g} miles, the widest this searches." if not n_last and _plain.on() else
+                    f"Only {n_last} option{'s' if n_last != 1 else ''} within {used_mi:g} miles, the widest this "
                     "searches.")
     if not brand and not typed:
         _venue_answer(res, out)
     if note:
         res["radius_note"] = note
         if not brand:
-            res["say"] = f"{note} {res.get('say') or ''}".strip()
+            say = (res.get("say") or "").strip()
+            # (2026-12-21, plain wording) the answer first, how far it looked after it (nothing found already says so)
+            res["say"] = f"{note} {say}".strip() if not _plain.on() or not say else \
+                say if not n_last else f"{say} {note}"
     loc = out.get("location") or {}
     res["deals"], res["chains"] = _slim(res["deals"]), _slim(res["chains"])
     if res.get("also"):

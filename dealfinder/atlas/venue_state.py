@@ -258,7 +258,7 @@ _PART = {"not_yet_checked": ("has a website we have not read", "have websites we
          "no_website_on_file": ("has no website found yet", "have no website found yet"),
          "chain_branch": ("is a chain branch", "are chain branches"),
          "checked_none": ("showed no deals when read", "showed no deals when read"),
-         "offer_wording_unconfirmed": ("mentions offers we could not confirm", "mention offers we could not confirm"),
+         "offer_wording_unconfirmed": ("mentions offers we have not listed", "mention offers we have not listed"),
          "unreadable": ("has a site we could not read", "have sites we could not read"),
          "deal_served": ("has a deal listed here", "have deals listed here")}       # (per-state words, for listings)
 CHECKED = ("deal_served", "offer_wording_unconfirmed", "checked_none")     # the venue's own site was read for offers

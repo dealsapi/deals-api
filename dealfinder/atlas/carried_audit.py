@@ -24,7 +24,7 @@ import random
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import refresh, store, verify, watch
+from . import plain, refresh, store, verify, watch
 from .refresh_audit import wilson
 
 N = 100
@@ -236,7 +236,7 @@ def recheck_one(con, row: dict) -> dict:
     if not text:
         return {"verdict": "none", "why": "no stored page text"}
     b = blind_read(d, d.get("vname") or "?", row["url"], text, d.get("r_quote"))
-    out = {"blind": b.get("verdict"), "blind_note": (b.get("note") or "")[:200]}
+    out = {"had_hours": bool(d.get("start_time") or d.get("end_time")), "blind": b.get("verdict"), "blind_note": (b.get("note") or "")[:200]}
     if b.get("verdict") not in ("changed", "absent"):
         out["verdict"] = "pass" if b.get("verdict") == "same" else "none"
         return out
@@ -279,7 +279,8 @@ def recheck(con, n: int = 300, apply: bool = False, workers: int = 4, seed: int 
         if v != "none":
             con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)",
                         (f"carried_check:{r['deal_id']}", json.dumps({"verdict": v, "at": now, **{
-                            k: o.get(k) for k in ("blind", "row_check")}})))
+                            k: o.get(k) for k in ("blind", "row_check", "had_hours")},
+                            **({"times": plain.times_note(o.get("blind_note"), o.get("rc_reason"))} if v == "fail" else {})})))
     if apply:
         con.commit()
     return res

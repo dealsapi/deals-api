@@ -127,7 +127,7 @@ def site_pages_of(con, url: str) -> list[str]:
     seen: dict[str, str] = {}
     for q, a in (("SELECT url FROM site_page WHERE site=? AND status='ok'", (site,)),
                  ("SELECT url FROM page_watch WHERE url LIKE ?", (f"%{host}%",)),
-                 ("SELECT DISTINCT url FROM page_snapshot WHERE url LIKE ?", (f"%{host}%",))):
+                 ("SELECT url FROM page_snapshot WHERE url LIKE ? GROUP BY url ORDER BY MIN(rowid)", (f"%{host}%",))):
         for (u,) in con.execute(q, a):
             if not u or tiers.site_key(u) != site:
                 continue

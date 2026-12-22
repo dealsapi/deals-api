@@ -21,6 +21,7 @@ os.environ.pop("DEALFINDER_PUBLIC", None)
 os.environ.pop("ATLAS_ADJUDICATE", None)
 os.environ["ATLAS_ROW_CHECK"] = "0"           # rows written here are not staged by the row check
 os.environ["ATLAS_NOT_DEAL"] = "1"
+os.environ["ATLAS_ADJ_SKIP_B"] = "0"          # both readers asked, as the older tests expect; its own test turns it on
 sys.path.insert(0, str(ROOT))
 
 import socket  # noqa: E402
@@ -144,6 +145,38 @@ def test_reader_b_is_another_framing_than_the_checker():
     from dealfinder.atlas import unit_check
     assert A.PROMPT_B != unit_check.PROMPT and "Today is" in A.PROMPT_B
     assert A.MEASURE_PROMPT not in (A.PROMPT_B, unit_check.PROMPT)
+
+
+def test_reader_b_is_not_asked_when_a_fails_and_the_row_stays_held():
+    con = fresh_db()
+    did = _write(con, "Taco Tuesday: $2 tacos", "taco tuesday $2 tacos all day long", days=[1])
+    still_on_page(con, did)
+    asked = []
+    def b(prompt, schema, model):
+        asked.append(1)
+        return ask_b()(prompt, schema, model)
+    os.environ["ATLAS_ADJ_SKIP_B"] = "1"
+    try:
+        r = A.run(con, asker_a=ask_a("fail"), asker_b=b, workers=1, apply=True, servable_only=False)
+        assert r["split"] == 1 and not asked and "B not asked" in r["rows"][0]["why"], r
+        assert A.run(con, asker_a=ask_a(), asker_b=b, workers=1, apply=False, redo=True, servable_only=False)["serve"] == 1
+        assert asked, "a row A passes still needs B"
+    finally:
+        os.environ["ATLAS_ADJ_SKIP_B"] = "0"
+
+
+def test_run_limit_reads_never_read_rows_first():
+    keep = A.targets, A._verdicts, A.adjudicate_row
+    A.targets = lambda con, now=None, **k: [{"deal_id": d, "reason": "still_on_page", "began": None} for d in "abc"]
+    A._verdicts = lambda con, ids: {"a": {"verdict": "split", "at": "2026-12-20"}, "b": {"verdict": "split", "at": "2026-12-01"}} if ids else {}
+    A.adjudicate_row = lambda con, did, reason=None, **k: {"deal_id": did, "reason": reason, "verdict": "none"}
+    os.environ["ATLAS_ADJ_RUN_LIMIT"] = "2"
+    try:
+        r = A.run(fresh_db(), workers=1)
+        assert [x["deal_id"] for x in r["rows"]] == ["c", "b"] and r["run_limit_deferred"] == 1, r
+    finally:
+        A.targets, A._verdicts, A.adjudicate_row = keep
+        del os.environ["ATLAS_ADJ_RUN_LIMIT"]
 
 
 # ------------------------------------------------------------------------------------------------ the job and the lift

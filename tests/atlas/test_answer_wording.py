@@ -17,6 +17,7 @@ Offline: a temp graph DB, venues stubbed, coverage stubbed ("fresh").
 """
 import _nomodel  # noqa: F401  first: no test reaches a model (tests/atlas/_nomodel.py)
 import os
+import re
 import sys
 import tempfile
 import types
@@ -24,6 +25,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+PLAIN_BANNED = re.compile(r"check before you go|not (?:yet )?confirmed|unconfirmed|times not|likely|possibly|leads to check|"
+                          r"check this branch|no confirmed", re.I)
 TMP = Path(tempfile.mkdtemp(prefix="atlas-wording-test-"))
 os.environ["DEALFINDER_ATLAS_DB"] = str(TMP / "atlas.db")
 os.environ["ATLAS_REST_FILE"] = str(TMP / "rests.json")
@@ -143,12 +146,13 @@ def test_1_stated_rows_whose_page_lists_the_hours_say_them():
         w = rows[HH[k]]["when"]
         assert "times not confirmed" not in w["text"], (k, w)
         assert w["text"].startswith(("on now until", "ends in")), (k, w)
-        assert "listed Mon-Fri" in w["text"] and "check before you go" in w["text"], (k, w)
+        # (2026-12-21, owner: plain wording) the page's days and hours, said plainly, with no instruction to check
+        assert "Mon-Fri" in w["text"] and "check" not in w["text"] and "not confirmed" not in w["text"], (k, w)
         # still a lead: never a plain on_now status, but where its listed window stands is given
         assert w["status"] == "unconfirmed" and w["hedged"] and w["listed_status"] == "on_now" and w["window"] == "now", (k, w)
         assert rows[HH[k]]["tier"] == "stated"
     w = rows[HH["amiccis"]]["when"]               # its quote names no time: the hedge stays (with its days, fix 4)
-    assert "times not confirmed" in w["text"] and "listed_status" not in w, w
+    assert not PLAIN_BANNED.search(w["text"]) and "listed_status" not in w and w["status"] == "unconfirmed", w
 
 
 def test_2_the_opening_line_never_denies_rows_on_by_their_listed_hours():
@@ -158,27 +162,27 @@ def test_2_the_opening_line_never_denies_rows_on_by_their_listed_hours():
     say = r["say"]
     assert [d["tier"] for d in r["deals"]] == ["stated", "stated"], r["deals"]
     assert "No happy hour deal is confirmed on right now" not in say, say
-    assert say.startswith("On right now by the hours their own sites list (not yet confirmed): "), say
-    assert "ends in 30 min; listed Mon-Fri 3-6pm" in say, say
+    assert say.startswith("Only 2 happy hour deals found nearby: $3 16oz beer"), say
+    assert "ends in 30 min, Mon-Fri 3-6pm" in say and not PLAIN_BANNED.search(say), say
     # the unit: a stated head on by its listing
     lead = {"id": "a", "tier": "stated", "rank_tier": 1, "title": "Eats $8-$10",
             "venue": {"name": "Hard Rock Cafe", "distance_m": 559},
-            "when": {"text": "on now until 6pm; listed Mon-Fri 3-6pm by the restaurant's site; check before you go",
+            "when": {"text": "on now until 6pm, Mon-Fri 3-6pm",
                      "status": "unconfirmed", "listed_status": "on_now", "window": "now", "hedged": True}}
     raw = {"venue": {"amenity": "restaurant", "name": "Hard Rock Cafe"}, "title": "Eats $8-$10"}
     say = S._say([lead], [], {"a": raw}, {"status": "fresh", "searched_at": READ}, "Testville",
                  {"dayparts": ["happy_hour"], "daypart_source": "text"}, 1600, False, "America/New_York",
                  local_known=20, on_total=0)
-    assert say.startswith("On right now by the hours its own site lists (not yet confirmed): Hard Rock Cafe's site "
-                          "mentions"), say
-    assert "No happy hour deal is confirmed" not in say, say
-    # a lead not on by any listing keeps the plain wording
-    off = {**lead, "when": {"text": "times not confirmed; check before you go", "status": "unconfirmed",
+    assert "Eats $8-$10 at Hard Rock Cafe (on now until 6pm, Mon-Fri 3-6pm" in say, say
+    assert not say.startswith("No") and not PLAIN_BANNED.search(say), say
+    # a row whose page gives no hours: shown first all the same, never called on
+    off = {**lead, "when": {"text": "Tue, hours not listed", "status": "unconfirmed",
                             "window": "now", "hedged": True}}
     say = S._say([off], [], {"a": raw}, {"status": "fresh", "searched_at": READ}, "Testville",
                  {"dayparts": ["happy_hour"], "daypart_source": "text"}, 1600, False, "America/New_York",
                  local_known=20, on_total=0)
-    assert say.startswith("No happy hour deal is confirmed on right now near here."), say
+    assert "Hard Rock Cafe (Tue, hours not listed" in say and "on now" not in say and "on right now" not in say, say
+    assert not say.startswith("No") and not PLAIN_BANNED.search(say), say
 
 
 def test_3_ridge_grill_4_to_6pm_at_530pm_central_is_listed_for_now():
@@ -187,18 +191,18 @@ def test_3_ridge_grill_4_to_6pm_at_530pm_central_is_listed_for_now():
         r["location"]
     w = _rows(r)[RIDGE]["when"]
     assert w["window"] == "now", w
-    assert "another time" not in w["text"] and w["text"].startswith("listed for now: 4-6pm, days not listed"), w
+    assert "another time" not in w["text"] and w["text"] == "4-6pm, days not listed", w
     # the same row asked at 8pm CT: listed for another time
     late = AT + timedelta(hours=2, minutes=30)
     w = _rows(S.search(*BA, when=late, _now=late, intent="happy hour near me now"))[RIDGE]["when"]
-    assert w["window"] == "other" and w["text"].startswith("listed for another time: 4-6pm"), w
+    assert w["window"] == "other" and w["text"] == "4-6pm, days not listed", w
 
 
 def test_4_day_limited_rows_name_their_days():
     r = S.search(*BAL, when=BAL_AT, _now=BAL_AT, intent="lunch special", limit=25)
     rows = _rows(r)
     w = rows[TUE]["when"]
-    assert w["text"].startswith("Tue only; times not confirmed"), w
+    assert w["text"] == "Tue, hours not listed", w
     livs = _rows(_bal())[HH["livs"]]["when"]
     assert "Tue" in livs["text"], livs
     # every served row limited to some days names them in its when text

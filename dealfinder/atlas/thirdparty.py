@@ -465,6 +465,44 @@ def _reserve(host: str, max_wait_s: float | None) -> None:
         _NEXT[host] = at + gap
     if at > now:
         time.sleep(at - now)
+    for _ in range(20):
+        wait = _start(host, gap, db_to)
+        if wait <= 0:
+            return
+        time.sleep(wait)
+
+
+def _start(host: str, gap: float, db_to: float) -> float:
+    """Just before sending: 0.0 and the start recorded when the host's last request STARTED at least `gap` ago, else
+    the seconds still to wait. (2026-12-21) A turn is booked, then slept until; on a busy Mac a late wake put a request
+    right before the next booked one (0.15 s apart for a 0.3 s gap)."""
+    key = "started " + host
+    with _LOCK:
+        now, last = time.time(), _NEXT.get(key, 0.0)
+        con = _connect(db_to)
+        try:
+            if con is not None:
+                con.execute("BEGIN IMMEDIATE")
+                now = time.time()
+                row = con.execute("SELECT next_at FROM pace WHERE host=?", (key,)).fetchone()
+                last = max(last, float(row[0]) if row else 0.0)
+            wait = last + gap - now if last <= now else gap      # (a clock set back never blocks for longer than a gap)
+            if wait > 0:
+                if con is not None:
+                    con.execute("ROLLBACK")
+                return wait
+            if con is not None:
+                con.execute("INSERT OR REPLACE INTO pace (host, next_at) VALUES (?,?)", (key, now))
+                con.execute("UPDATE pace SET next_at=MAX(next_at, ?) WHERE host=?", (now + gap, host))
+                con.execute("COMMIT")
+        except sqlite3.Error:
+            _db_down()
+        finally:
+            if con is not None:
+                con.close()
+        _NEXT[key] = now
+        _NEXT[host] = max(_NEXT.get(host, 0.0), now + gap)
+    return 0.0
 
 
 def _pause(host: str, seconds: float) -> None:

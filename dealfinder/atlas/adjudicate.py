@@ -23,6 +23,7 @@ The verdict, per row, over the page text as stored now (page_store; no fetch):
             whether to print the offer TODAY, shown the page around the quote (up to PAGE_CHARS) and today's date;
             one of show | wrong_terms | not_offered | not_current | not_a_deal | other_location | unclear, with the
             page words it relies on. A `show` whose words are not on the page (folded) counts as unclear.
+            Not asked when A failed the row (ATLAS_ADJ_SKIP_B, 2026-12-21): the verdict is then split.
   decide    A pass and B show (words on the page) -> serve; A fail and B one of the rejections -> drop; anything
             else (they disagree, or one is unclear) -> split, which stays held: the stricter answer. No verdict from
             either (usage limit, no stored text) -> none, read again on the next run.
@@ -188,6 +189,11 @@ def decide(code: dict, a: dict, b: dict) -> tuple[str, str]:
     return "split", f"readers disagree (stricter kept: held): A {av} {str(a.get('reason') or '')[:120]}; B {bv}"
 
 
+def skip_b_on() -> bool:
+    """ATLAS_ADJ_SKIP_B (default on): reader B is not asked about a row reader A failed. 0: both always read."""
+    return _switch("ATLAS_ADJ_SKIP_B")
+
+
 def wants_reread(a: dict, b: dict) -> bool:
     """Either reader says the offer is on the page with other terms: one re-read can write it right. Pure."""
     if b.get("verdict") == "wrong_terms":
@@ -209,6 +215,15 @@ PAGESET_ABSENT = "pageset_absent"
 
 def pageset_absent_on() -> bool:
     return _switch("ATLAS_ADJ_PAGESET_ABSENT")
+
+
+def run_limit() -> int:
+    """ATLAS_ADJ_RUN_LIMIT (default 1500; 0: none): rows read per scheduled run, never-read rows first (2026-12-21:
+    the 12-20 and 12-21 runs read 6,215 and 5,236 rows, the week's largest model cost). The rest stay held and wait."""
+    try:
+        return max(0, int(os.environ.get("ATLAS_ADJ_RUN_LIMIT") or 1500))
+    except ValueError:
+        return 1500
 
 
 def new_limit() -> int:
@@ -448,6 +463,11 @@ def adjudicate_row(con, did: str, reason: str | None = None, asker_a=None, asker
     a = row_check.check_row(con, did, asker=asker_a)
     out["a"] = {"verdict": a.get("verdict") or "none", "reason": str(a.get("reason") or "")[:300],
                 "class": a.get("class"), "by": a.get("by"), "usage_limit": bool(a.get("usage_limit"))}
+    if out["a"]["verdict"] == "fail" and skip_b_on():
+        # (2026-12-21) serve needs both readers, so B cannot serve a row A failed; drop and split are held and re-read
+        # alike. 3,409 of the 4,956 B calls of the 12-21 morning were such rows.
+        return dict(out, verdict="split", why=f"reader A fails it (held; B not asked): {out['a']['reason'][:200]}",
+                    reread=wants_reread(out["a"], {}))
     listing = unit_check.stored_listing(con, did)
     q = con.execute("SELECT quote FROM evidence WHERE deal_id=? AND url=? AND quote IS NOT NULL LIMIT 1",
                     (did, unit["url"])).fetchone()
@@ -483,6 +503,12 @@ def run(con, ids: list[str] | None = None, limit: int | None = None, sample: int
                                                                                       t["deal_id"]))
         res["pageset_absent_deferred"] = max(0, len(ps) - cap)
         tg = [t for t in tg if t["reason"] != PAGESET_ABSENT] + ps[:cap]
+        rl = run_limit()
+        if rl and not limit and len(tg) > rl:       # never read first, then the oldest verdict: no row starves
+            seen = _verdicts(con, [t["deal_id"] for t in tg])
+            tg = sorted(tg, key=lambda t: ((seen.get(t["deal_id"]) or {}).get("at") or "", t["deal_id"]))
+            res["run_limit_deferred"] = len(tg) - rl
+            tg = tg[:rl]
     if sample:
         tg = random.Random(seed).sample(tg, min(sample, len(tg)))
     if limit:

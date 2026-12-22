@@ -208,6 +208,39 @@ def _is_internal_check(headers: dict, peer: str) -> bool:
         return False
 
 
+def _growth_begin(scope, headers: dict, ip: str):
+    try:
+        from . import growth
+        return growth.begin(scope, headers, ip)
+    except Exception:  # noqa: BLE001 - attribution never fails a request
+        return None
+
+
+def _growth_finish(hit, status: int, internal: bool) -> None:
+    try:
+        from . import growth
+        growth.finish(hit, status, internal)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _growth_wrap(hit, status: dict, send, receive):
+    """send / receive that note the response status and the first bytes of an MCP request body for the hit."""
+    from . import growth
+
+    async def g_send(msg):
+        if msg.get("type") == "http.response.start":
+            status["st"] = int(msg.get("status") or 0)
+        await send(msg)
+
+    async def g_receive():
+        msg = await receive()
+        if msg.get("type") == "http.request":
+            growth.peek(hit, msg.get("body") or b"")
+        return msg
+    return g_send, g_receive
+
+
 class Harden:
     """Pure ASGI middleware (no BaseHTTPMiddleware, so MCP streaming keeps working)."""
 
@@ -235,7 +268,17 @@ class Harden:
         token = client_ip.set(ip)
         headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope.get("headers") or []}
         # (2026-12-15, atlas/market.py) our own smoke / health checks are answered but never banked as demand
-        mtok = _market_internal().set(_is_internal_check(headers, (scope.get("client") or ("", 0))[0]))
+        internal = _is_internal_check(headers, (scope.get("client") or ("", 0))[0])
+        mtok = _market_internal().set(internal)
+        # (2026-12-21, dealfinder/growth.py) usage attribution: one hit line per request, written after the answer.
+        # /mcp/<tag> is the per-channel MCP URL a listing carries: the same endpoint as /mcp
+        hit = _growth_begin(scope, headers, ip)
+        if path.startswith("/mcp/") and path.rstrip("/") != "/mcp/server-card":   # SEP-2127 keeps that path
+            path = "/mcp"
+            scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
+        status = {"st": 0}
+        if hit is not None:
+            send, receive = _growth_wrap(hit, status, send, receive)
         authed = self.token is not None and self._authed(headers)
         key = "token" if authed else ip
         try:
@@ -289,6 +332,8 @@ class Harden:
                 return await send({"type": "http.response.body", "body": b""})
             await self._call(scope, receive, send, path, limit_body=method in ("POST", "DELETE"), extra_headers=rate_headers)
         finally:
+            if hit is not None:
+                _growth_finish(hit, status["st"], internal)
             client_ip.reset(token)
             _market_internal().reset(mtok)
 
@@ -493,6 +538,10 @@ def main():
         print(f"atlas: no warm-up ({type(e).__name__}: {e})", file=sys.stderr)
     # limit_concurrency: connections + in-flight tasks before uvicorn answers 503. 256 leaves room for slow clients
     # (each held at most HEADER_TIMEOUT_S / BODY_TIMEOUT_S) while the global bucket bounds the actual work.
-    uvicorn.run(wrapped, host=host, port=port, proxy_headers=False, server_header=False, date_header=True,
-                http=guarded_h11(), limit_concurrency=LIMIT_CONCURRENCY, timeout_keep_alive=5,
-                h11_max_incomplete_event_size=16 * 1024, log_level="warning", lifespan="on")
+    opts = dict(proxy_headers=False, server_header=False, date_header=True, http=guarded_h11(),
+                limit_concurrency=LIMIT_CONCURRENCY, timeout_keep_alive=5, h11_max_incomplete_event_size=16 * 1024,
+                log_level="warning", lifespan="on")
+    from . import handover
+    if handover.enabled():  # (2026-12-21) started by ops/public_supervisor.py: it owns the port and says when to accept
+        return handover.run(wrapped, opts)
+    uvicorn.run(wrapped, host=host, port=port, **opts)

@@ -382,6 +382,35 @@ def test_review57_a_chain_offer_of_a_do_not_ask_host_is_held_uncertain_and_queue
     assert [x["deal_id"] for x in chain_offers.served(con, ["chain9"])].count("o_old") == 1, "still served, labelled"
 
 
+def test_a_full_file_never_forgets_a_running_rest():
+    """(2026-12-21) the file sat at its cap; ladder history (kept rest + 90 days) outlived every plain rest in the trim, so
+    another process asked refused sites again."""
+    path, cap = os.environ["ATLAS_REST_FILE"], lf.REST_FILE_MAX
+    keep = dict(lf._REST), dict(lf._LADDER)
+    now = time.time()
+    over = {f"{lf.LADDER_PREFIX}old{i}.example": [now + 80 * 86400 + i, 1, json.dumps({"level": 1, "at": now - 9e5, "until": now - 6e5})]
+            for i in range(40)}
+    try:
+        lf._REST.clear(); lf._LADDER.clear()
+        Path(path).write_text(json.dumps(over))
+        lf.REST_FILE_MAX = 20
+        lf.ladder_step("refused-us.example", 403, "HTTP 403")
+        d = json.loads(Path(path).read_text())
+        assert len(d) == 20 and "refused-us.example" in d and lf.LADDER_PREFIX + "refused-us.example" in d, sorted(d)
+        lf._REST.clear(); lf._LADDER.clear()                 # another process: only the file
+        assert lf.resting("https://refused-us.example/menu")[0] == 403
+        del d["refused-us.example"]                          # the plain entry lost: the ladder state still says no
+        Path(path).write_text(json.dumps(d)); os.utime(path, (now + 5, now + 5))
+        assert lf.resting("https://refused-us.example/menu")[0] == 403
+        assert lf.resting("https://old3.example/") is None   # a rest that is over
+        lf.ladder_clear("refused-us.example")
+        assert lf.resting("https://refused-us.example/menu") is None
+    finally:
+        lf.REST_FILE_MAX = cap
+        lf._REST.clear(); lf._REST.update(keep[0]); lf._LADDER.clear(); lf._LADDER.update(keep[1])
+        Path(path).unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     tests = [(k, f) for k, f in list(globals().items()) if k.startswith("test_") and callable(f)]
     only = sys.argv[1:]

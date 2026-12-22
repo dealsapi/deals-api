@@ -26,8 +26,9 @@ description: Use whenever the user is hungry and deciding where to eat or drink,
    - A row labelled "cuisine not stated" did not say its cuisine: say so. `menu_prices` are what something costs
      there and `places` are places with NO known deal (the server never lists a `menu_price` row as a deal): never
      call either a deal or a saving.
-   - `when.status` "unconfirmed" or `when.hedged`: say it as written ("check before you go"), never "on now".
-     `third_party: true`: not confirmed on the venue's site, say so.
+   - Say `when.text` as written: it is what the page states ("on now until 7pm, Mon-Fri 4-7pm") or leaves out ("Mon,
+     hours not listed": never turn that into "on now"). Add no warning of your own; give the source link.
+     `other_site: true`: another site reports it, say which.
    - `coverage.status` "partial" (its note says what has not been checked): not every place there was read; say
      so, never "no deals". "fresh" and empty: checked, none found.
    - `trace` says how the ask was run: the filter as read, the radius, words it ignored or did not read.

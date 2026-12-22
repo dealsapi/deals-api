@@ -199,7 +199,7 @@ def test_area_page_content():
     assert re.search(r'As of <time datetime="2026-12-15T06:05-05:00">Tuesday, December 15, 2026, 6:05 AM', page)
     for must in ("North Bar 1", "$7 drafts at North Bar 1", "Mon–Fri", "4 pm–7 pm", "2026-12-15",
                  'href="https://n1.example/happy-hour"', "Dine-in only", "on today", D.MCP_URL, 'href="/quickstart"',
-                 "/v2/tools/deals_near", "21 or older", "drink responsibly", "not an endorsement", "Last checked"):
+                 "/v2/deals?lat=", "For AI assistants", "21 or older", "drink responsibly", "not an endorsement", "Last checked"):
         assert must in page, must
     assert "South &lt;Pub&gt;" in page and "South <Pub>" not in page       # venue text is escaped
     assert "Pier Tavern" not in page                                       # another area's deal

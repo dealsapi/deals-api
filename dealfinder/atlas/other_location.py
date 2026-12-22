@@ -317,16 +317,13 @@ def _site_venues(con, site: str) -> list[dict]:
         return got[1]
     if len(_SITE) > SITE_MAX:
         _SITE.clear()
-    dom = site.split("/")[0]
-    rows = con.execute(
-        "SELECT v.venue_id, v.name, v.addr, v.lat, v.lon, v.brand_key, v.website FROM venues v WHERE v.website LIKE ? "
-        "UNION SELECT v.venue_id, v.name, v.addr, v.lat, v.lon, v.brand_key, f.value FROM venue_facts f JOIN venues v "
-        "ON v.venue_id=f.venue_id WHERE f.field='website' AND f.value LIKE ?", (f"%{dom}%", f"%{dom}%")).fetchall()
-    out, seen = [], set()
-    for r in rows:
-        if r[0] in seen or tiers.site_key(r[6]) != site:
+    # (2026-12-21) the venues of the site from tiers' index of every website on file (both tables, rebuilt when a venue
+    # or website is added), in the old query's order; it read both tables whole for each site (0.3 s a site)
+    out = []
+    for vid in sorted({x[0] for x in tiers.site_index_cached(con).get(site, ())}):
+        r = con.execute("SELECT venue_id, name, addr, lat, lon, brand_key FROM venues WHERE venue_id=?", (vid,)).fetchone()
+        if r is None:
             continue
-        seen.add(r[0])
         ph = [x[0] for x in con.execute("SELECT value FROM venue_facts WHERE venue_id=? AND field='phone'", (r[0],))]
         out.append({"venue_id": r[0], "name": r[1], "addr": r[2], "lat": r[3], "lon": r[4], "brand_key": r[5],
                     "phones": tiers.phones_of(*ph)})

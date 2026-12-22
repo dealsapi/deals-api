@@ -258,6 +258,7 @@ CREATE TABLE IF NOT EXISTS deal_refresh (
   verdict TEXT, how TEXT, page_hash TEXT, confirmed_at TEXT, checked_at TEXT,
   misses INTEGER DEFAULT 0, first_miss_at TEXT, last_miss_at TEXT, reason TEXT, verdict_at TEXT);
 CREATE INDEX IF NOT EXISTS deal_refresh_url ON deal_refresh(url);
+CREATE INDEX IF NOT EXISTS evidence_url ON evidence(url);
 -- the evidence of every retirement the morning refresh makes (atlas/refresh.py settle, 2026-11-23 "Retirement fails
 -- safe"): the page text the re-read verdict was made on (excerpt: zlib, at most refresh.VERDICT_CHARS characters), the
 -- verdict (gone | changed, with the deciding quote and note), the matcher rule that missed (rule: past_dated |
@@ -299,6 +300,9 @@ CREATE TABLE IF NOT EXISTS site_page (
   due_at TEXT, src TEXT NOT NULL, status TEXT, tries INTEGER DEFAULT 0, prio INTEGER, checked_at TEXT, error TEXT);
 CREATE INDEX IF NOT EXISTS site_page_site ON site_page(site);
 CREATE INDEX IF NOT EXISTS site_page_due ON site_page(src, due_at);
+-- (2026-12-21, docs/DECISIONS.md "A faster crawl and morning") siblings.candidates asks by venue, once per page decided
+CREATE INDEX IF NOT EXISTS site_page_venue ON site_page(venue_id);
+CREATE INDEX IF NOT EXISTS page_watch_owner ON page_watch(owner);
 -- an area `jobs onboard` covered (atlas/onboard.py): its boundary's source and box, the map tiles it touches (how
 -- `jobs refresh-status` finds the area's pages), counts at the last run, and status complete | partial | running
 CREATE TABLE IF NOT EXISTS onboarded_area (
@@ -328,6 +332,10 @@ CREATE INDEX IF NOT EXISTS deal_override_venue ON deal_override(venue_id);
 -- url / at: where and when it was first stored (one text may be several URLs' or reads')
 CREATE TABLE IF NOT EXISTS page_snapshot (
   hash TEXT PRIMARY KEY, text BLOB NOT NULL, chars INTEGER, norm TEXT, url TEXT, at TEXT);
+-- (2026-12-21) siblings.held_text looks a page's saved text up by url: without this each look read all 120,000 rows
+-- (80 ms, ~19 a decided page: most of the refresh's 47 minutes of page-set writing on 12-21)
+-- url alone, not (url, at): two texts of one url with the same `at` then still sort first stored first, as before
+CREATE INDEX IF NOT EXISTS page_snapshot_url ON page_snapshot(url);
 -- (schema 14, 2026-11-25 "Dated listings") the full text of every page a refresh decision rested on: a retirement, a
 -- "changed" replacement, a re-point or a sibling confirmation, each page (role: cited | sibling) as a page_snapshot
 -- (content-hashed, so a page read for several decisions is stored once; at most refresh.DECISION_CHARS characters).
@@ -859,14 +867,34 @@ def drop_empty_triggers(con: sqlite3.Connection) -> bool:
     return True
 
 
+BUSY_S = 15.0        # how long a statement waits for another writer; onboard.run_parallel raises it for its own threads
+# How a write transaction opens. "" (Python's default): at the first write, without the lock; a write that then fails
+# leaves the transaction open, the thread's next read pins a snapshot, and every later write there fails at once with
+# SQLITE_BUSY_SNAPSHOT, which no wait helps. "IMMEDIATE" takes the lock first, or fails with nothing open; set by
+# onboard.run_parallel for its own threads (docs/DECISIONS.md "The crawl and the database lock")
+ISOLATION = ""
+
+
+def lock_error(ex) -> bool:
+    """The store was busy with another writer: nothing about the area, the site or the row being written."""
+    return "database is locked" in str(ex)
+
+
+def err(ex: BaseException) -> str:
+    """An error for a log line, with SQLite's own name for it (SQLITE_BUSY: the wait ran out; SQLITE_BUSY_SNAPSHOT:
+    the transaction read before another writer committed, and must start again)."""
+    name = getattr(ex, "sqlite_errorname", None)
+    return f"{type(ex).__name__}: {str(ex)[:160]}" + (f" [{name}]" if name else "")
+
+
 def connect() -> sqlite3.Connection:
-    """One connection per thread (WAL, 15 s busy timeout). Never hold a write transaction across a network call."""
+    """One connection per thread (WAL, BUSY_S busy timeout). Never hold a write transaction across a network call."""
     path = str(DB)
     con = getattr(_local, "con", None)
     if con is not None and getattr(_local, "path", None) == path:
         return con
     DB.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path, timeout=15, check_same_thread=False)
+    con = sqlite3.connect(path, timeout=BUSY_S, check_same_thread=False, isolation_level=ISOLATION)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")

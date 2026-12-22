@@ -18,6 +18,7 @@ Pages (paths without .html; the Worker's auto-trailing-slash serves the .html fi
                           script and for crawlers, the happy hours on today per neighbourhood, linking to the pages
   /nyc/<borough>          the borough's neighbourhood pages, and every listed deal in its thinner areas
   /nyc/<neighbourhood>    every listed deal in a neighbourhood with at least MIN_VENUES venues that have one
+  /<state>/<city>, /cities  other US cities that clear the bar of dealfinder/citypages.py (built here too)
 
 No doorway pages: a neighbourhood below MIN_VENUES gets no page of its own (its deals are on the borough page). No
 request, demand or usage data is read or shown: only venue deal facts. No ratings, no ranking, no endorsement.
@@ -455,9 +456,9 @@ def map_files(m: dict) -> dict:
 e = D.e
 
 
-def asof_html(now: datetime) -> str:
+def asof_html(now: datetime, zone: str = "New York") -> str:
     return (f'<time datetime="{now.isoformat(timespec="minutes")}">'
-            f'{e(now.strftime("%A, %B %-d, %Y, %-I:%M %p"))} New York time</time>')
+            f'{e(now.strftime("%A, %B %-d, %Y, %-I:%M %p"))} {e(zone)} time</time>')
 
 
 def path_of(m: dict, slug_: str | None = None, boro: str | None = None) -> str:
@@ -498,16 +499,6 @@ def map_link(q: str, label: str) -> str:
     return f'<p><a class="button hot" href="/nyc?{q}">{e(label)}</a></p>'
 
 
-def ask_box(name: str, lat: float, lon: float) -> str:
-    body = json.dumps({"near": {"lat": lat, "lon": lon}, "q": "happy hour"})
-    return (f"<div class=note><p><strong>What is on right now?</strong> This page is a daily snapshot. For live answers "
-            f"near {e(name)}, connect an AI assistant to our free MCP server <code>{D.MCP_URL}</code> "
-            f"(<a href=\"/quickstart\">quickstart</a>, <a href=\"/reference\">tool reference</a>) or call the API, "
-            f"no key needed:</p>"
-            + D.code(f"curl -s {D.API}/v2/tools/deals_near \\\n  -H 'content-type: application/json' \\\n  -d '{body}'", "sh")
-            + "</div>")
-
-
 def _names(vs: list[str], n: int = 8) -> str:
     vs = sorted(dict.fromkeys(vs), key=str.lower)
     if not vs:
@@ -516,7 +507,7 @@ def _names(vs: list[str], n: int = 8) -> str:
     return head + (f" and {len(vs) - n} more" if len(vs) > n else "")
 
 
-def faq(name: str, ds: list[dict], now: datetime) -> list[tuple[str, str]]:
+def faq(name: str, ds: list[dict], now: datetime, zone: str = "New York") -> list[tuple[str, str]]:
     """Questions people ask, answered from the listed rows themselves."""
     today = now.date()
     hh = [d for d in ds if is_happy_hour(d)]
@@ -546,12 +537,12 @@ def faq(name: str, ds: list[dict], now: datetime) -> list[tuple[str, str]]:
     on = [d for d in ds if on_day(d, today)]
     out.append((f"What deals are on in {name} today ({DAY_NAMES[today.weekday()]})?",
                 f"{len(on)} of the {len(ds)} deals listed here run on {DAY_NAMES[today.weekday()]}s, at "
-                f"{len({d['venue_id'] for d in on})} places; they are marked \"on today\" in the tables. Check the "
-                f"hours, and the venue's own page, before you go."))
+                f"{len({d['venue_id'] for d in on})} places; they are marked \"on today\" in the tables. "
+                f"Each one links to the venue's own page."))
     out.append(("How current is this list?",
-                f"It was built {now.strftime('%A, %B %-d, %Y at %-I:%M %p')} New York time from deals our crawler "
-                f"read on each venue's own website. We re-read every listed page each morning and drop deals that "
-                f"are gone; \"last checked\" is the day we last found the deal on that page. Deals change without "
+                f"It was built {now.strftime('%A, %B %-d, %Y at %-I:%M %p')} {zone} time from deals our crawler "
+                f"read on each venue's own website. We re-read venue pages regularly and drop deals that are "
+                f"gone; \"last checked\" is the day we last found the deal on that page. Deals change without "
                 f"notice, so the venue's page is the final word. The list is not complete: a place missing here "
                 f"may still have a deal."))
     out.append(("Do I need to be 21?", "For alcohol, yes. " + AGE_LINE))
@@ -589,7 +580,7 @@ _SCHEMA_TYPE = {"bar": "BarOrPub", "pub": "BarOrPub", "biergarten": "BarOrPub", 
                 "cafe": "CafeOrCoffeeShop", "fast_food": "FastFoodRestaurant"}
 
 
-def venues_ld(ds: list[dict], page: str) -> list[dict]:
+def venues_ld(ds: list[dict], page: str, locality: str = "New York", region: str = "NY") -> list[dict]:
     """One Restaurant / BarOrPub per venue, its listed deals as Offers. Facts only: no rating, no review."""
     by_v: dict = defaultdict(list)
     for d in ds:
@@ -615,8 +606,8 @@ def venues_ld(ds: list[dict], page: str) -> list[dict]:
                 "geo": {"@type": "GeoCoordinates", "latitude": round(v["lat"], 5), "longitude": round(v["lon"], 5)},
                 "makesOffer": offers}
         if v.get("addr"):
-            item["address"] = {"@type": "PostalAddress", "streetAddress": v["addr"], "addressLocality": "New York",
-                               "addressRegion": "NY", "addressCountry": "US"}
+            item["address"] = {"@type": "PostalAddress", "streetAddress": v["addr"], "addressLocality": locality,
+                               "addressRegion": region, "addressCountry": "US"}
         if v.get("website") and str(v["website"]).startswith(("https://", "http://")):
             item["url"] = v["website"]
         out.append(item)
@@ -658,9 +649,10 @@ def page_area(m: dict, p: dict) -> tuple:
 in {e(full)}, each read from the venue's own website. {len(on)} run today, {DAY_NAMES[today.weekday()]}.</p>
 <p>As of {asof_html(now)}. Rebuilt every morning; each row says when we last found it on the venue's page.{e(also)}</p>
 {map_link("n=" + p["slug"], f"See {p['name']} on the map")}
-{ask_box(full, p['lat'], p['lon'])}
+{D.agent_line("site-neighbourhood")}
 <h2 id=happy-hours>Happy hours in {e(p['name'])}</h2>
 {deal_table(hh, today) if hh else "<p>No happy hour is listed here today; see the specials below.</p>"}
+{D.agent_block("site-neighbourhood", p["lat"], p["lon"])}
 <h2 id=specials>Other specials in {e(p['name'])}</h2>
 {deal_table(other, today) if other else "<p>None listed.</p>"}
 {faq_html(items)}
@@ -706,9 +698,10 @@ def page_borough(m: dict, boro: str) -> tuple:
 {len({d['venue_id'] for d in all_ds})} bars and restaurants in {e(boro)}, each read from the venue's own website.</p>
 <p>As of {asof_html(now)}.</p>
 {map_link("b=" + slug(boro), f"See {boro} on the map")}
+{D.agent_line("site-borough") if all_ds else ""}
 {"<h2>Neighbourhoods</h2><table><thead><tr><th>Neighbourhood</th><th>Places</th><th>Happy hours</th><th>All deals</th><th>On today</th></tr></thead><tbody>" + rows + "</tbody></table>" if mine else ""}
 {"<h2 id=elsewhere>Elsewhere in " + e(boro) + "</h2><p>Areas with fewer than " + str(MIN_VENUES) + " places listed have no page of their own; their deals are here." + (f" {rest} more rows are not shown; ask the API for them." if rest > 0 else "") + "</p>" + "".join(parts) if parts else ""}
-{ask_box(boro, round(sum(d['lat'] for d in all_ds) / len(all_ds), 4), round(sum(d['lon'] for d in all_ds) / len(all_ds), 4)) if all_ds else ""}
+{D.agent_block("site-borough", sum(d["lat"] for d in all_ds) / len(all_ds), sum(d["lon"] for d in all_ds) / len(all_ds)) if all_ds else ""}
 {faq_html(items) if items else ""}
 <p><a href="/nyc">NYC happy hours today</a> · {" · ".join(f'<a href="{path_of(m, boro=b)}">{e(b)}</a>' for b in BOROUGHS if b != boro)}</p>
 {D.recall_note()}
@@ -744,6 +737,7 @@ def map_shell(m: dict) -> str:
 <div class=phead>
 <h1 id=ptitle>NYC happy hours <span class=sub>{e(DAY_NAMES[today.weekday()])}, {e(today.strftime('%B %-d, %Y'))}</span></h1>
 <p class=asof>As of {asof_html(m["now"])}. {m['deals']:,} deals at {m['venues']:,} bars and restaurants, each read on the venue's own website.</p>
+{D.agent_line("site-hub")}
 </div>
 <form id=filters class=filters role=search aria-label="Filter deals" hidden>
 <div class=searchrow><label for=q class=vh>Search by venue name</label><input id=q type=search placeholder="Search a venue" autocomplete=off enterkeyhint=search>
@@ -769,8 +763,8 @@ def map_shell(m: dict) -> str:
 </div>
 <div class=pfoot>
 <p><small>{AGE_LINE}</small></p>
-<p><small>For developers and AI agents: the same deals through our free <a href="/quickstart">MCP server and API</a>
-(<a href="/reference">reference</a>). Venues: <a href="/data#opt-out">corrections and opt-out</a>.
+{D.agent_block("site-hub", 40.7306, -73.9866)}
+<p><small>Venues: <a href="/data#opt-out">corrections and opt-out</a>.
 Listing is free: nothing is ranked or paid for. <a href="/privacy#map">Privacy</a>: your location stays in your
 browser.</small></p>
 <p><small>Venue data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> (ODbL), Overture
@@ -824,7 +818,6 @@ def page_hub(m: dict) -> tuple:
 neighbourhood are shown here, earliest first; each neighbourhood page lists them all, with prices, days and hours.</p>
 <p>If the time above is not today, this page has not been rebuilt since; ask the API instead.</p>
 <p><strong>By borough:</strong> {boros}</p>
-{ask_box("you in New York City", 40.7306, -73.9866)}
 {"".join(secs)}
 {faq_html(items)}
 {D.recall_note()}
@@ -870,12 +863,21 @@ def llms_section(m: dict) -> str:
             "API or MCP above.\n\n" + "\n".join(rows) + "\n")
 
 
-def geo_inputs(m: dict) -> dict:
+def geo_inputs(m: dict, cities: dict | None = None) -> dict:
     """What devsite.write_pages takes: the pages, the home/coverage block, the llms.txt section and which pages'
-    text goes into llms-full.txt (the hub and boroughs; neighbourhood pages are listed in llms.txt)."""
+    text goes into llms-full.txt (the hub, boroughs and /cities; neighbourhood and city pages are listed in
+    llms.txt). cities: a citypages.collect model, whose pages (dealfinder/citypages.py) are added."""
     ps = pages(m)
-    return {"extra_pages": ps, "geo_links": links_html(m), "llms_extra": llms_section(m), "extra_files": map_files(m),
-            "extra_full": [p[0] for p in ps if p[0].count("/") == 1 or p[0][5:] in {slug(b) for b in BOROUGHS}]}
+    out = {"extra_pages": ps, "geo_links": links_html(m), "llms_extra": llms_section(m), "extra_files": map_files(m),
+           "extra_full": [p[0] for p in ps if p[0].count("/") == 1 or p[0][5:] in {slug(b) for b in BOROUGHS}]}
+    if cities is not None:
+        from . import citypages as C
+        c = C.inputs(cities)
+        out["extra_pages"] = ps + c["extra_pages"]
+        out["geo_links"] += c["geo_links"]
+        out["llms_extra"] += "\n" + c["llms_extra"]
+        out["extra_full"].append("/cities")
+    return out
 
 
 # ---- build ----------------------------------------------------------------------------------------------------------
@@ -909,12 +911,22 @@ def build(out_dir: str | None = None, created: int | None = None, api: str = D.A
           now: datetime | None = None) -> dict:
     """devsite's build with the NYC pages in it: the store is read first (so a bad store stops the build before
     anything is written), then the live API documents, then every page is written into out_dir."""
+    from . import citypages as C
+    from .atlas import objects
     m = collect(_connect_ro(), now)
+    con = objects.connect_ro()
+    try:
+        cm = C.collect(con, now)
+    finally:
+        con.close()
     inp = D.fetch_inputs(api)
-    inp.update(geo_inputs(m))
+    D.REST_TAKES_REF = D.rest_takes_ref(api)
+    inp.update(geo_inputs(m, cm))
     clear(out_dir or D.webbotauth.SITE_DIR)
+    C.clear(out_dir or D.webbotauth.SITE_DIR)
     r = D.build(out_dir, created, api, inputs=inp, reports=reports)
     r["geo"] = stats(m)
+    r["cities"] = C.stats(cm)
     return r
 
 
@@ -934,7 +946,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     r = build(a.out, a.created, a.api, a.reports)
     print(f"wrote {r['dir']}: {len(r['files'])} files; NYC pages {r['geo']['pages']} "
-          f"({r['geo']['neighbourhoods']} neighbourhoods), {r['geo']['deals']} deals at {r['geo']['venues']} venues")
+          f"({r['geo']['neighbourhoods']} neighbourhoods), {r['geo']['deals']} deals at {r['geo']['venues']} venues; "
+          f"city pages {r['cities']['pages']} of {r['cities']['areas']} onboarded cities")
     return 0
 
 

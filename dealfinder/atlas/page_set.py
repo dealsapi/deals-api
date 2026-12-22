@@ -815,7 +815,7 @@ def page_rows(con, url: str) -> list[dict]:
         f"SELECT d.*, e.url AS r_url, e.quote AS r_quote, r.verdict AS r_verdict, r.how AS r_how, r.misses AS r_misses, "
         f"r.first_miss_at AS r_first_miss, r.last_miss_at AS r_last_miss, r.url AS link_url FROM evidence e "
         f"JOIN deals d USING(deal_id) LEFT JOIN deal_refresh r ON r.deal_id=d.deal_id "
-        f"WHERE e.url IN ({q}) AND d.scope='venue' ORDER BY d.deal_id", variants)]
+        f"WHERE e.url IN ({q}) AND d.scope='venue' ORDER BY d.deal_id, e.url", variants)]
     try:        # (atlas/scope.py) a venue outside the US: its rows are never matched, revived or written
         abroad = {x[0] for x in con.execute("SELECT venue_id FROM venue_out_of_scope")}
     except Exception:  # noqa: BLE001 - a copy made before the table
@@ -840,7 +840,8 @@ def page_rows(con, url: str) -> list[dict]:
             f"SELECT k, v FROM meta WHERE k IN ({','.join('?' * len(q))})", [f"rej:{x}" for x in q])})
     for r in out:
         r["_rej"] = rej.get(r["deal_id"])
-    return out
+    from . import one_day       # (2026-12-21) a row dated by its page's heading is compared as the weekday offer a reader
+    return [one_day.undated(con, r) for r in out]                       # states, or each re-read would call it changed
 
 
 REVIVE_REJ = ("refresh_absent", "past_valid_to", "past_end")   # expiries a page stating the offer again undoes

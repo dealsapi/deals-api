@@ -113,7 +113,7 @@
   // ---------- cards ----------
   function whenLine(d, fetchedAt) {
     var w = d.when || {};
-    // a hedged status ("likely on now, hours not listed") is drawn like the uncertain ones, not like a sure "on now"
+    // a hedged status ("Mon, hours not listed") is drawn like the uncertain ones, not like a sure "on now"
     var p = el("p", "when " + (/^[a-z_]+$/.test(w.status || "") ? w.status : "") + (w.hedged ? " hedged" : ""));
     p.appendChild(el("span", "dot")).setAttribute("aria-hidden", "true");
     var t = el("span", "", w.text || "");
@@ -168,17 +168,16 @@
       bits.push(w.value >= 0.8 ? "Great value" : w.value >= 0.6 ? "Good value" : w.value >= 0.35 ? "Fair value" : "A small saving");
     }
     if (d.standing_menu) { bits.push("an everyday menu price, not a limited deal"); }
-    if (w.time_fit < 0.9) {
+    var said = String((d.when || {}).text || "");
+    if (w.time_fit < 0.9 && (st !== "unconfirmed" || /not listed/.test(said))) {
       bits.push(st === "conditional" ? "only on under a condition"
-        : st === "unconfirmed" ? "the source does not say which days it runs"
+        : st === "unconfirmed" ? (/days (and hours )?not listed/.test(said) ? "the source does not say which days it runs" : "hours not fully listed")
           : (st === "on_now" || st === "on_then") ? (typeof (d.when || {}).minutes === "number" ? "ending soon" : "hours not fully listed")
             : "not on yet");
     }
     if (typeof w.below === "string") { bits.push("listed after " + w.below); }
     if (w.distance < 0.9) { bits.push(w.distance < 0.6 ? "a long way" : "a bit of a walk"); }
-    if (w.trust < 0.9) {
-      bits.push(d.trust === "reported" ? "reported by one site, not confirmed" : "not confirmed on the venue's own page");
-    }
+    if (w.trust < 0.9 && d.other_site) { bits.push("reported by another site"); }
     if (w.freshness < 0.9) { bits.push("not checked recently"); }
     if (w.intent_fit < 0.9) { bits.push("not exactly what you asked for"); }
     if (w.novelty < 0.9) { bits.push(d.shown_before ? "you have seen it before" : "you have seen this place before"); }
@@ -205,7 +204,7 @@
     li.appendChild(where);
     var when = whenLine(d, o.live ? fetchedAt : NaN);
     var small = (d.gates || []).filter(function (g) { return g === "dine_in" || g === "bar_only"; }).map(function (g) { return GATES[g]; });
-    // the standing schedule, unless the line already says it ("4-7pm, days not listed; check before you go")
+    // the standing schedule, unless the line already says it ("4-7pm, days not listed")
     if (w.schedule && w.status !== "other_day" && w.status !== "unconfirmed" && String(w.text || "").indexOf(w.schedule) < 0 &&
         !(/all day/.test(w.text || "") && /all day$/.test(w.schedule))) {
       small.unshift(w.schedule);
@@ -219,11 +218,11 @@
     var chain = d.chain === true && o.chainBadge;
     // find mode: the row's own label when its group is not plainly "the thing you asked for, on now / later"
     var glabel = d.group && ["everyday", "menu_price", "whole_pie", "venue_match", "gated", "walk_in"].indexOf(d.group) >= 0 && d.label && !d.note ? d.label : "";
-    if (gates.length || d.code || d.note || chain || d.shown_before || d.third_party || glabel) {
+    if (gates.length || d.code || d.note || chain || d.shown_before || d.other_site || glabel) {
       var ul = el("ul", "badges");
       ul.setAttribute("aria-label", "Conditions");
       if (d.shown_before) { ul.appendChild(el("li", "badge note", "Shown before")); }
-      if (d.third_party) { ul.appendChild(el("li", "badge note", "Not confirmed on its own site")); }
+      if (d.other_site) { ul.appendChild(el("li", "badge note", "Reported by another site")); }
       if (chain) { ul.appendChild(el("li", "badge chain", "Chain offer")); }
       if (d.code) { ul.appendChild(el("li", "badge code", "code " + d.code)); }
       if (d.note) { ul.appendChild(el("li", "badge note", d.note === "venue match" ? "Venue match: the deal does not name it" : d.note)); }
@@ -414,7 +413,7 @@
     ["no_website_on_file", "with no website found yet", "with no website found yet"],
     ["chain_branch", "chain branch", "chain branches"],
     ["checked_none", "showed no deals when read", "showed no deals when read"],
-    ["offer_wording_unconfirmed", "mentions offers we could not confirm", "mention offers we could not confirm"],
+    ["offer_wording_unconfirmed", "mentions offers we have not listed", "mention offers we have not listed"],
     ["unreadable", "with a site we could not read", "with sites we could not read"]];
   function aroundLine(res) {
     var vs = (res.coverage || {}).venue_states;
@@ -498,17 +497,12 @@
       // night wording, so a chain-only answer is always explained.)
       var noneKnown = cov.no_local ? cov.no_local === "none_known" : cov.local_deals === 0;
       setStatus("quiet", noneKnown ? "No local deals found here yet" : "No local deal fits right now",
-        noneKnown ? "Only chain offers are known near " + area + ". That is not proof there are none: small places often post specials only in-store."
+        noneKnown ? "Only chain offers are known near " + area + ". Small places often post specials only in-store."
           : cov.local_deals + " local deal" + (cov.local_deals === 1 ? " is" : "s are") + " known near " + area + ", none of them on for this ask; chain offers shown.");
     } else if (deals.length && /^Few (breakfast|late-night) deals near here/.test(askLead)) {
       setStatus("quiet", askLead.replace(/[:;].*$/, ""), "This is all that fits the hour; nothing else was added to fill the list.");
-    } else if (deals.length && /^No (breakfast|late-night) deals confirmed on /.test(askLead)) {
-      setStatus("quiet", askLead + ".", "First what might be on (check before you go), then what starts later.");
-    } else if (deals.length && /^No local .*deal is confirmed on /.test(askLead)) {
-      setStatus("quiet", "No local deal is confirmed on right now", "A chain offer leads; local spots follow with what we know.");
-    } else if (deals.length && /^Nothing (on|certain|confirmed) /.test(askLead)) {
-      setStatus("quiet", askLead.replace(/: .*$/, "") + ".", /certain/.test(askLead) ? "These depend on the day:"
-        : /confirmed/.test(askLead) ? "These list hours but not days, so check before you go:" : "Coming up later:");
+    } else if (deals.length && /^Nothing on /.test(askLead)) {
+      setStatus("quiet", askLead.replace(/: .*$/, "") + ".", "Coming up later:");
     } else if (!deals.length) {
       if (cov.status === "out_of_scope") {
         setStatus("quiet", "Outside our area", cov.note || res.say || "");

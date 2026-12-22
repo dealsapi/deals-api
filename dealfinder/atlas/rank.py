@@ -56,7 +56,10 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 
+from . import answer_fit as _fit
 from . import ontology as _onto
+from . import own_source as _own_source
+from . import plain as _plain
 
 _log = logging.getLogger("atlas.rank")
 # (review of PR #52) a row that raises while being scored is skipped so one bad row never fails a request, but that
@@ -1336,8 +1339,10 @@ def clock(minutes: int) -> str:
 
 
 def span_text(a: int, b: int) -> str:
-    """(960, 1140) -> '4-7pm'; (660, 900) -> '11am-3pm'; (1320, 120) -> '10pm-2am'."""
+    """(960, 1140) -> '4-7pm'; (660, 900) -> '11am-3pm'; (1320, 120) -> '10pm-2am'; (660, 120) -> '11am-2am'."""
     x, y = clock(a), clock(b)
+    if (b - a) % 1440 > 720:             # (2026-12-21) more than half a day: "11-2am" read as three hours at night
+        return f"{x}-{y}"
     if x[-2:] == y[-2:] and x[-1] == "m" and y[-1] == "m":
         x = x[:-2]
     return f"{x}-{y}"
@@ -1918,6 +1923,15 @@ def unlisted_hours(deal: dict) -> str:
     return " and ".join(_MEAL_WORD[d] for d in dp) + " hours"     # (the "likely" hedge says the times are ours)
 
 
+def run_days(deal: dict, days: list[int] | None, day: str) -> str:
+    """(plain wording) The days a deal with no stated hours runs, in words: "Mon", "Mon-Fri", "every day"; for one dated to a
+    few days, the day it is about (`day`: "today", "Thu")."""
+    vf, vt = _date(deal.get("valid_from")), _date(deal.get("valid_to"))
+    if vf and vt and (vt - vf).days < 7:
+        return day
+    return _days_text(days) if days and len(set(days)) < 7 else "every day"
+
+
 def _describe(deal: dict, s: datetime, e: datetime, basis: str, wall: datetime, days: list[int], opens: bool = False) -> dict:
     """Status, minutes, fit and words for the window (s, e) as seen from the wall clock `wall`, the moment the ask
     is about. One wording for every day: "<day> <hours>" ("today 4-7pm", "tomorrow from 5pm (when it opens)", "Thu
@@ -1929,6 +1943,7 @@ def _describe(deal: dict, s: datetime, e: datetime, basis: str, wall: datetime, 
     on_days = f" ({_days_text(days)})" if days and len(set(days)) < 7 else ""
     assumed = basis in ("assumed", "assumed_open")
     hours = _hours_words(deal, smin, emin, span, basis, opens)
+    plain = _plain.on()
     if e <= wall:       # only when worded against a later clock than the one the window was picked for
         return {"status": "other_day", "minutes": None, "fit": FIT["other_day"], "basis": basis,
                 "text": f"ended {_day_word(s.date(), today)} at {clock(emin)}"}
@@ -1936,16 +1951,20 @@ def _describe(deal: dict, s: datetime, e: datetime, basis: str, wall: datetime, 
         left = int((e - wall).total_seconds() // 60)
         if assumed:
             return {"status": "on_now", "minutes": None, "fit": FIT_ASSUMED_ON, "basis": basis,
-                    "text": f"likely on now, {unlisted_hours(deal)}"}
+                    "text": f"{run_days(deal, days, 'today')}, {unlisted_hours(deal)}" if plain else
+                    f"likely on now, {unlisted_hours(deal)}"}
         if basis == "open_end":     # "from 9pm" with no end: on, as far as we know; the end is never invented
             return {"status": "on_now", "minutes": None, "fit": FIT_ASSUMED_ON, "basis": basis,
-                    "text": f"likely on now, from {clock(smin)}, end not listed"}
+                    "text": f"started at {clock(smin)}, end not listed" if plain else
+                    f"likely on now, from {clock(smin)}, end not listed"}
         if basis == "allday":       # all day, at a venue whose opening hours we do not have: not asserted
             return {"status": "on_now", "minutes": None, "fit": FIT_ASSUMED_ON, "basis": basis,
-                    "text": f"likely on now, all day{on_days}; opening hours not listed"}
+                    "text": f"{run_days(deal, days, 'today')}, all day" if plain else
+                    f"likely on now, all day{on_days}; opening hours not listed"}
         if basis == "until":        # only an end is stated and the venue's hours are not known: the start is a guess
             return {"status": "on_now", "minutes": left, "fit": FIT_ASSUMED_ON, "basis": basis,
-                    "text": f"likely on now, until {clock(emin)}; opening hours not listed"}
+                    "text": f"until {clock(emin)}, start not listed" if plain else
+                    f"likely on now, until {clock(emin)}; opening hours not listed"}
         if allday:
             return {"status": "on_now", "minutes": left, "fit": 1.0, "basis": basis, "text": f"on now, all day{on_days}"}
         fit = FIT["on_now"]
@@ -1965,9 +1984,11 @@ def _describe(deal: dict, s: datetime, e: datetime, basis: str, wall: datetime, 
         dw = "later today,"
     if assumed:
         # hours are not listed and now is outside the deal's usual daypart: say so, and do not promise a start time
+        if plain:
+            dw = run_days(deal, days, dw.rstrip(","))
         if same_day:
             return {"status": "later_today", "minutes": None, "fit": FIT_ASSUMED_LATER, "basis": basis,
-                    "text": f"later today, {unlisted_hours(deal)}"}
+                    "text": f"{dw}, {unlisted_hours(deal)}" if plain else f"later today, {unlisted_hours(deal)}"}
         return {"status": "other_day", "minutes": None, "fit": round(FIT["other_day"] * 0.9, 3), "basis": basis,
                 "text": f"{dw}, {unlisted_hours(deal)}"}
     if same_day:
@@ -2075,8 +2096,13 @@ def holiday_doubt(deal: dict, day: date) -> str | None:
     days = _days(deal)
     words = f"{deal.get('title') or ''}. {deal.get('summary') or ''}"
     vf, vt = _date(deal.get("valid_from")), _date(deal.get("valid_to"))
-    if (named_day(words, day) or (None,))[0] == day or (vf and vt and (vt - vf).days <= 7):
+    # (2026-12-21, atlas/one_day.py) a date taken from the page's list of coming days is no sign of either: the list
+    # prints its Friday fish fry under December 25 too, and the place may be shut
+    listed = "listed_date" in _basis(deal)
+    if (named_day(words, day) or (None,))[0] == day or (vf and vt and (vt - vf).days <= 7 and not listed):
         return None      # made for the day ("half price on Thanksgiving dinner") or dated for this week: it runs
+    if listed:
+        return name
     return name if (days and set(days) <= {0, 1, 2, 3, 4}) or _EXCEPT_HOLIDAYS.search(words) else None
 
 
@@ -2216,7 +2242,8 @@ def time_status(deal: dict, venue: dict | None, now: datetime, ref: datetime | N
         else "stated"
     if conflict and out["status"] == "on_now" and basis == "stated":
         # the venue's stored opening hours leave this deal no time (at all, or right now): one of the two is wrong
-        out["text"] = f"likely on now, {_hours_words(deal, smin, emin, span_text(smin, emin), basis)}; the listed opening hours differ"
+        out["text"] = _plain.pick("", "likely on now, ") + \
+            f"{_hours_words(deal, smin, emin, span_text(smin, emin), basis)}; the listed opening hours differ"
         out["fit"], out["minutes"] = min(out["fit"], FIT_ASSUMED_ON), None
     elif conflict and differs and out["status"] == "starts_soon":
         out["text"] += "; the listed opening hours differ"
@@ -2228,10 +2255,14 @@ def time_status(deal: dict, venue: dict | None, now: datetime, ref: datetime | N
         smin, emin = s.hour * 60 + s.minute, e.hour * 60 + e.minute
         span = "all day" if (e - s) >= timedelta(hours=23, minutes=59) else span_text(smin, emin)
         hours = None if assumed else "all day" if basis == "opening" else _hours_words(deal, smin, emin, span, basis)
-        text = f"{hours}, days not listed; {CHECK}" if hours else f"days and hours not listed; {CHECK}"
+        plain = _plain.on()
+        text = f"{hours}, days not listed" if hours else "days and hours not listed"
         if hol and not nodays:
-            text = f"{hours or 'hours not listed'}, {hol}: may not run on the holiday; {CHECK}"
+            text = (f"{hours}; may not run on {hol}" if hours else
+                    f"{run_days(deal, days, 'today')}, {unlisted_hours(deal)}; may not run on {hol}") if plain else \
+                f"{hours or 'hours not listed'}, {hol}: may not run on the holiday"
             out["holiday"], out["certainty"] = hol, "unconfirmed"
+        text += "" if plain else f"; {CHECK}"
         window = "now" if st in ("on_now", "starts_soon") else "later" if st == "later_today" else "other"
         fit = {"now": FIT_UNCONFIRMED, "later": FIT_UNCONFIRMED * 0.6, "other": FIT_UNCONFIRMED * 0.4}[window]
         if assumed:
@@ -2248,12 +2279,13 @@ def time_status(deal: dict, venue: dict | None, now: datetime, ref: datetime | N
         if abs((rwall - wall).total_seconds()) >= 60:
             span = "all day" if (e - s) >= timedelta(hours=23, minutes=59) else span_text(smin, emin)
             st = out["status"]
+            plain = _plain.on()
             hours = unlisted_hours(deal) if assumed else "all day" if basis == "allday" or (basis == "opening" and st == "on_now") else \
                 _hours_words(deal, smin, emin, span, basis, opens and st != "on_now")
             if basis == "open_end":
                 hours += ", end not listed"
             elif basis in ("allday", "until"):
-                hours += "; opening hours not listed"
+                hours += (", start not listed" if basis == "until" else "") if plain else "; opening hours not listed"
             elif conflict and basis == "stated":
                 hours += "; the listed opening hours differ"
             # the day the window STARTED (a Friday-night deal asked about at Saturday 00:30 is Friday's), in words
@@ -2267,7 +2299,14 @@ def time_status(deal: dict, venue: dict | None, now: datetime, ref: datetime | N
                 # (2026-11-18) an every-day offer with no hours (or all day), on at the asked moment: the day name alone
                 # read as "Fridays only" (IHOP's Breakfast Faves Combo, "likely on then, Fri, hours not listed")
                 day, sep = "every day", ", "
-            if st == "on_now":
+            if plain and assumed:
+                out["shown"] = {"status": "on_then" if st == "on_now" else st, "minutes": None,
+                                "text": f"{run_days(deal, days, day or _day_label(s.date(), wall, rwall.date(), smin))}, {hours}"}
+            elif st == "on_now" and plain and out["certainty"] == "likely":
+                if basis == "allday":
+                    day, sep = run_days(deal, days, day), ", "
+                out["shown"] = {"status": "on_then", "minutes": None, "text": f"{day}{sep}{hours}"}
+            elif st == "on_now":
                 lead = "likely on then, " if out["certainty"] == "likely" else "on then, "
                 out["shown"] = {"status": "on_then", "minutes": None, "text": f"{lead}{day}{sep}{hours}"}
             else:
@@ -3743,7 +3782,12 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
                 else TIER_NOW
         return TIER_LATER if status == "later_today" else TIER_OTHER_DAY
 
-    tier = tier_of(seen_any)
+    def dated_tier(t: int) -> int:
+        # (2026-12-21) a menu dated in the past (atlas/past_dated.py) is never in the near tier of sure deals; inside
+        # the NOW tier it goes with the days-not-listed rows (group_of). Not lower: most such menus are still in use
+        return TIER_NOW if d.get("past_dated") and t == TIER_NOW_NEAR else t
+
+    tier = dated_tier(tier_of(seen_any))
     matched = md["matched"] or focused
     if not matched and md["note"] == "new members only":
         tier = TIER_SIGNUP
@@ -3769,7 +3813,7 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
             # serves it in `also` only beside an answer, else among the alternatives (2026-11-20)
             "_chainv": chain_venue, "near_miss": bool(md.get("kind")) and not md["matched"], "_narrow": bool(md.get("narrow")),
             "shown_before": seen_deal, "venue_match": md["venue_match"], "terms": not termless, "matched_item": md.get("item"), "matched_dish": md.get("dish"), "match_rel": md.get("rel"),
-            "third_party": third, "_vid": vid, "_bk": bk, "_biz": _biz(venue), "_tier0": tier0, "_tier_unseen": tier_of(False),
+            "third_party": third, "_vid": vid, "_bk": bk, "_biz": _biz(venue), "_tier0": tier0, "_tier_unseen": dated_tier(tier_of(False)),
             "_cls": cls, "_seen": seen_any, "_excluded": excluded, "_third": third, "_termless": termless,
             "_otoks": _offer_tokens(d), "_dist": dist, "_misses": md["misses"],
             # does the deal fit the hour the clock implies (breakfast time: a morning deal), whenever it runs
@@ -3979,7 +4023,8 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
         # (2026-12-14) within a 20-minute walk a stated deal before a days-not-listed one, and both before any deal
         # beyond that walk (UNCONFIRMED_NEAR_M; only days-not-listed rows this close are in this tier)
         ring = 1 if x["_dist"] > UNCONFIRMED_NEAR_M else 0
-        return head + (1 if x["_termless"] or x["_fee"] else 0, ring, 1 if x.get("at_status") == "unconfirmed" else 0,
+        return head + (1 if x["_termless"] or x["_fee"] else 0, ring,
+                       1 if x.get("at_status") == "unconfirmed" or x.get("past_dated") else 0,
                        far, 1 if x["_chainv"] else 0, 1 if x["_third"] else 0, 1 if x["_weak"] else 0, band)
 
     _GROUP_WORDS = ("offers that feed a group" if intent.get("group") else "offers for one person",
@@ -5274,6 +5319,9 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             # (review of #56) a couple ("date night", "for two"): one person's formats are not put last
             x["_group_key"] = min(group_fit(prof, x), 1) if intent.get("couple") else group_fit(prof, x)
             x["_party_links"] = (0 if prof["party_links"] else 1) if intent.get("group") else (1 if prof["party_links"] else 0)
+            # (2026-12-21; atlas/answer_fit.py) a chain offer that is not for the asked meal ("20% off everything" for
+            # a lunch special): labelled, after the rows that are
+            x["_general"] = _fit.general_chain(x, meal)
             # an item ask answered by a bundle that holds the dish (dish_fit distance -2: a Luxe Box for "burrito")
             x["_bundle"] = bool(ask_items) and (x.get("matched_dish") or {}).get("distance") == -2
             if ask_items or meal_ask:            # the price THE same-chain rule compares (select), x the minimum
@@ -5294,7 +5342,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                           0 if not x["chain"] else 3 if x["_third"] else 2 if x["_generic"] else 1,
                           1 if x["_seen"] else 0,
                           FIND_GROUPS.index(sub) if g == "farther" else 0,
-                          1 if st == "unconfirmed" else 0,
+                          1 if st == "unconfirmed" or x.get("past_dated") else 0,     # (2026-12-21) nor a menu dated in the past
                           x.get("_misses") or (0, 0),       # every asked item named first, then the food asked for
                           # (2026-12-04) the asked dish itself before its parent's offers: a cheeseburger deal
                           # before a plain burger one ("burger (asked for cheeseburger)", dish_fit distance -1)
@@ -5349,8 +5397,8 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                 return max(g, after)
             if not demote:
                 return g
-            if x["_for_group"] and x["group"] in (*FIND_NEAR_GROUPS, "farther"):
-                return max(g, after)
+            if (x["_for_group"] or x["_general"]) and x["group"] in (*FIND_NEAR_GROUPS, "farther"):
+                return max(g, after)         # (2026-12-21) and a general chain offer (for another meal, or none)
             if x["_bundle"] and x["group"] in FIND_NEAR_GROUPS:
                 return max(g, order["match_later"] + 0.5)
             return g
@@ -5392,6 +5440,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                 if len(idx) > 1:
                     lead_meal = meal_ask and meal_like(rows[idx[0]])
                     pick = lambda x: (1 if x["_dmiss"] else 0, 1 if x.get("needs") else 0,  # noqa: E731
+                                      1 if x["_general"] else 0,
                                       x["_group_key"] if intent.get("group") else x["_party"], 1 if x["_bundle"] else 0,
                                       1 if (lead_meal and not meal_like(x)) or _ADDON.search(str(x.get("title") or "")) else 0,
                                       x["_pprice"] if x.get("_pprice") is not None else 999.0)
@@ -5467,7 +5516,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             # at 1.7 km, shown at lunch, lost its slot to McDonald's and Checkers everyday prices beside it
             on_item = lambda x: x["_direct"] and x.get("_sub", x["group"]) == "match_now"  # noqa: E731
             slots = {i for i in sorted(range(len(full)), key=lambda i: (not on_item(full[i]), full[i]["group"] not in _FIT_GROUPS,
-                                                                         full[i]["_slot"]))
+                                                                         full[i]["_general"], full[i]["_slot"]))
                      if chain_key(full[i]) is not None and not hidden(full[i])
                      and chain_ok(full[i], on_item(full[i]), fills(full[i]))}
             held_chains[0] = sum(1 for i, x in enumerate(full) if i not in slots and chain_key(x) is not None
@@ -5567,7 +5616,9 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
         sub = x.get("_sub") or g
         hol = (x.get("when") or {}).get("holiday")
         unlisted = f"{hol}: may not run" if hol else "days not listed"
-        lab = {"match_now": ("likely on then" if shifted else "likely on now") if x["certainty"] == "likely"
+        plain = _plain.on()
+        likely = _plain.OPEN_ENDED if plain else "likely on then" if shifted else "likely on now"
+        lab = {"match_now": likely if x["certainty"] == "likely"
                else unlisted if st == "unconfirmed" else "on then" if shifted else "on now",
                "match_later": "starts soon" if st == "starts_soon" else f"{unlisted}; open later today"
                if st == "unconfirmed" else ("later that day" if shifted else "later today"),
@@ -5575,8 +5626,8 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                "menu_price": x.get("_everyday_label") or "menu price",
                "whole_pie": "whole pie; " + x["_everyday_label"] if x.get("_wp_price") and x.get("_everyday_label") else
                "whole pie; " + ("starts soon" if st == "starts_soon" else ("later that day" if shifted else "later today")
-                                             if st == "later_today" else ("likely on" if x["certainty"] == "likely" else "on")
-                                             + (" then" if shifted else " now")),
+                                             if st == "later_today" else likely if x["certainty"] == "likely"
+                                             else "on" + (" then" if shifted else " now")),
                "venue_match": f"at a {what} place" + ("; everyday price" if x.get("standing") else ""),
                "another_day": unlisted if st == "unconfirmed" else "another day",
                "walk_in": "walk-in; no " + "/".join(channels) + " terms known",
@@ -5586,14 +5637,16 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             lab = f"farther, {km:.1f} km; {lab}"
         if x.get("_dmiss"):
             lab += f"; not {DTYPE_WORD.get(dtypes[0], dtypes[0])}"
-        if x.get("third_party") and g != "gated":
-            lab += "; reported, not confirmed"
+        if g != "gated" and (_own_source.other_site(x) if plain else x.get("third_party")):
+            lab += "; " + (_plain.ELSEWHERE if plain else "reported, not confirmed")
         if x.get("_ev_later"):
             lab += f"; {x.get('_everyday_label') or 'everyday price'}"
         if x.get("needs") and g != "gated":
             lab += f"; needs {x['needs']}"
         if x["_party"]:                          # (2026-11-20) who it feeds, as its own terms say
             lab += "; for a group" if x["_party"] == 2 else f"; buy {int(profile(x)['min_qty'])} or more"
+        if x["_general"]:
+            lab += "; " + _fit.GENERAL_LABEL.format(meal=meal)
         x["label"] = lab
         x["find"] = True
         if x.get("_wp_price"):
@@ -5627,7 +5680,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                   "_text_sched", "_third", "_termless", "_otoks", "_dist", "_misses", "_fits", "_fee", "_weak", "_chainv",
                   "_guess", "_fkey", "_cond", "_gated_label", "_f", "_sub", "_direct", "_everyday_label", "_wp_price", "_dmiss",
                   "_generic", "_ev_later", "_gated", "_party", "_bundle", "_pprice", "_slot",
-                  "_party_links", "_group_key"):
+                  "_party_links", "_group_key", "_general"):
             x.pop(k, None)
     locals_on = [x for x in out if not x["chain"] and not x["chain_venue"] and x["at_status"] in ("on_now", "starts_soon")]
     return {"deals": out, "chains": [], "also": also, "skipped": skipped, "skip_reasons": dict(skip_reasons), "withheld": withheld, "withheld_meal": withheld_meal, "total": len(full), "mode": "find",

@@ -85,6 +85,8 @@ def _cli_env() -> dict:
     its system prompt and leaves an empty ~/.claude/projects/<temp dir>/memory behind (checked 2026-11-17)."""
     env = {k: v for k, v in os.environ.items() if k != "ATLAS_TOKEN"}
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    # (2026-12-21) one-off calls never read the 1-hour prompt cache they paid to write; an operator's own value wins
+    env.setdefault("FORCE_PROMPT_CACHING_5M", "1")
     return env
 
 
@@ -346,6 +348,7 @@ LOCAL_FALLBACK_MODEL = "qwen3.8:27b-q4_K_M"
 _claude_pause = {"msg": None}
 _local = {"fd": None, "busy_by": None, "spent_s": 0.0, "off": None}
 _local_lock = _threading.Lock()
+_flock_lock = _threading.Lock()     # flock is per open file: two threads probing at once refused each other (12-21)
 _local_sem: dict = {"sem": None, "n": 0}
 
 
@@ -399,6 +402,13 @@ def _local_lock_path() -> str:
 
 
 def _try_local_lock(keep: bool = True) -> bool:
+    """Take (keep) or only test the one-job lock file. One thread of this process at a time: on 12-21 the national
+    job's four areas tested it together, refused each other, and the run ended with nothing read."""
+    with _flock_lock:
+        return True if _local["fd"] is not None else _flock_once(keep)
+
+
+def _flock_once(keep: bool) -> bool:
     import fcntl
     try:
         fd = os.open(_local_lock_path(), os.O_RDWR | os.O_CREAT, 0o600)

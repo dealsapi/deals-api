@@ -310,6 +310,52 @@ def test_a_site_read_settles_its_staged_rows():
         discover._read_venue_sites, RC.settle = was_read, was_settle
 
 
+def test_overlapping_reads_check_each_new_row_once():
+    """(2026-12-21) one staged list for the process: every finishing read checked every open read's rows again."""
+    import threading
+    import time
+    from datetime import datetime, timezone
+    from dealfinder.atlas import discover
+    con = fresh_db()
+    calls, lock, gate = [], threading.Lock(), threading.Barrier(4)
+    real_read, real_check = discover._read_venue_sites, RC.check_row
+
+    def read(ids, *a, **k):
+        gate.wait(10)                                   # all four reads are open together
+        for j in range(3):
+            _write(store.connect(), f"$2 tacos {ids[0]} {j}", "taco tuesday $2 tacos all day long", deal_id=f"d{ids[0]}{j}")
+            time.sleep(0.02 * int(ids[0]))
+        return {}
+
+    def check(c, did, asker=None, model=None):
+        with lock:
+            calls.append(did)
+        time.sleep(0.15)
+        return {"verdict": "pass", "reason": "", "class": None, "by": "stub"}
+    discover._read_venue_sites, RC.check_row = read, check
+    try:
+        now = datetime.now(timezone.utc)
+        ts = [threading.Thread(target=discover.read_venue_sites, args=([str(n)], "k", "2031-11-28", now, "L", (40.78, -73.97)))
+              for n in range(4)]
+        [t.start() for t in ts]
+        [t.join(30) for t in ts]
+        n = con.execute("SELECT COUNT(*) FROM deals").fetchone()[0]
+        assert n > 1 and len(calls) == len(set(calls)) == n, (n, len(calls), len(set(calls)))
+        assert RC.pending(store.connect()) == []
+    finally:
+        discover._read_venue_sites, RC.check_row = real_read, real_check
+
+
+def test_take_leaves_a_row_another_read_has_not_committed():
+    con = fresh_db()
+    with RC.staged() as ids:
+        did = _write(con, "$2 tacos", "taco tuesday $2 tacos all day long")
+        ids.append("not-committed-yet")
+        assert RC.take(store.connect(), ids) == [did] and ids == ["not-committed-yet"], ids
+        assert RC.take(store.connect(), ids) == []
+        assert RC.pending(store.connect()) == [did]     # taken, not settled: still held, and the morning step takes it
+
+
 def test_the_job_is_registered_store_only_with_model_calls():
     from dealfinder.atlas import jobs
     assert "row-check" in jobs.STORE_ONLY

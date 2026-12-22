@@ -493,6 +493,14 @@ def write_local(con, row: dict, tags: dict, evidence: list[dict], *, source: str
             LOCATE_ERRORS["last"] = f"{did}: rewrite_check {type(ex).__name__}: {str(ex)[:160]}"
             bad = []
         flag = "; ".join(f"{k}: {w}" for k, w in bad) or None
+    from . import one_day
+    try:
+        # (2026-12-21, atlas/one_day.py) a new row its page lists under a date ("wednesday december 23rd ...") is that
+        # date's, not every Wednesday's (ATLAS_ONE_DAY); after the rewrite guard, which compares what the read said
+        one_day.at_write(con, row, tags, did, before is None, evidence, page_text, page_url, fetched_at)
+    except Exception as ex:  # noqa: BLE001 - a refinement of the record, never a condition of the write
+        LOCATE_ERRORS["n"] += 1
+        LOCATE_ERRORS["last"] = f"{did}: one_day {type(ex).__name__}: {str(ex)[:160]}"
     if keep_urls:
         con.execute("DELETE FROM evidence WHERE deal_id=? AND url NOT IN (%s)" % ",".join("?" * len(keep_urls)),
                     [did] + list(keep_urls))

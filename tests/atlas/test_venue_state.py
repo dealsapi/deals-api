@@ -159,7 +159,7 @@ def test_an_unread_area_says_what_is_around_and_the_nearest_checked_deal():
     r = ask(Q)
     say = r["say"]
     assert r["coverage"]["status"] == "partial" and r["deals"] == [], r["coverage"]
-    assert say.startswith(S.UNREAD_NOTE + " This is not a 'no deals' answer."), "the old sentence, unchanged, first"
+    assert say.startswith(S.UNREAD_NOTE) and "This is not a" not in say, "what was read is said first, once"
     # (review of #99) every place accounted for, in the circle's km as the rest of `say` writes it
     # (here the nearest deal takes the room: the count is said when it fits; the agent has coverage.venue_states)
     whole = VS.around(r["coverage"]["venue_states"], "1.6 km")
@@ -202,7 +202,7 @@ def test_switch_off_restores_the_old_answer_exactly():
     finally:
         os.environ.pop("ATLAS_VENUE_STATES")
     assert "venue_states" not in r["coverage"] and "nearest_local" not in r and "nearby_venues" not in r, r
-    assert r["say"] == S.UNREAD_NOTE + " This is not a 'no deals' answer.", r["say"]
+    assert r["say"] == S.UNREAD_NOTE, r["say"]
 
 
 def test_demand_log_is_coarse_wordless_and_only_where_sites_are_unread():

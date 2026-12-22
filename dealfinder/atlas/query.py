@@ -104,8 +104,8 @@ def schema() -> dict:
             "at": {"type": "string", "description": "the moment the answer is for: ISO 8601 or words (\"thu 5pm\"); "
                                                     "default now"},
             "open_only": {"type": "boolean",
-                          "description": "only rows whose when.status is on_now / on_then at that moment; a lead "
-                                         "whose times are not confirmed (status unconfirmed) is never on. Default: "
+                          "description": "only rows whose when.status is on_now / on_then at that moment (a row "
+                                         "with status unconfirmed is left out). Default: "
                                          "every row that fits, on-now first, each labelled with when it runs"},
             "dish": {"type": "list", "of": "Dish id", "count": len(_onto.DISH),
                      "description": "an offer on the dish or a narrower one; ids: section=dishes"},

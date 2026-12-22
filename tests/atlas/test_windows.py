@@ -302,7 +302,7 @@ def test_unknown_rows_are_hedged_not_hidden_and_words_complete_the_row():
     w = u["windows"][0]
     assert (w["days_basis"], w["hours_basis"], w["source"]) == ("unstated", "unstated", "row")
     ts = R.time_status(u, BAR, datetime(2026, 12, 2, 17))
-    assert ts["status"] == "unconfirmed" and ts["certainty"] == "unconfirmed" and "check before you go" in ts["text"], ts
+    assert ts["status"] == "unconfirmed" and ts["certainty"] == "unconfirmed" and ts["text"] == "days and hours not listed", ts
     assert R.daypart_match(u, ["happy_hour"], datetime(2026, 12, 2).date(), BAR), "not hidden from a happy-hour ask"
     # a row with neither stored, whose own words state them: the typed row says so (search used to redo this per ask)
     c = _deal("Happy hour tacos $4", basis=("days_unstated", "hours_unstated"),

@@ -18,7 +18,8 @@ what order, and runs them without a person:
   process, every crawl rule of livefetch / verify._get unchanged: robots.txt, honest User-Agent, per-host pace and
   Crawl-delay, per-/24 slots and spacing, the refusal ladder). Each batch takes the morning lock for at most HOLD_MIN
   minutes and releases it, so the morning job gets in between batches; no batch starts in the QUIET window or while
-  the morning script waits for the lock; a held lock ends the run (exit 0, "busy"), never waits on it. The store is
+  the morning script waits for the lock (2026-12-21: inside a hold, a finished area is replaced at once from the
+  queue, onboard.run_parallel's feed, under those same conditions); a held lock ends the run (exit 0, "busy"), never waits on it. The store is
   backed up (jobs.backup_db) once a UTC day. Runs until the queue, `--hours` (default DEFAULT_HOURS) or
   `--max-areas` is done, or the model's usage limit answers (a model failure is never a verdict).
 * **Maintenance** (`maintain`, 2026-12-15): once every queue area is onboarded, a run spends at most MAINT_HOURS a
@@ -40,6 +41,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from ..switches import switch as _switch
 from . import onboard as O, store, venues as V
 
 ROOT = V.ROOT
@@ -62,7 +64,9 @@ SETTLED_READ = 5
 SETTLED_SHARE = 0.02            # the OSM extract is rebuilt every ~18-24 days and Foursquare monthly
 BLOCK_MIN_VENUES = 5            # a block outside every Census place joins the queue with this many venues
 PARALLEL = 4                    # areas at once (onboard.PARALLEL_MAX, LIMITS B63)
-LANES = 2                       # slices in flight per area (onboard's default; per-host and per-/24 limits are apart)
+LANES = 4                       # slices in flight per area (2 until 2026-12-21; the fetch ceilings B24, B62-B64 are
+                                # process-wide and apart, so more lanes overlap model waits, not requests to a host)
+FEED = _switch("ATLAS_NATIONAL_FEED")    # a finished area is replaced at once (off: a batch waits for its slowest area)
 BATCH = None                    # areas handed to one run_parallel call (default: PARALLEL, one area per lane of it)
 DEFAULT_HOURS = 6.0             # a run without --hours stops after this
 HOLD_MIN = float(os.environ.get("ATLAS_NATIONAL_HOLD_MIN") or 30)   # longest hold of the morning lock per batch
@@ -651,6 +655,7 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         return out
     t0 = time.monotonic()
     tried: set[str] = set()
+    locked: set[str] = set()
     while True:
         left_s = deadline - time.monotonic()
         if left_s <= 0:
@@ -681,14 +686,38 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         stop_at = (now() + timedelta(seconds=max(60.0, span))).strftime("%H:%M")
         log(f"  national: batch {out['batches'] + 1} (until {stop_at}, {open_files()}): "
             + "; ".join(c["name"] for c in take))
-        r = O.run_parallel([c["spec"] for c in take], parallel=parallel, log=log, lanes=lanes, stop_at=stop_at)
+        fed: list[dict] = []
+
+        def feed():
+            """(2026-12-21) the next queue area while this hold lasts (run_parallel asks one caller at a time), under
+            the same conditions a batch starts on; None ends the hold's intake."""
+            if (max_areas is not None and len(tried) >= max_areas) or deadline - time.monotonic() <= 0 or \
+                    in_quiet(now(), qspec) or morning_wants() or weekly_share_stop(out, log):
+                return None
+            ok = done_areas(store.connect())
+            c = next((c for c in q["queue"] if c["key"] not in ok and c["key"] not in tried
+                      and c["venues_est"] >= min_venues), None)
+            if c is None:
+                return None
+            tried.add(c["key"])
+            fed.append(c)
+            log(f"  national: next area {c['name']} (until {stop_at}, {open_files()})")
+            return c["spec"]
+
+        r = O.run_parallel([c["spec"] for c in take], parallel=parallel, log=log, lanes=lanes, stop_at=stop_at,
+                           feed=feed if FEED else None)
+        take = take + fed
         out["batches"] += 1
         if r.get("error"):
             out["stopped"] = r["error"]
             break
         for spec, got in (r.get("areas") or {}).items():
             out["areas"][spec] = got
-            if (got or {}).get("stopped") == "wall" or (got or {}).get("not_started") == "wall":
+            if (got or {}).get("stopped") in ("wall", "stop time (after mapping)") or \
+                    (got or {}).get("not_started") == "wall" or \
+                    (store.lock_error((got or {}).get("error")) and spec not in locked):
+                if (got or {}).get("error"):        # (2026-12-21) the store's lock, not the area: once more this run
+                    locked.add(spec)
                 tried.discard(next((c["key"] for c in take if c["spec"] == spec), None))   # resumes next batch
         out["sites_read"] += int(r.get("sites_read") or 0)
         _progress(con, out, t0)

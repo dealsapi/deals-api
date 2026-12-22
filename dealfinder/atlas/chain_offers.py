@@ -39,6 +39,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 
+from . import plain as _plain
 from . import store, verify
 
 CONF_HIGH_DAYS = 3        # own page, confirmed by our fetch within this many days -> high
@@ -2034,8 +2035,8 @@ def unread_seed(con, limit: int | None = None) -> list[dict]:
 # window is the one the chain states for every location; a happy hour whose page gives no hours, or says they vary by
 # location, is served as a labelled alternative ("times vary by location; check this branch"), never as the answer.
 # Its drink prices follow the state's law at the branch (ontology.json drink_discount_law `happy_hour`).
-HH_VARY_LABEL = "happy hour; times vary by location, check this branch"
-HH_UNLISTED_LABEL = "happy hour; times not listed, check this branch"
+HH_VARY_LABEL = "happy hour; times vary by location" + _plain.pick("", ", check this branch")
+HH_UNLISTED_LABEL = "happy hour; times not listed" + _plain.pick("", ", check this branch")
 _FOODISH = re.compile(r"\b(?:bites?|apps?|appetizers?|snacks?|shareables?|small plates?|plates?|sliders?|food|eats|"
                       r"wings?|nachos?|fries|tacos?|dips?|sticks|pretzels?|chips|flatbreads?|pizzas?|quesadillas?|"
                       r"sushi|rolls?|dumplings?|egg rolls?|calamari|shrimp|burgers?|tenders?|pickles?)\b", re.I)
@@ -2368,7 +2369,7 @@ def law_at_branch(d: dict, venue: dict, default_state: str | None = None) -> dic
 
 
 # ------------------------------------------------------------------------------------------- the ask-time join
-UNCERTAIN_LABEL = "Not confirmed on the chain's own page recently; check before you go"
+UNCERTAIN_LABEL = "Not confirmed on the chain's own page recently; check before you go"     # with ATLAS_PLAIN_WORDING=0 only
 
 
 def email_source(o: dict) -> dict | None:
@@ -2500,8 +2501,8 @@ def as_deal(o: dict) -> dict:
         cap = chain_fixes.ceiling_price(o)
         if cap is not None:
             d.update(price=cap, price_basis="ceiling", price_label=f"under ${cap:g}")
-    if uncertain:
-        d["trust_label"] = UNCERTAIN_LABEL
+    if uncertain and not _plain.on():      # plain: search.trust_label names the source and the day it was checked. `uncertain`
+        d["trust_label"] = UNCERTAIN_LABEL  # mostly means our review is pending, not that the page dropped the offer
     news = news_source(o)
     if news:
         # (2026-12-10) an offer known from one reputable report: served as that report says, linked and labelled

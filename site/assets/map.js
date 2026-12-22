@@ -587,6 +587,12 @@ async function start() {
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 });
   });
   $("grab").addEventListener("click", () => setSheet(!$("panel").classList.contains("open")));
+  // on a phone the closed sheet does not show the panel's foot: open it before going to the section
+  document.querySelector('a[href="#for-ai-assistants"]')?.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    setSheet(true);
+    $("for-ai-assistants").scrollIntoView();
+  });
   $("list").addEventListener("click", (e) => { const b = e.target.closest(".item"); if (b) focusVenue(V[+b.dataset.i]); });
   $("list").addEventListener("mouseover", (e) => { const b = e.target.closest(".item"); if (b && map.getSource("deals")) setHoverPin(+b.dataset.i); });
   $("list").addEventListener("mouseleave", () => setHoverPin(null));

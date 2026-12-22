@@ -37,7 +37,7 @@ from pathlib import Path
 
 POLICIES = ("read", "stop", "consented")
 _LOCK = threading.Lock()
-_CACHE: dict = {"path": None, "mtime": None, "data": {}}
+_CACHE: dict = {"path": None, "mtime": None, "data": {}, "good": False}     # good: `data` came from a file read whole
 
 
 def path() -> Path:
@@ -64,34 +64,51 @@ def valid(entry: dict) -> str | None:
 
 
 def load() -> dict[str, dict]:
-    """{squashed brand key: entry} of the usable entries (an unreadable file reads as empty)."""
+    """{squashed brand key: entry} of the usable entries (no file: none). (2026-12-21) A file that cannot be read never
+    clears a stop: the last good entries stand, and with none yet unread() is true and policy() answers `stop`."""
     p = path()
     try:
         mt = p.stat().st_mtime_ns
-    except OSError:
+    except FileNotFoundError:
+        with _LOCK:
+            _CACHE.update(path=str(p), mtime=None, data={}, good=True)
         return {}
+    except OSError:
+        mt = -1
     with _LOCK:
         if _CACHE["path"] == str(p) and _CACHE["mtime"] == mt:
             return _CACHE["data"]
     try:
-        raw = json.loads(p.read_text()).get("brands") or {}
-    except (OSError, ValueError, AttributeError):
-        raw = {}
+        raw = dict(json.loads(p.read_text()).get("brands") or {})
+    except (OSError, ValueError, AttributeError, TypeError):
+        with _LOCK:
+            if _CACHE["path"] != str(p) or not _CACHE["good"]:
+                _CACHE.update(path=str(p), data={}, good=False)
+            _CACHE["mtime"] = None          # read again next time
+            return _CACHE["data"]
     data = {_squash(k): v for k, v in raw.items() if isinstance(v, dict) and valid(v) is None}
     with _LOCK:
-        _CACHE.update(path=str(p), mtime=mt, data=data)
+        _CACHE.update(path=str(p), mtime=mt, data=data, good=True)
     return data
 
 
+def unread() -> bool:
+    """The policy file exists but could not be read, and this process has no good copy of it."""
+    load()
+    return not _CACHE["good"]
+
+
 def policy(brand_key: str | None) -> str:
-    """read | stop | consented for one chain (read when unset)."""
+    """read | stop | consented for one chain (read when unset; stop while the file is unread())."""
     if not brand_key:
         return "read"
+    if unread():
+        return "stop"
     return (load().get(_squash(brand_key)) or {}).get("policy") or "read"
 
 
 def stopped() -> set[str]:
-    """Squashed keys of the chains set to stop."""
+    """Squashed keys of the chains set to stop (known stops only: a damaged file withdraws no chain's deals)."""
     return {k for k, v in load().items() if v.get("policy") == "stop"}
 
 

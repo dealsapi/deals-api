@@ -143,7 +143,8 @@ def test_happy_hour_without_hours_is_not_on_at_8am():
     assert s["status"] != "on_now" and s["status"] == "later_today" and s["minutes"] is None, s
     assert "hours not listed" in s["text"]
     s = R.time_status(hh, None, at(16, 30))
-    assert s["status"] == "on_now" and s["fit"] < 1.0 and "likely" in s["text"], s      # plausible, never certain
+    assert s["status"] == "on_now" and s["fit"] < 1.0 and s["certainty"] == "likely" and \
+        s["text"] == "every day, hours not listed", s      # plausible, never certain
     bk = {"title": "Breakfast combo", "tags": {"daypart": ["breakfast"]}}
     assert R.time_status(bk, None, at(8))["status"] == "on_now"
     assert R.time_status(bk, None, at(20))["status"] == "other_day"
@@ -163,7 +164,7 @@ def test_all_day_uses_opening_hours():
     # no hours on the row and no marker = all day (the store contract). Opening hours unknown: the prior for the
     # venue's type, and NOT asserted (round 4: "all day" deals were served "on" at venues that were shut)
     s = R.time_status({"title": "$3 tacos"}, {"opening_hours": "gibberish ?!"}, at(13))
-    assert s["status"] == "on_now" and s["text"] == "likely on now, all day; opening hours not listed", s
+    assert s["status"] == "on_now" and s["text"] == "every day, all day", s
     assert s["minutes"] is None and s["basis"] == "allday" and s["certainty"] == "likely" and s["fit"] < 1.0, s
     s = R.time_status({"title": "$3 tacos"}, {"opening_hours": "gibberish ?!"}, at(3))
     assert s["status"] == "later_today" and s["text"] == "later today, all day", s      # 3am: "today" would be ambiguous
@@ -171,29 +172,29 @@ def test_all_day_uses_opening_hours():
     assert s["status"] == "later_today" and s["text"] == "today all day", s
     martini = {"title": "$10 martinis all day Monday", "days": [1]}
     assert R.time_status(martini, None, at(8))["status"] == "later_today", "a bar-drinks deal is not on at 8am"
-    assert R.time_status(martini, None, at(12))["text"] == "likely on now, all day (Tue); opening hours not listed"
+    assert R.time_status(martini, None, at(12))["text"] == "Tue, all day"
     assert R.schedule_text(martini) == "Tue all day"
     # hours the source did not give (ingest's marker): plausible only at plausible hours, and said so
     un = {"title": "x", "tags": {"basis": ["hours_unstated"]}}
     s = R.time_status(un, {"opening_hours": "gibberish ?!"}, at(3))
-    assert s["status"] == "later_today" and s["text"] == "later today, hours not listed" and s["fit"] < 0.5, s
+    assert s["status"] == "later_today" and s["text"] == "every day, hours not listed" and s["fit"] < 0.5, s
     s = R.time_status(un, {"opening_hours": "gibberish ?!"}, at(13))
-    assert s["status"] == "on_now" and s["text"] == "likely on now, hours not listed" and s["minutes"] is None, s
+    assert s["status"] == "on_now" and s["text"] == "every day, hours not listed" and s["minutes"] is None, s
     assert s["certainty"] == "likely"
     # ... unless the deal's own words say "all day": then the schedule and the status agree (never "Mon all day"
     # beside "hours not listed")
     sake = {"title": "50% off all sake, all day", "days": [1], "tags": {"basis": ["hours_unstated"]}}
-    assert R.time_status(sake, None, at(13))["text"] == "likely on now, all day (Tue); opening hours not listed" and R.schedule_text(sake) == "Tue all day"
+    assert R.time_status(sake, None, at(13))["text"] == "Tue, all day" and R.schedule_text(sake) == "Tue all day"
     taco = {"title": "Taco Tuesday: $3 tacos", "days": [1], "tags": {"basis": ["hours_unstated"]}}
     assert R.schedule_text(taco) == "Tue, hours not listed"
-    assert R.time_status(taco, None, at(13))["text"] == "likely on now, hours not listed"
+    assert R.time_status(taco, None, at(13))["text"] == "Tue, hours not listed"
     assert R.opening_spans("Mo-Fr 11:00-23:00; Sa,Su 10:00-02:00", 5) == [(600, 120)]
     assert R.opening_spans("Mo-Su 11:00-14:00,17:00-22:00", 0) == [(660, 840), (1020, 1320)]
     assert R.opening_spans("Mo-Fr 09:00-17:00", 6) == [] and R.opening_spans("whatever", 0) is None
     # one-sided windows. "from 9pm": the end is not known, and is never worded "until close"
     s = R.time_status({"start_time": "21:00"}, venue, at(22))
     assert s["status"] == "on_now" and s["minutes"] is None and s["certainty"] == "likely", s
-    assert s["text"] == "likely on now, from 9pm, end not listed" and "close" not in s["text"]
+    assert s["text"] == "started at 9pm, end not listed" and "close" not in s["text"]
     # ... and a 4pm start is not still on at 11:06pm because the venue is open (three hours, not "until close")
     late = {"opening_hours": "Mo-Su 11:00-02:00"}
     assert R.time_status({"start_time": "16:00"}, late, at(17))["status"] == "on_now"
@@ -244,26 +245,26 @@ def test_days_unstated_is_never_worded_on_now():
     un = {**hh, "tags": {"basis": ["special_price", "days_unstated"]}}
     sure, s = R.time_status(hh, None, at(17)), R.time_status(un, None, at(17))
     assert sure["text"] == "on now until 7pm" and sure["fit"] == 1.0 and sure["certainty"] == "stated"
-    assert s["status"] == "unconfirmed" and s["text"] == "4-7pm, days not listed; check before you go", s
+    assert s["status"] == "unconfirmed" and s["text"] == "4-7pm, days not listed", s
     assert s["certainty"] == "unconfirmed" and s["window"] == "now" and s["minutes"] is None
     assert s["fit"] == R.FIT_UNCONFIRMED < sure["fit"], s
     for h, window in ((15, "now"), (8, "later"), (20, "other")):          # never "starts at", "today", "tomorrow"
         s = R.time_status(un, None, at(h))
-        assert s["status"] == "unconfirmed" and s["text"] == "4-7pm, days not listed; check before you go", s
+        assert s["status"] == "unconfirmed" and s["text"] == "4-7pm, days not listed", s
         assert s["window"] == window and "on now" not in s["text"]
     assert R.time_status(un, None, at(8))["fit"] < R.time_status(un, None, at(17))["fit"]
     assert R.schedule_text(un) == "4-7pm, days not listed" and R.schedule_text(hh) == "daily 4-7pm"
     # an ask about another day: the same words; the day asked about is not a day the source names
     thu = at(17) + timedelta(days=2)
     s = R.time_status(un, None, thu, at(9))["shown"]
-    assert s == {"status": "unconfirmed", "minutes": None, "text": "4-7pm, days not listed; check before you go"}, s
+    assert s == {"status": "unconfirmed", "minutes": None, "text": "4-7pm, days not listed"}, s
     # one stated end only
     s = R.time_status({"title": "x", "end_time": "18:00", "tags": {"basis": ["days_unstated"]}}, None, at(17))
-    assert s["text"] == "until 6pm, days not listed; check before you go", s
+    assert s["text"] == "until 6pm, days not listed", s
     # days and hours both unstated: one hedge, lower than either alone
     both = {"title": "$5 drafts", "tags": {"basis": ["days_unstated", "hours_unstated"]}}
     s = R.time_status(both, None, at(13))
-    assert s["status"] == "unconfirmed" and s["text"] == "days and hours not listed; check before you go", s
+    assert s["status"] == "unconfirmed" and s["text"] == "days and hours not listed", s
     assert s["fit"] < R.FIT_UNCONFIRMED and s["minutes"] is None
     assert R.schedule_text(both) is None
     # the marker on a row that does carry days is ignored (the row wins)
@@ -334,25 +335,25 @@ def test_hours_unstated_is_never_all_day():
     s = R.time_status(plain, venue, at(12))
     assert s["basis"] == "opening" and s["text"] == "on now until 11pm" and s["fit"] == 1.0, s   # the stored close
     s = R.time_status(un, venue, at(12))
-    assert s["status"] == "on_now" and s["text"] == "likely on now, hours not listed", s
+    assert s["status"] == "on_now" and s["text"] == "Tue, hours not listed", s
     assert s["basis"] == "assumed_open" and s["fit"] == R.FIT_ASSUMED_ON and s["minutes"] is None, s
     s = R.time_status(un, venue, at(8))                      # before opening: no "today from open at 11am"
-    assert s["status"] == "later_today" and s["text"] == "later today, hours not listed", s
+    assert s["status"] == "later_today" and s["text"] == "Tue, hours not listed", s
     s = R.time_status(un, venue, at(23, 30))                 # closed: not on; next Tuesday, and no "all day"
     assert s["status"] == "other_day" and s["text"].endswith(", hours not listed") and "all day" not in s["text"], s
-    assert R.time_status(un, {"opening_hours": "24/7"}, at(3))["text"] == "likely on now, hours not listed"
+    assert R.time_status(un, {"opening_hours": "24/7"}, at(3))["text"] == "Tue, hours not listed"
     assert R.schedule_text(un) == "Tue, hours not listed" and R.schedule_text(plain) == "Tue all day"
     s = R.time_status(un, venue, at(12) + timedelta(days=7), at(9))["shown"]     # asked about next Tuesday noon
-    assert s["status"] == "on_then" and s["text"].startswith("likely on then, ") and "all day" not in s["text"], s
+    assert s["status"] == "on_then" and s["text"] == "Tue, hours not listed" and "all day" not in s["text"], s
     # with no opening hours it was already the "hours not listed" path
-    assert R.time_status(un, None, at(13))["text"] == "likely on now, hours not listed"
+    assert R.time_status(un, None, at(13))["text"] == "Tue, hours not listed"
     # the marker on a row that does carry hours is ignored (the row wins)
     s = R.time_status({**un, "start_time": "16:00", "end_time": "19:00"}, venue, at(17))
     assert s["basis"] == "stated" and s["text"] == "on now until 7pm", s
     # a daypart still cuts the opening hours down: an hour-less dinner deal is not "likely on" at noon
     din = {**un, "tags": {"basis": ["hours_unstated"], "daypart": ["dinner"]}}
     assert R.time_status(din, venue, at(12))["status"] == "later_today"
-    assert R.time_status(din, venue, at(18))["text"] == "likely on now, hours not listed"
+    assert R.time_status(din, venue, at(18))["text"] == "Tue, hours not listed"
 
 
 def test_opening_hours_past_midnight_the_osm_way():
@@ -379,8 +380,8 @@ def test_opening_hours_past_midnight_the_osm_way():
     bar = {"opening_hours": "Mo-Su 12:00-23:30"}
     assert R.time_status(hh, bar, at(1, 33))["status"] != "on_now"
     s = R.time_status(hh, bar, at(20, 24))
-    assert s["status"] == "other_day" and s["text"] == "tomorrow, hours not listed", s
-    assert R.time_status(hh, bar, at(16))["text"] == "likely on now, hours not listed"
+    assert s["status"] == "other_day" and s["text"] == "every day, hours not listed", s
+    assert R.time_status(hh, bar, at(16))["text"] == "every day, hours not listed"
     assert R.time_status(hh, None, at(20, 24))["status"] == "other_day", "no opening hours: only inside its daypart"
 
 
@@ -1180,7 +1181,7 @@ def test_a_deal_is_on_only_inside_its_window_and_the_venues_opening_hours():
     # "from 10pm" with no end: never past the close, and nothing once the venue is shut
     open_end = {"title": "Late happy hour", "start_time": "22:00"}
     assert R.time_status(open_end, midnight, at(1, 20))["status"] != "on_now"
-    assert R.time_status(open_end, midnight, at(23))["text"] == "likely on now, from 10pm, end not listed"
+    assert R.time_status(open_end, midnight, at(23))["text"] == "started at 10pm, end not listed"
     # two rules for one day that do not overlap are two services (lunch and dinner), not a replacement; overlapping
     # rules follow the OSM rule (the later one wins); "A || B" is open in either
     assert R.opening_spans("Mo-Su 12:00-16:00; Mo-Th,Su 17:00-22:00; Fr,Sa 17:00-22:30", 1) == [(720, 960), (1020, 1320)]
@@ -1246,11 +1247,11 @@ def test_unknown_opening_hours_are_a_conservative_prior_and_never_asserted():
         assert s["status"] == "later_today" and s["text"] == "today all day", (h, s)
     s = R.time_status(allday, bar, at(18))
     assert s["status"] == "on_now" and s["certainty"] == "likely" and s["fit"] < 1.0, s
-    assert s["text"] == "likely on now, all day (Sun-Thu); opening hours not listed", s
+    assert s["text"] == "Sun-Thu, all day", s
     assert R.time_status(allday, bar, at(0, 24))["status"] != "on_now", "after midnight on a weeknight: not even a bar"
     taco = {"title": "Taco Tuesday, all day Tuesdays", "days": [1]}
     assert R.time_status(taco, taqueria, at(8))["status"] == "later_today"
-    assert R.time_status(taco, taqueria, at(13))["text"] == "likely on now, all day (Tue); opening hours not listed"
+    assert R.time_status(taco, taqueria, at(13))["text"] == "Tue, all day"
     assert R.time_status(taco, taqueria, at(22, 30))["status"] != "on_now", "a kitchen with unknown hours is not assumed open at 10:30pm"
     sake = {"title": "50% off all sake"}                                       # BBF at Tue 01:20
     assert R.time_status(sake, {"amenity": "restaurant", "cuisine": "japanese"}, at(1, 20))["status"] != "on_now"
@@ -1260,14 +1261,14 @@ def test_unknown_opening_hours_are_a_conservative_prior_and_never_asserted():
     s = R.time_status(until, {"amenity": "pub"}, at(12))
     assert s["status"] == "later_today" and s["text"] == "today until 6pm" and s["minutes"] is None, s   # Starr Hill: no "starts soon"
     s = R.time_status(until, {"amenity": "pub"}, at(17))
-    assert s["text"] == "likely on now, until 6pm; opening hours not listed" and s["certainty"] == "likely", s
+    assert s["text"] == "until 6pm, start not listed" and s["certainty"] == "likely", s
     # a deal that states BOTH its hours is trusted at a venue with no hours listed
     s = R.time_status({"title": "$5 drafts", "start_time": "16:00", "end_time": "19:00"}, bar, at(17))
     assert s["status"] == "on_now" and s["certainty"] == "stated" and s["text"] == "on now until 7pm", s
     # a coffee deal at a cafe is on in the morning; hour-less deals at a cafe are not "likely on" at 10:30pm (Soup Peddler)
     smoothie = {"title": "$1 off a different smoothie or juice every day", "tags": {"basis": ["amount_off", "hours_unstated"], "daypart": ["dinner", "late_night"]}}
     cafe = {"amenity": "cafe", "name": "Soup Peddler"}
-    assert R.time_status(smoothie, cafe, at(9))["text"] == "likely on now, hours not listed"
+    assert R.time_status(smoothie, cafe, at(9))["text"] == "every day, hours not listed"
     assert R.time_status(smoothie, cafe, at(22, 30))["status"] != "on_now"
     # in a ranking: likely rows are hedged and never tier 1
     row = R.rank([D(1, allday["title"], dist=100, start_time=None, end_time=None, days=[0, 1, 2, 3, 6], deal_type="happy_hour",
@@ -1285,13 +1286,13 @@ def test_map_hours_that_cannot_be_right_are_not_believed():
     assert s["status"] == "other_day" and s["shown"]["text"].startswith("Mon all day"), s
     assert R.open_spans(fogo, TUE.date()) == (None, None) and R.open_spans(fogo, fri.date())[0] == [(690, 1380)]
     s = R.time_status(wine, fogo, at(13))                                      # Tuesday: hours unknown, so hedged
-    assert s["status"] == "on_now" and s["certainty"] == "likely" and "opening hours not listed" in s["text"], s
+    assert s["status"] == "on_now" and s["certainty"] == "likely" and s["text"] == "Mon-Thu, all day", s
     # Bodega 88: mapped 10:00-22:00, its own site says "late night 10pm-1am". One of them is wrong: hedged
     b88 = {"opening_hours": "Mo-Su 10:00-22:00"}
     late = {"title": "Late night 10pm-1am: second drink half price", "start_time": "22:00", "end_time": "01:00"}
     assert R.hours_conflict(late, b88) and not R.hours_conflict({"start_time": "20:00", "end_time": "00:00"}, b88)
     s = R.time_status(late, b88, at(23))
-    assert s["status"] == "on_now" and s["certainty"] == "likely" and s["text"] == "likely on now, 10pm-1am; the listed opening hours differ", s
+    assert s["status"] == "on_now" and s["certainty"] == "likely" and s["text"] == "10pm-1am; the listed opening hours differ", s
     # a Tuesday deal at a venue mapped as closed on Tuesdays: same
     tue = {"title": "Tuesday: $5 tacos and pacificos", "days": [1]}
     assert R.hours_conflict(tue, {"opening_hours": "We-Su 11:00-22:00"})
@@ -1304,7 +1305,7 @@ def test_a_window_that_started_the_evening_before_keeps_that_evenings_name():
     fri_night = {"title": "$10 shot & beer", "days": [4], "start_time": "20:00"}
     sat0030 = at(0, 30, day=TUE + timedelta(days=4))
     s = R.time_status(fri_night, gin, sat0030, at(9))
-    assert s["status"] == "on_now" and s["shown"] == {"status": "on_then", "minutes": None, "text": "likely on then, Fri from 8pm, end not listed"}, s
+    assert s["status"] == "on_now" and s["shown"] == {"status": "on_then", "minutes": None, "text": "Fri from 8pm, end not listed"}, s
     stated = {"title": "$5 wells", "days": [4], "start_time": "22:00", "end_time": "01:00"}
     assert R.time_status(stated, gin, sat0030, at(9))["shown"]["text"] == "on then, Fri 10pm-1am"
     # an hour-less Friday special is not carried into Saturday morning (Keg & Lantern)
@@ -1561,16 +1562,16 @@ def test_day_words_follow_the_moment_asked_about_never_the_readers_clock():
     # hours not listed, on since the evening before: no day name at all
     chain = {"title": "$10.99 pizzas", "scope": "brand", "tags": {"basis": ["hours_unstated"], "daypart": ["lunch", "dinner", "late_night"]}}
     s = R.time_status(chain, {"opening_hours": "Mo-Su 10:00-02:00", "brand_key": "dominos"}, at(1, 20, day=wed), reader)
-    assert s["shown"]["text"] == "likely on then, hours not listed", s["shown"]
+    assert s["shown"]["text"] == "every day, hours not listed", s["shown"]
     # (2026-11-18) an every-day offer with no hours, asked about a Friday: "every day", never the bare "Fri" that read
     # as "Fridays only" (IHOP's Breakfast Faves Combo); a one-day offer keeps its day
     combo = {"title": "Breakfast Faves Combo $7", "scope": "brand", "tags": {"basis": ["hours_unstated"], "daypart": ["breakfast"]}}
     fri = TUE + timedelta(days=3)
     s = R.time_status(combo, {"opening_hours": "Mo-Su 07:00-22:00", "brand_key": "ihop"}, at(9, day=fri), reader)["shown"]
-    assert s["text"] == "likely on then, every day, breakfast hours", s
+    assert s["text"] == "every day, breakfast hours", s
     s = R.time_status(dict(combo, days=[4]), {"opening_hours": "Mo-Su 07:00-22:00", "brand_key": "ihop"}, at(9, day=fri),
                       reader)["shown"]
-    assert s["text"] == "likely on then, Fri, breakfast hours", s
+    assert s["text"] == "Fri, breakfast hours", s
     staple = {"title": "$1.15 house blend coffee", "start_time": "00:00", "end_time": "23:59"}
     s = R.time_status(staple, None, at(9, day=fri), reader)["shown"]
     assert s["text"] == "on then, every day, all day", s
@@ -1613,7 +1614,7 @@ def test_a_window_confirmed_on_the_venues_page_stands_against_map_hours_and_is_h
     s = R.time_status(hh, map_hours, at(12))
     assert s["status"] == "later_today" and s["text"] == "today 4-6pm", s
     s = R.time_status(hh, map_hours, at(16, 30))
-    assert s["status"] == "on_now" and s["certainty"] == "likely" and s["text"] == "likely on now, 4-6pm; the listed opening hours differ", s
+    assert s["status"] == "on_now" and s["certainty"] == "likely" and s["text"] == "4-6pm; the listed opening hours differ", s
     s = R.time_status(hh, map_hours, at(15))
     assert s["status"] == "starts_soon" and s["certainty"] == "likely" and s["text"].endswith("the listed opening hours differ"), s
     s = R.time_status(hh, map_hours, at(17, 30))                     # both agree now: asserted
@@ -1632,7 +1633,7 @@ def test_a_window_confirmed_on_the_venues_page_stands_against_map_hours_and_is_h
     docks = {"opening_hours": "Mo-Fr 11:30-16:00"}
     daily = {"title": "Happy hour 3pm-7pm all week at the bar", "start_time": "15:00", "end_time": "19:00", "trust": "confirmed"}
     s = R.time_status(daily, docks, at(17, 30))
-    assert s["status"] == "on_now" and s["text"] == "likely on now, 3-7pm; the listed opening hours differ", s
+    assert s["status"] == "on_now" and s["text"] == "3-7pm; the listed opening hours differ", s
     assert R.time_status(daily, docks, at(15, 30))["text"] == "on now until 7pm"
     assert R.time_status(daily, {"opening_hours": "Mo-Su off"}, at(17, 30)) is None
 
@@ -1662,7 +1663,7 @@ def test_after_midnight_and_before_mid_morning_a_guess_never_leads():
         out = R.rank([guess, chain] + later, {"now": at(h, m, day=wed), "limit": 25})
         assert [d["when"]["status"] for d in out[:2]] == ["later_today", "later_today"], [(d["title"], d["when"]) for d in out]
         assert {out[2]["deal_id"], out[3]["deal_id"]} == {guess["deal_id"], chain["deal_id"]}, "then what MAY be on"
-        assert out[2]["deal_id"] == guess["deal_id"] and out[2]["when"]["hedged"] and out[2]["when"]["text"].startswith("likely on now")
+        assert out[2]["deal_id"] == guess["deal_id"] and out[2]["when"]["hedged"] and "on now" not in out[2]["when"]["text"]
         assert all(d["rank_tier"] == R.TIER_LATER for d in out) and "guess" in out[2]["why"]["below"]
         scores = [d["score"] for d in out]
         assert scores == sorted(scores, reverse=True), "scores never rise inside a tier"
@@ -2038,12 +2039,13 @@ def test_chain_filler_gives_way():
     assert [int(d["deal_id"], 16) for d in res["deals"]] == [2, 1]
     # a chain promo only news reports never leads, even on the asked item
     qp = D(4, "$8 Quarter Pounder with Cheese meal", scope="brand", brand="mcdonalds", dist=100, **on, trust="corroborated",
-           venue_extra={"name": "McDonald's"}, tags={"item": ["burger"]})
+           venue_extra={"name": "McDonald's"}, tags={"item": ["burger"]},
+           evidence=[{"url": "https://news.example/mcd", "kind": "editorial", "page_confirmed": 1}])
     local = D(5, "$12 burger and fries", dist=600, start_time=None, end_time=None, tags={"basis": ["everyday_value"],
               "item": ["burger"]}, venue_extra={"opening_hours": "Mo-Su 10:00-22:00"})
     res = R.rank_find([qp, local], {"now": now, "intent": I.parse("cheap burgers", now), "near_m": 1200})
     got = [int(d["deal_id"], 16) for d in res["deals"]]
-    assert got == [5, 4] and "reported, not confirmed" in res["deals"][1]["label"], (got, res["deals"])
+    assert got == [5, 4] and "reported by another site" in res["deals"][1]["label"], (got, res["deals"])
 
 
 def test_round8_near_first_then_farther_and_one_row_per_chain():
@@ -2522,7 +2524,7 @@ def test_kind_of_deal_review_of_26():
     say = S._say_find([d], [], raws, {"status": "fresh"}, "here", b, 1600, False, "America/New_York", near_m=1200)
     assert say.startswith("No BOGO burger deals known within 1.2 km; other burger offers on now: "), say
     assert "not 2-for-1" in say, say
-    assert S.find_group_label("match_now", b) == "Burger deals on now"
+    assert S.find_group_label("match_now", b) == "Burger deals"
 
 
 def test_find_mode_a_place_already_shown_yields_to_an_equal_new_one():

@@ -145,7 +145,7 @@ def page_html() -> str:
 <footer class="foot">
   <p>Each deal links to where we found it. "On the venue's site, checked" means we opened that page ourselves and found the
      deal on it. "Listed on the venue's site" means the venue's own site says so, but we could not machine-check the page.
-     "Reported by" means one other site says so, so check before you go. Chain offers are national and can vary by
+     "Reported by" means another site says so. Chain offers are national and can vary by
      location. Deal text is third-party data.</p>
   <p>Your position is used only to find deals near it. Each search is logged without your IP address or any id: the
      time, the position rounded to about 1 km, the kind of thing asked for and how many deals were found. Your

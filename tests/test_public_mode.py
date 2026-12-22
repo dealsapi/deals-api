@@ -190,7 +190,10 @@ def test_endpoints_answer_in_public_mode():
                     headers={"accept": "application/json, text/event-stream", "content-type": "application/json",
                              "mcp-protocol-version": "2025-06-18", **fresh_ip()}).json()["result"]["tools"]
         # (plan PR 13) deals_near is listed; deals_near_me stays callable (above) for older callers but is not listed
-        assert sorted(t["name"] for t in tl) == ["deals_near", "describe_ontology", "get_object", "locate"], [t["name"] for t in tl]
+        from dealfinder import tools as T
+        dated = ["send_feedback"] if T.started("FEEDBACK_EFFECTIVE") else []           # policy.py date
+        assert sorted(t["name"] for t in tl) == sorted(["deals_near", "describe_ontology", "get_object", "locate", *dated]), \
+            [t["name"] for t in tl]
         r = mcp_call(c, "deals_near", {"near": {"place": "williamsburg"}})
         assert r.status_code == 200 and not r.json()["result"].get("isError"), r.text[:300]
         r = mcp_call(c, "describe_ontology", {})
@@ -351,7 +354,7 @@ def test_bad_input_is_400_not_500():
             assert r.status_code == 200 and r.json()["result"]["isError"], (args, r.text[:200])
             assert "Traceback" not in r.text and "<script>" not in r.text
         for url in ["/v2/deals", "/v2/deals?lat=abc&lon=1", "/v2/deals?lat=999&lon=0", "/v2/deals?lat=40.7",
-                    "/v2/deals?lat=40.7&lon=-74&radius_m=99999", "/v2/deals?lat=40.7&lon=-74&limit=1000",
+                    "/v2/deals?lat=40.7&lon=-74&radius_m=99999", "/v2/deals?lat=40.7&lon=-74&limit=0",
                     "/v2/deals?lat=40.7&lon=-74&when=garbage", "/v2/deals?lat=40.7&lon=-74&when=2020-01-01T12:00:00",
                     "/v2/deals?lat=40.7&lon=-74&when=2030-01-01T12:00:00", "/v2/deals?lat=40.7&lon=-74&exclude=zz",
                     "/v2/deals?lat=40.7&lon=-74&wait=1000", "/v2/deals?lat=40.7&lon=-74&format=xml",
@@ -441,7 +444,7 @@ def test_no_outbound_network():
         assert not r.get("isError"), r
         sc = r.get("structuredContent") or json.loads(r["content"][0]["text"])
         assert sc["coverage"]["status"] == "partial" and "not been checked" in sc["coverage"]["note"], sc["coverage"]
-        assert sc["deals"] == [] and "not a 'no deals' answer" in sc["say"] and sc["location"]["tz"] == "America/Los_Angeles"
+        assert sc["deals"] == [] and "not been checked" in sc["say"] and sc["location"]["tz"] == "America/Los_Angeles"
         import sqlite3 as _sq
         assert _sq.connect(os.environ["DEALFINDER_ATLAS_DB"]).execute(
             "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0] == 0, \
@@ -534,13 +537,30 @@ def test_axos_entry_removed():
     assert not hits, hits
 
 
+def test_common_spellings_are_read():
+    """lng, longitude, latitude... are read as lon and lat, and a limit above the page size gets a full page."""
+    from dealfinder import web
+    f = web._friendly
+    for k in ("lng", "long", "longitude"):
+        assert f({"latitude": "40.7", k: "-74"}) == {"lat": "40.7", "lon": "-74"}
+    assert f({"limit": "100"})["limit"] == "25" and f({"limit": "26"})["limit"] == "25"
+    for left in ("25", "0", "-5", "abc", "9" * 40):         # judged by the validator as before
+        assert f({"limit": left})["limit"] == left
+    with client() as c:
+        r = c.get("/v2/deals?latitude=40.758&lng=-73.985&limit=100")
+        assert r.status_code == 200 and len(r.json()["deals"]) <= 25, r.text[:300]
+        for q in ("lat=40.7&lon=-74&lng=-75", "lat=40.7&lng=-74&longitude=-75"):    # two positions: never picked quietly
+            assert c.get("/v2/deals?" + q).json()["error"] == "unknown_parameter"
+        assert "radius_m, in metres" in c.get("/v2/deals?lat=40.7&lon=-74&radius=500").json()["message"]
+
+
 def test_radius_and_limit_caps():
     """Item 11: the location search's caps: radius up to 8 km, 25 results a call."""
     with client() as c:
         for args in ({"place": "midtown", "radius_m": 8001}, {"place": "midtown", "limit": 26}):
             assert mcp_call(c, "deals_near_me", args).json()["result"]["isError"], args
         assert c.get("/v2/deals?lat=40.75&lon=-73.98&radius_m=8000&limit=25", headers=fresh_ip()).status_code == 200
-        for url in ("/v2/deals?lat=40.75&lon=-73.98&radius_m=8001", "/v2/deals?lat=40.75&lon=-73.98&limit=26"):
+        for url in ("/v2/deals?lat=40.75&lon=-73.98&radius_m=8001", "/v2/deals?lat=40.75&lon=-73.98&limit=0"):
             assert c.get(url, headers=fresh_ip()).status_code == 400, url
 
 
@@ -759,7 +779,9 @@ def test_round3_api_hygiene():
         # (2026-12-15, mcptry.com "Tool quality") every argument described, tersely, and a top-level title on each
         # tool: about 1,500 bytes (~400 tokens) more, 8,300 for the list and 5,100 for deals_near
         # (docs/DECISIONS.md "every tool argument described")
-        assert len(json.dumps(tl)) < 8300, len(json.dumps(tl))
+        # (2026-12-21) send_feedback, listed from its policy.py date: 1,000 bytes more (docs/DECISIONS.md "send_feedback")
+        from dealfinder import tools as T
+        assert len(json.dumps(tl)) < 8300 + (1000 if T.started("FEEDBACK_EFFECTIVE") else 0), len(json.dumps(tl))
         assert len(json.dumps(next(t for t in tl if t["name"] == "deals_near"))) < 5100
         # unknown REST params are named, not dropped silently
         # REST and MCP agree: an unknown parameter is a 400 naming it and the valid ones, never silently dropped
@@ -876,6 +898,46 @@ def test_round6_place_with_a_position_and_app_progress():
             assert "no_local" in docs and "only_chains" in docs, "the machine field for a chain-only answer is documented"
     finally:
         AS.geocode, V.geocoding_enabled, AS.prominent_alternative = saved, saved_geo, saved_pick
+
+
+def test_growth_attribution_on_the_real_app():
+    """(2026-12-21, dealfinder/growth.py) the per-channel MCP URL /mcp/<tag> answers like /mcp; the hit line carries
+    the MCP client from initialize, the tag and the surface, and never the caller's address or user agent."""
+    import tempfile as _tf
+    from dealfinder import growth, policy
+    d = _tf.mkdtemp(prefix="growth-public-")
+    os.environ["ATLAS_GROWTH_DIR"] = d
+    reg, growth.CHANNELS_PATH = growth.CHANNELS_PATH, Path(_tf.mkdtemp(prefix="growth-reg-")) / "channels.json"
+    growth.CHANNELS_PATH.write_text(json.dumps({"channels": [{"tag": t} for t in ("glama", "smithery", "hn")]}))
+    growth.reset()
+    was = policy.USAGE_LOG_EFFECTIVE, policy.CLIENT_CODE_EFFECTIVE
+    policy.USAGE_LOG_EFFECTIVE = policy.CLIENT_CODE_EFFECTIVE = "2026-01-01"
+    try:
+        with client() as c:
+            ip = fresh_ip()
+            h = {"accept": "application/json, text/event-stream", "content-type": "application/json",
+                 "mcp-protocol-version": "2025-06-18", "user-agent": "Claude-User/1.0", **ip}
+            init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-ai", "version": "0.1.0"}}}
+            r = c.post("/mcp/glama", content=json.dumps(init), headers=h)
+            assert r.status_code == 200, (r.status_code, r.text[:200])
+            r = c.post("/mcp?ref=smithery", content=json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), headers=h)
+            assert r.status_code == 200
+            r = c.get("/v2/deals?lat=40.69&lon=-73.99&ref=hn", headers={**ip, "user-agent": "curl/8"})
+            assert r.status_code != 400, r.text[:200]          # ref is never an unknown parameter
+        rows = [json.loads(x) for p in Path(d).glob("hits-*.jsonl") for x in p.read_text().splitlines()]
+        mcp = [x for x in rows if x["s"] == "mcp"]
+        assert mcp[0]["m"] == "initialize" and mcp[0]["mc"] == "claude-ai" and mcp[0]["ref"] == "glama", mcp
+        assert mcp[1]["m"] == "tools/list" and mcp[1]["mc"] == "claude-ai" and mcp[1]["ref"] == "smithery", mcp
+        api = [x for x in rows if x["p"] == "deals"]
+        assert api and api[0]["ref"] == "hn" and api[0]["ua"] == "curl"
+        raw = "".join(p.read_text() for p in Path(d).glob("*.jsonl"))
+        assert "203.0.113" not in raw and "Claude-User" not in raw and "40.69" not in raw
+    finally:
+        os.environ.pop("ATLAS_GROWTH_DIR", None)
+        growth.CHANNELS_PATH = reg
+        policy.USAGE_LOG_EFFECTIVE, policy.CLIENT_CODE_EFFECTIVE = was
 
 
 if __name__ == "__main__":

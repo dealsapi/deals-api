@@ -9,6 +9,7 @@ opt-out file in a temp dir; data/atlas.db and the machine's shared files are nev
 import _nomodel  # noqa: F401  first: no test reaches a model (tests/atlas/_nomodel.py)
 import asyncio
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -234,6 +235,35 @@ def test_opt_out_file_is_read_before_every_fetch():
     r = get("https://www.quiet.test/specials")[0]
     assert r.error == f"blocked: {cr.OPT_OUT_WHY}" and not ASKED, (r.error, ASKED)
     assert lf.blocked("https://sub.quiet.test/") == cr.OPT_OUT_WHY and lf.blocked("https://notquiet.test/") is None
+
+
+def test_a_failed_read_never_clears_an_opt_out():
+    """(2026-12-21) one locked read gave an empty list, and the empty list was kept."""
+    reset()
+    keep, retry = dict(cr._OPT), cr.OPT_RETRY_S
+    real = cr._db
+
+    class Broken:
+        def __enter__(self):
+            raise sqlite3.OperationalError("database is locked")
+
+        def __exit__(self, *a):
+            return False
+    try:
+        cr.OPT_RETRY_S = 0.0
+        assert cr.record_opt_out("asked-us.test", "mail")
+        assert cr.opted_out("www.asked-us.test") and not cr.opted_out("other.test") and not cr.opt_out_unread()
+        cr._db = Broken
+        os.utime(os.environ["ATLAS_CRAWL_LOG"], (1, 1))              # the log changed: it is read again, and fails
+        assert cr.opted_out("asked-us.test") and lf.blocked("https://asked-us.test/") == cr.OPT_OUT_WHY
+        assert lf.blocked("https://other.test/menu") is None         # the last good list still answers for the others
+        cr._OPT.update(sig=None, hosts=frozenset(), good=None, failed=0.0)    # a new process that never read it
+        assert cr.opt_out_unread() and lf.blocked("https://other.test/menu") == cr.OPT_OUT_UNREAD_WHY
+        cr._db = real                                                # readable again: no restart needed
+        assert lf.blocked("https://other.test/menu") is None and cr.opted_out("asked-us.test")
+    finally:
+        cr._db, cr.OPT_RETRY_S = real, retry
+        cr._OPT.update({**keep, "sig": None, "failed": 0.0})
 
 
 def test_meta_properties_are_never_fetched_anywhere():

@@ -276,7 +276,7 @@ def test_served_rows_active_and_uncertain_labelled():
                                      "sources": [{"url": URL, "quote": "Taco Tuesday is back"}]}], {URL: PAGE}, "press")
     rows = {d["title"]: d for d in C.served(con, ["examplechain"])}
     assert rows["$6 Meal Deal"]["trust"] == "confirmed" and "trust_label" not in rows["$6 Meal Deal"], rows
-    assert rows["$4 Taco Tuesday"]["trust"] == "reported" and rows["$4 Taco Tuesday"]["trust_label"] == C.UNCERTAIN_LABEL
+    assert rows["$4 Taco Tuesday"]["trust"] == "reported" and "trust_label" not in rows["$4 Taco Tuesday"]     # search.trust_label words it
     assert C.served(con, ["otherchain"]) == []
 
 
@@ -1162,10 +1162,10 @@ def test_review52_a_happy_hour_with_no_days_is_not_every_day():
     assert C.hh_days_unstated(tgi), "a slogan is no schedule"
     assert not C.hh_days_unstated({**wob, "title": "$5 burgers", "offer_kind": "standing"})
     from dealfinder.atlas import search as S
-    assert S.hh_when_text({"hh_alt": C.HH_VARY_LABEL}) == "days and times vary by location; check this branch"
+    assert S.hh_when_text({"hh_alt": C.HH_VARY_LABEL}) == "days and times vary by location"
     assert S.hh_when_text({"hh_alt": C.HH_UNLISTED_LABEL, "days": [0, 1, 2, 3, 4]}) == \
-        "Mon-Fri; times not listed; check this branch"
-    assert S.hh_when_text({"hh_alt": C.HH_VARY_LABEL, "days": [0, 3, 6]}) == "Mon, Thu, Sun; times vary by location; check this branch"
+        "Mon-Fri; times not listed"
+    assert S.hh_when_text({"hh_alt": C.HH_VARY_LABEL, "days": [0, 3, 6]}) == "Mon, Thu, Sun; times vary by location"
 
 
 def test_panel53_words_only_in_the_pages_script_data_do_not_confirm():

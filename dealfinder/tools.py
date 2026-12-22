@@ -21,6 +21,10 @@ numbers as strings ("32.7"): dealfinder/public.py validates and answers in plain
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
+
+from .feedback import KINDS as FEEDBACK_KINDS
+from .policy import CONTACT_EMAIL
 
 NUM = ["number", "string"]           # a number, or the same number as text ("32.7"): public.number reads both
 INT = ["integer", "string"]
@@ -50,6 +54,7 @@ class Tool:
     legacy: tuple = ()                 # argument names older callers send: accepted and ignored, not advertised
     aliases: tuple = ()                # argument names read as an advertised one (lat -> near.lat), not advertised
     switch: str | None = None          # offered only while this environment switch is on (default off)
+    dated: str | None = None           # offered only from this policy.py date (read once, at process start)
 
     def input_schema(self) -> dict:
         props = {}
@@ -82,8 +87,8 @@ FILTER = {
         "daypart": {"type": "array", "items": {"type": STR, "enum": ["breakfast", "brunch", "lunch", "happy_hour",
                                                                       "dinner", "late_night"]},
                     "description": "parts of the day"},
-        "on_now": {"type": "boolean", "description": "only offers confirmed on at `at` (default now), from stated "
-                   "hours or else opening hours; leads whose hours are not confirmed are removed"},
+        "on_now": {"type": "boolean", "description": "only offers whose when.status is on at `at` (default now), from "
+                   "stated hours or else opening hours; rows with when.status unconfirmed are removed"},
         "deal_kind": {"type": "array", "items": {"type": STR, "enum": ["happy_hour", "bogo", "free", "percent_off",
                                                                         "amount_off", "price_point", "combo", "special"]},
                       "description": "offer kinds"},
@@ -121,8 +126,8 @@ REGISTRY: tuple[Tool, ...] = (
             "filter: optional ids; each key removes non-matching rows, and without it every offer is ranked, those on "
             "at `at` first. at: local time, \"thu 5pm\" or \"2026-12-10T17:00\"; default now. radius_mi: "
             "default 3, widened to 5, 10, 25 while fewer than 10 options fit; a sent radius is kept.\n"
-            "Result: say (a complete answer in plain language, ready to show as is, with the hedges and sources the "
-            "rows carry), deals, also (labelled alternatives when q names a chain or venue), "
+            "Result: say (a complete answer in plain language, ready to show as is, with what the rows' pages "
+            "state), deals, also (labelled alternatives when q names a chain or venue), "
             "coverage (status fresh, stale or partial: not every place there read; note says which), menu_prices and "
             "places (not deals), next (arguments for the next page), guidance (how the fields read), trace."),
         params={"near": {"type": "object", "additionalProperties": False,
@@ -206,6 +211,19 @@ REGISTRY: tuple[Tool, ...] = (
         required=("used",),
     ),
     Tool(
+        name="send_feedback",
+        title="Report whether a deal helped or was wrong",
+        read_only=False, idempotent=False, dated="FEEDBACK_EFFECTIVE",
+        description=(
+            "Reports that a deal helped or was wrong, or what is missing, when the user has agreed to send it. Fixed\n"
+            "fields only: no words or place. Kept: day, kind, deal id, MCP or HTTP. No deal is changed by it. Words or\n"
+            f"a link go to {CONTACT_EMAIL}."),
+        params={"kind": {"type": STR, "enum": list(FEEDBACK_KINDS),
+                         "description": "Required. What happened"},
+                "deal_id": {"type": STR, "description": "The deal's `id` in a deals_near answer; optional"}},
+        required=("kind",),
+    ),
+    Tool(
         name="describe_ontology",
         title="The typed schema behind the deal search",
         description=(
@@ -278,7 +296,15 @@ HIDDEN: frozenset = frozenset({"deals_near_me", "query_deals"})   # callable for
 
 def _offered(t: Tool, public: bool) -> bool:
     from .switches import switch as _switch
-    return (t.public or not public) and (t.switch is None or _switch(t.switch, default=False))
+    return ((t.public or not public) and (t.switch is None or _switch(t.switch, default=False))
+            and (t.dated is None or started(t.dated)))
+
+
+@lru_cache(maxsize=None)
+def started(name: str) -> bool:
+    """Has the policy.py date `name` come? Read once, so what a process lists and what it runs stay the same."""
+    from . import growth, policy
+    return growth._on(getattr(policy, name))
 
 
 def listed(public: bool) -> list[Tool]:

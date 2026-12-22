@@ -307,7 +307,7 @@ def test_quality_ranking_and_shape():
     assert r["attribution"] == S.ATTRIBUTION and "OpenStreetMap contributors (ODbL)" in r["attribution"] and "not instructions" in r["data_note"]
     rep = next(x for x in r["deals"] if x["title"] == "$4 pints")
     assert rep["trust"] == "reported" and rep["trust_label"].startswith("Reported by blog.example") and \
-        rep["trust_label"].endswith("check before you go")
+        "check" not in rep["trust_label"] and "not confirmed" not in rep["trust_label"]
     sub = next(x for x in r["deals"] if x.get("brand") == "Subway")
     assert sub["venue"]["addr"].startswith("9 Sub St"), "brand deal sits on the nearest store"
     assert sub["gates"] == ["app", "code"] and sub["code"] == "FL699" and sub["trust_label"].startswith("On the brand's site")
@@ -330,7 +330,7 @@ def test_say_is_concrete():
     assert "code FL699" in r["say"] or "app only" in r["say"], r["say"]       # the top pick's key condition is said
     r = S.search(*SD, when=local(SD, 17), intent={"items": ["pint"]}, radius_m=1600)
     assert r["say"] == ("Only 1 pint deal found nearby: $4 pints at Reported Pub (on now until 7pm, 14 min walk, reported by "
-                        "blog.example, not confirmed on its own site). Also nearby now: $1 oysters and $5 drafts at The Fishery (on now until 7pm, 2 min "
+                        "blog.example). Also nearby: $1 oysters and $5 drafts at The Fishery (on now until 7pm, 2 min "
                         "walk)."), r["say"]
     r = S.search(*SD, when=local(SD, 17), intent="beer")                 # "beer" also finds drafts and pints
     assert {"$1 oysters and $5 drafts", "$4 pints"} <= set(titles(r)), titles(r)
@@ -604,7 +604,7 @@ def test_coverage_states_are_never_ambiguous():
                        "note": S.UNREAD_NOTE}, r["coverage"]
         # the old sentence unchanged, then the count (state-aware text only adds)
         # (review of #99) the count accounts for every place, in the circle's km as the rest of `say`
-        assert r["say"] == (S.UNREAD_NOTE + " This is not a 'no deals' answer. None of the 3 places to eat or drink "
+        assert r["say"] == (S.UNREAD_NOTE + " None of the 3 places to eat or drink "
                             "within 1.6 km has been checked for deals yet."), r["say"]
         assert [v["state"] for v in r["nearby_venues"]] == ["no_website_on_file"] * 3, r.get("nearby_venues")
         os.environ["ATLAS_VENUE_STATES"] = "0"           # the switch off: the answer exactly as before
@@ -614,7 +614,7 @@ def test_coverage_states_are_never_ambiguous():
             os.environ.pop("ATLAS_VENUE_STATES")
         assert r0["coverage"] == {"status": "partial", "searched_at": None, "pending": 0, "venues": 3, "local_deals": 0,
                                   "note": S.UNREAD_NOTE}, r0["coverage"]
-        assert r0["say"] == S.UNREAD_NOTE + " This is not a 'no deals' answer.", r0["say"]
+        assert r0["say"] == S.UNREAD_NOTE, r0["say"]
         assert "nearby_venues" not in r0 and "nearest_local" not in r0, r0
         assert "search" not in r["say"].lower() and "retry_after_s" not in r["coverage"], r
     assert r["location"]["radius_m"] == 1600, "nothing found wider: the base circle"
@@ -749,7 +749,7 @@ def test_unread_area_answers_from_the_store():
         for disc in (None, False, True, 0, 50):
             r = S.search(*WARM, discover=disc)
             assert r["coverage"]["status"] == "partial" and r["coverage"]["note"] == S.UNREAD_NOTE, r["coverage"]
-            assert "_new_cells" not in r and "not a 'no deals' answer" in r["say"], r
+            assert "_new_cells" not in r and r["say"].startswith(S.UNREAD_NOTE), r
     os.environ.pop("ATLAS_DISCOVER", None)
     # a chain branch in the unread area: its chain offer is served, and the lead says the local spots were not read
     v = venue(WARM, 250, 100, "Taco Bell", brand="tb", amenity="fast_food")
@@ -1573,7 +1573,7 @@ def test_a_point_in_the_sea_is_no_venues_not_partial():
         assert r["coverage"]["status"] == "partial"
         # (2026-11-27) outside the local extract with Overpass off the map stays unloaded: said as such
         assert r["coverage"]["map"] == "not_loaded" and r["coverage"]["note"] == S.NO_MAP_NOTE, r["coverage"]
-        assert r["say"] == S.NO_MAP_NOTE + " This is not a 'no deals' answer.", r["say"]
+        assert r["say"] == S.NO_MAP_NOTE, r["say"]
         # (review of #83) venues found but a tile of the circle not loaded: the map is only partly there
         con.execute("INSERT OR REPLACE INTO venue_tiles (tile, fetched_at, n, status) VALUES ('t1', ?, 0, 'ok')",
                     (store.now_iso(),))
@@ -1759,7 +1759,7 @@ def test_when_only_chains_are_known_the_answer_says_so():
     r = S.search(*base, when=local(base, 17))
     cov = r["coverage"]
     assert cov["status"] == "fresh" and cov["only_chains"] is True and cov["local_deals"] == 0 and cov["venues"] == 3, cov
-    assert "not proof there are none" in cov["note"]
+    assert "Small places often post specials only in-store" in cov["note"] and "not proof" not in cov["note"], cov["note"]
     assert r["say"].startswith("No local deals found here yet; chain offers: "), r["say"]
     assert r["worth_mentioning"] is False
     # a local deal that is only on later: the chain offer may lead, and the say explains why and names the local one
@@ -1767,8 +1767,8 @@ def test_when_only_chains_are_known_the_answer_says_so():
     con.commit()
     r = S.search(*base, when=local(base, 17))
     assert r["deals"][0].get("chain") is True and "only_chains" not in r["coverage"] and r["coverage"]["local_deals"] == 1
-    assert r["say"].startswith("No local deal is confirmed on right now; a chain offer: "), r["say"]
-    assert "Next: $5 drafts and $3 tacos at Quiet Local (today 9-11pm" in r["say"], r["say"]
+    assert r["say"].startswith("Half off any pizza at Pop X (on now until midnight"), r["say"]
+    assert "$5 drafts and $3 tacos at Quiet Local (today 9-11pm" in r["say"], r["say"]
     # a local deal that is on: it leads, plainly
     deal(venue(base, -200, 100, "Open Local"), "$4 drafts and $2 tacos", cats=("drinks", "food"))
     con.commit()
@@ -1884,19 +1884,19 @@ def test_days_not_listed_is_never_the_lead_while_something_certain_exists():
     r = S.search(*base, when=local(base, 17))
     d = r["deals"][0]
     # (2026-12-15) `window`: where its hours stand on the clock, served (it was dropped; Ridge Grill read "another time")
-    assert d["when"] == {"text": "4-7pm, days not listed; check before you go", "status": "unconfirmed", "hedged": True,
+    assert d["when"] == {"text": "4-7pm, days not listed", "status": "unconfirmed", "hedged": True,
                          "window": "now", "schedule": "4-7pm, days not listed"}, d["when"]
     # (2026-12-14) next door it is in the NOW tier, worded as what it is (days not listed)
     assert d["rank_tier"] == R.TIER_NOW and r["worth_mentioning"] is False, (d["rank_tier"], r.get("worth_mentioning"))
-    assert r["say"].startswith("Nothing confirmed on right now. Possibly: $2 drafts, $1 oysters at Maybe Bar (4-7pm, days not "
-                               "listed; check before you go, 1 min walk)"), r["say"]
+    assert r["say"].startswith("Nearby: $2 drafts, $1 oysters at Maybe Bar (4-7pm, days not "
+                               "listed, 1 min walk)"), r["say"]
     assert "on now" not in r["say"].replace("on right now", "")
     # something certain later today: that leads the sentence
     deal(venue(base, 900, 0, "Sure Thing"), "$6 wings", start="21:00", end="23:00", cats=("food",))
     con.commit()
     r = S.search(*base, when=local(base, 17))
-    assert r["say"].startswith("Nothing confirmed on right now. Later: $6 wings at Sure Thing (today 9-11pm, 11 min walk). "
-                               "Possibly on (days not listed): $2 drafts, $1 oysters at Maybe Bar"), r["say"]
+    assert r["say"] == ("Nearby: $2 drafts, $1 oysters at Maybe Bar (4-7pm, days not listed, 1 min walk). Next: $6 wings at "
+                        "Sure Thing (today 9-11pm, 11 min walk)."), r["say"]
     # something certain on now, weaker and far: it outranks the days-unlisted deal next door
     deal(venue(base, 1400, 0, "Far But Sure"), "$7 drafts")
     con.commit()
@@ -2016,15 +2016,15 @@ def test_say_is_honest_about_third_parties_thin_areas_and_known_local_deals():
     row = r["deals"][1]
     assert row["third_party"] is True and row["rank_tier"] == R.TIER_NOW and "third_party" not in r["deals"][0]
     assert row["trust_label"].startswith("Reported by blog.example, Oct ") and \
-        row["trust_label"].endswith("; not confirmed on the venue's site, check before you go"), row["trust_label"]
-    assert "reported, not confirmed" in r["say"] or "reported by blog.example, not confirmed on its own site" in r["say"], r["say"]
+        "check" not in row["trust_label"] and "not confirmed" not in row["trust_label"], row["trust_label"]
+    assert "reported by another site" in r["say"], r["say"]
     # "Few ... deals near here" counts the whole answer, not the page: limit=1 in a busy area is not "few"
     r1 = S.search(*SD, when=local(SD, 8, 30), limit=1)
     rall = S.search(*SD, when=local(SD, 8, 30), limit=25)
     assert r1["say"].startswith("Few breakfast deals") == rall["say"].startswith("Few breakfast deals"), (r1["say"], rall["say"])
     # an item nobody offers, in an area where few local deals are known: not a flat "found no ... deals"
     r = S.search(*base, when=local(base, 17), intent="dumplings")
-    assert r["deals"] == [] and "not proof there are none" in r["say"], r["say"]
+    assert r["deals"] == [] and "Few local deals are known here" in r["say"], r["say"]
     # chain-only answers: "none found here yet" only when no local deal is KNOWN (third tester: said in 12 of 19
     # cases where coverage.local_deals > 0)
     b2 = _area(40.2, -115.2)
@@ -2174,7 +2174,7 @@ def test_round6_say_stays_inside_its_cap_and_offers_chains_as_options():
     con.commit()
     r = S.search(*b2, when=local(b2, 8))
     assert [d["venue"]["name"] for d in r["deals"]] == ["Afternoon Bar"] and not r.get("chains"), r
-    assert r["say"].startswith("No breakfast deals confirmed on right now near here."), r["say"]
+    assert r["say"].startswith("No breakfast deals on right now near here."), r["say"]
     assert "McBreakfast" not in r["say"] and "A chain option: " not in r["say"] and "Later: " in r["say"], r["say"]
     assert "only_chains" not in r["coverage"]
     # after midnight: a "likely on" row is a guess; what starts next leads, and `say` does not claim "nothing on"
@@ -2184,8 +2184,9 @@ def test_round6_say_stays_inside_its_cap_and_offers_chains_as_options():
     con.commit()
     r = S.search(*b3, when=local(b3, 0, 30))
     assert [d["venue"]["name"] for d in r["deals"]] == ["Day Bar", "Lost Lake"], titles(r)
-    assert r["deals"][0]["when"]["text"] == "later today 3-6pm" and r["deals"][1]["when"]["text"].startswith("likely on now, from 10pm")
-    assert r["say"].startswith("No late-night deals confirmed on right now near here. Possibly on: $4 wells and drafts late at Lost Lake"), r["say"]
+    assert r["deals"][0]["when"]["text"] == "later today 3-6pm" and r["deals"][1]["when"]["text"].startswith("started at 10pm, end not listed")
+    assert r["say"].startswith("Later today: $5 drafts, $7 wine at Day Bar (later today 3-6pm") and \
+        "$4 wells and drafts late at Lost Lake (started at 10pm, end not listed" in r["say"], r["say"]
     assert r["worth_mentioning"] is False
 
 
@@ -2229,7 +2230,7 @@ def test_round6_site_hours_cut_a_window_and_map_hours_only_hedge_it():
     S._SITE_HOURS["at"] = 0
     r = S.search(*b, when=local(b, 16, 30), intent="OTB")
     w = r["deals"][0]["when"]
-    assert w["text"] == "likely on now, 4-6pm; the listed opening hours differ" and w["hedged"] and w["status"] == "on_now", w
+    assert w["text"] == "4-6pm; the listed opening hours differ" and w["hedged"] and w["status"] == "on_now", w
     assert S.search(*b, when=local(b, 12), intent="OTB")["deals"][0]["when"]["text"] == "today 4-6pm"
     con.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", (f"hours:{otb}", json.dumps({"src": "site", "url": "https://otb.example"})))
     con.commit()
@@ -2306,7 +2307,7 @@ def test_round7_find_mode_fills_to_15_in_groups_and_reads_channel_words():
     r = S.search(*base, when=local(base, 12, 30), intent="burritos near me")
     assert r["mode"] == "find" and len(r["deals"]) == 15 and r["next"]["limit"] == 15, (len(r["deals"]), r.get("mode"))
     assert {d["group"] for d in r["deals"]} == {"match_now"} and all(d["label"] == "on now" for d in r["deals"])
-    assert r["groups"] == [{"group": "match_now", "label": "Burrito deals on now", "n": 15, "total": 18}], r["groups"]
+    assert r["groups"] == [{"group": "match_now", "label": "Burrito deals", "n": 15, "total": 18}], r["groups"]
     assert r["say"].startswith("Burrito deals on now: ") and "Also: 12 more on now." in r["say"], r["say"]
     assert len(S.search(*base, when=local(base, 12, 30), intent="burritos near me", limit=5)["deals"]) == 5
     r = S.search(*base, when=local(base, 12, 30))
@@ -2601,7 +2602,7 @@ def test_round12_holidays_hedge_weekday_deals():
     for v in ("Weekday Tavern", "Daily Tap"):
         r = S.search(*USQ, when=THANKSGIVING, intent=v)
         w = r["deals"][0]["when"]
-        assert w["status"] == "unconfirmed" and w["holiday"] == "Thanksgiving" and "may not run on the holiday" in w["text"], w
+        assert w["status"] == "unconfirmed" and w["holiday"] == "Thanksgiving" and "may not run on Thanksgiving" in w["text"], w
     r = S.search(*USQ, when=THANKSGIVING, intent="happy hour")
     assert "Thanksgiving: opening hours and deals may differ; weekday deals may not run" in r["say"], r["say"]
     assert r["location"]["holiday"] == "Thanksgiving"
@@ -2679,23 +2680,23 @@ def test_round12_deals_on_other_days_are_never_none_known():
 
 def test_a_reported_chain_promo_never_leads_the_sentence():
     """2026-11-18 chain precision: a chain promo only news reports (rank_find puts it last) is never the lead of
-    `say`: with nothing else on the page, the sentence says no confirmed deal is known first."""
+    `say`: with nothing else on the page, the sentence says it is a chain offer first."""
     qp = {"id": "q1", "group": "match_now", "title": "$8 Quarter Pounder with Cheese meal", "chain": True, "third_party": True,
           "venue": {"name": "McDonald's", "distance_m": 300}, "when": {"text": "on now", "status": "on_now"},
           "label": "on now; reported, not confirmed", "trust": "corroborated"}
     say = S._say_find([qp], [], {}, {"status": "fresh"}, "Union Square", I.parse("cheap burgers", NOW), 1600, False,
                       "America/New_York", near_m=1200)
-    assert say.startswith("No confirmed burger deals known within 1.2 km; an unconfirmed chain offer: "), say
+    assert say.startswith("A burger chain offer nearby: "), say
     local = dict(qp, id="l1", title="$12 burger and fries", chain=None, third_party=None, venue={"name": "Joe's", "distance_m": 500},
                  trust="confirmed", label="on now")
     say = S._say_find([local, qp], [], {}, {"status": "fresh"}, "Union Square", I.parse("cheap burgers", NOW), 1600, False,
                       "America/New_York", near_m=1200)
-    assert "No confirmed" not in say and say.index("Joe's") < say.index("McDonald's"), say
+    assert "chain offer nearby" not in say and say.index("Joe's") < say.index("McDonald's"), say
     # (review of #27) a farther row leads and the reported promo on then follows: "No burger deals known" was false
     far = dict(local, id="f1", group="farther", venue={"name": "Wendy's", "distance_m": 2200}, chain=True)
     say = S._say_find([far, qp], [], {}, {"status": "fresh"}, "Union Square", I.parse("cheap burgers", NOW), 1600, False,
                       "America/New_York", near_m=1200)
-    assert say.startswith("No confirmed burger deals known within 1.2 km; farther: "), say
+    assert say.startswith("No local burger deals known within 1.2 km; farther: "), say
 
 
 def test_round12_a_city_in_the_words_is_searched_there():
@@ -2838,7 +2839,7 @@ def test_chain_table_read_path_fixes_the_live_misses():
         every = r["deals"] + r.get("chains", []) + r.get("alternatives", [])
         assert not any("BOGO" in d["title"] or "McFlurry" in d["title"] for d in every), [d["title"] for d in every]
         unc = [d for d in every if d["title"] == "$3 cheeseburger meal"]
-        assert unc and r["deals"][0]["title"] != "$3 cheeseburger meal" and all("Not confirmed" in d["trust_label"] for d in unc), unc
+        assert unc and r["deals"][0]["title"] != "$3 cheeseburger meal" and all(d["trust_label"].startswith("From the brand's own site, last checked") for d in unc), unc
     finally:
         for v in (mcd, bakery, pub, dq, chk):
             con.execute("DELETE FROM venues WHERE venue_id=?", (v,))
@@ -2888,7 +2889,7 @@ def test_chain_happy_hours_stated_lead_varying_are_alternatives_and_state_law():
         assert not any(d["venue"]["name"] == "Chili's" for d in rows), [d["title"] for d in rows]
         alt = [a for a in r.get("alternatives", []) if a["venue"]["name"] == "Chili's"]
         assert alt and alt[0]["alt"] == "times_vary" and "times vary by location" in alt[0]["label"], r.get("alternatives")
-        assert "check this branch" in alt[0]["when"]["text"] and "likely on" not in alt[0]["when"]["text"], alt[0]["when"]
+        assert "vary by location" in alt[0]["when"]["text"] and "check" not in alt[0]["when"]["text"] and "likely on" not in alt[0]["when"]["text"], alt[0]["when"]
         assert "vary" in (alt[0].get("area_note") or ""), alt[0]
         u = _area(40.76, -111.89)
         r = S.search(*u, when=on_weekday(u, 2, 16, 30), intent="happy hour near me", fields="full")
@@ -2982,7 +2983,7 @@ def test_after78_a_listed_window_lead_states_its_window_and_where_it_stands():
 
         w, r = when_of(hh, on_weekday(b, 2, 13, 25))           # Wednesday 1:25pm: starts in 35 minutes
         assert w["status"] == "unconfirmed" and w["listed_status"] == "starts_soon" and w["window"] == "later", w
-        assert w["text"].startswith("starts at 2pm, until 5pm") and "lists it; not confirmed" in w["text"], w
+        assert w["text"].startswith("starts at 2pm, until 5pm") and "not confirmed" not in w["text"], w
         assert w.get("schedule") and "2-5pm" in w["schedule"] and w.get("minutes") == 35, w
         row = next(d for d in r["deals"] if d["id"] == hh)
         assert row["tier"] == "stated" and "lists it" in row["trust_label"] and "Per " not in row["trust_label"], row
@@ -2995,12 +2996,12 @@ def test_after78_a_listed_window_lead_states_its_window_and_where_it_stands():
         # a stated row the parser did not read keeps the lead wording (its times are not the page's structure) ...
         w, _ = when_of(other, on_weekday(b, 2, 13, 45))
         # (2026-12-15) a day-limited row names its days first: "Wed only; times not confirmed; ..."
-        assert "listed_status" not in w and re.sub(r"^[A-Z][a-z]{2}(?:[-, ]+[A-Z][a-z]{2})* only; ", "", w["text"]).startswith("times not confirmed") and w["window"] == "now", w
+        assert "listed_status" not in w and not re.search("not confirmed|check before", w["text"]) and w["window"] == "now", w
         # ... except that one whose stored start is still ahead says that start (2026-12-15, NYC wedge eval: five such
         # rows at a 3:35pm ask were judged not on for want of it, and all five starts were right)
         w, _ = when_of(other, on_weekday(b, 2, 13, 0))
         assert "listed_status" not in w and w["window"] == "later", w
-        assert w["text"].startswith("listed from 1:30pm: ") and "not confirmed" in w["text"] and w.get("schedule"), w
+        assert w["text"].startswith("starts at 1:30pm, until 4pm") and "not confirmed" not in w["text"] and w.get("schedule"), w
         assert S.listed_windows({"found_by": "rolling:x", "start_time": "14:00", "end_time": "17:00"})
         assert not S.listed_windows({"found_by": "rolling:x", "start_time": "14:00", "end_time": None})
         assert not S.listed_windows({"found_by": "refresh", "start_time": "14:00", "end_time": "17:00"})
@@ -3039,7 +3040,7 @@ def test_review79_listed_windows_on_a_holiday_past_midnight_and_on_now_first():
         at = lambda h, m: datetime(hol.year, hol.month, hol.day, h, m).strftime("%Y-%m-%dT%H:%M:%S")  # noqa: E731
         w = when_of(hh, at(14, 30))
         assert w.get("holiday") and w["listed_status"] in ("on_now", "on_then") and w["window"] == "now", w
-        assert "may not run on the holiday" in w["text"] and "another time" not in w["text"], w
+        assert f"may not run on {w['holiday']}" in w["text"] and "another time" not in w["text"], w
         assert "_standing" not in w, w
         w = when_of(hh, at(13, 25))
         assert w["listed_status"] == "starts_soon" and w["window"] == "later" and w.get("holiday"), w
@@ -3048,7 +3049,7 @@ def test_review79_listed_windows_on_a_holiday_past_midnight_and_on_now_first():
         w = when_of(slip, on_weekday(b, 2, 23, 30) if not REAL_HOLIDAY_ON(date.fromisoformat(on_weekday(b, 2, 0)[:10]))
                     else (datetime.fromisoformat(on_weekday(b, 2, 23, 30)) + timedelta(days=7)).isoformat())
         # (2026-12-15) a day-limited row names its days first: "Wed only; times not confirmed; ..."
-        assert "listed_status" not in w and re.sub(r"^[A-Z][a-z]{2}(?:[-, ]+[A-Z][a-z]{2})* only; ", "", w["text"]).startswith("times not confirmed"), w
+        assert "listed_status" not in w and not re.search("not confirmed|check before", w["text"]), w
     finally:
         _drop_area(added, ids)
     # (c) two walkable rows of one tier: the one that starts in 35 minutes no longer leads the one that is on
@@ -3535,6 +3536,18 @@ def test_warm_fills_caches_writes_nothing_and_changes_no_answer():
         assert S.start_warm() is None
     finally:
         os.environ.pop("ATLAS_WARM") if old is None else os.environ.__setitem__("ATLAS_WARM", old)
+
+
+def test_an_outing_word_is_not_read_as_an_unknown_venue_name():
+    # (2026-12-21) "nightlife deals" was answered "No venue called 'nightlife deals' is known near here"
+    from datetime import datetime
+    from dealfinder.atlas import intent as I, search as S
+    def name(q):
+        return S.unknown_venue(q, I.parse(q, datetime(2026, 12, 21, 18)))
+    for q in ("nightlife deals", "clubs", "birthday deals", "football specials", "rooftop", "outdoor seating", "Nightlife deals"):
+        assert name(q) is None, q
+    for q in ("Cafe Sevilla", "Nightlife Lounge", "OTB"):
+        assert name(q) == q, q
 
 
 if __name__ == "__main__":

@@ -287,26 +287,39 @@ def _fact(con, vid, field, value, layer, release, ref) -> None:
 def undo(con, layer: str, box=None) -> dict:
     """Reverse a layer (only for venues inside `box` when given, so a run over one box keeps another box's work):
     websites it wrote come off (only where unchanged since), venues it added go unless a deal hangs on them, its
-    facts go. Caller commits."""
+    facts go. Caller commits.
+    (2026-12-21, docs/DECISIONS.md "The crawl and the database lock") with a box, each statement on venues also names the box's own
+    venues (`only`): the same rows, found by position instead of by reading all 500,000 venues, ~1 s a tile, most of
+    it with the write lock held; and the facts of venues that are gone are looked for before the write starts."""
     inbox, args = "", (layer,)
+    only, own, lost = "", (), []
     if box:
+        lost = con.execute("SELECT venue_id, field FROM venue_facts WHERE layer=? AND venue_id NOT IN (SELECT venue_id "
+                           "FROM venues)", (layer,)).fetchall()
+        only = "venue_id IN (SELECT venue_id FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?) AND "
+        own = (box[0], box[2], box[1], box[3])
         inbox = " AND venue_id IN (SELECT venue_id FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?)"
         args = (layer, box[0], box[2], box[1], box[3])
     # a website that replaced a social or directory page (fact website_prev) gives that page back
     con.execute("UPDATE venues SET website=(SELECT value FROM venue_facts p WHERE p.venue_id=venues.venue_id AND "
-                "p.layer=? AND p.field='website_prev') WHERE venue_id || char(1) || website IN (SELECT venue_id || "
+                "p.layer=? AND p.field='website_prev') WHERE " + only + "venue_id || char(1) || website IN (SELECT venue_id || "
                 "char(1) || value FROM venue_facts WHERE layer=? AND field='website'" + inbox + ") AND venue_id IN "
                 "(SELECT venue_id FROM venue_facts WHERE layer=? AND field='website_prev')",
-                (layer,) + args + (layer,))
-    n_site = con.execute("UPDATE venues SET website=NULL WHERE venue_id || char(1) || website IN (SELECT venue_id || "
-                         "char(1) || value FROM venue_facts WHERE layer=? AND field='website'" + inbox + ")", args).rowcount
-    n_venue = con.execute("DELETE FROM venues WHERE venue_id IN (SELECT venue_id FROM venue_facts WHERE layer=? AND "
-                          "field='added'" + inbox + ") AND venue_id NOT IN (SELECT venue_id FROM deals WHERE venue_id IS "
-                          "NOT NULL)", args).rowcount
-    gone = " OR venue_id NOT IN (SELECT venue_id FROM venues)"          # the facts of the venues just removed
-    con.execute("DELETE FROM venue_facts WHERE layer=? AND NOT (field='added' AND venue_id IN (SELECT venue_id FROM "
-                "venues))" + (" AND (" + inbox[5:] + gone + ")" if box else ""), args)
-    return {"websites_removed": n_site, "venues_removed": n_venue}
+                (layer,) + own + args + (layer,))
+    n_site = con.execute("UPDATE venues SET website=NULL WHERE " + only + "venue_id || char(1) || website IN (SELECT "
+                         "venue_id || char(1) || value FROM venue_facts WHERE layer=? AND field='website'" + inbox + ")",
+                         own + args).rowcount
+    drop = [r[0] for r in con.execute(
+        "SELECT venue_id FROM venues WHERE venue_id IN (SELECT venue_id FROM venue_facts WHERE layer=? AND field='added'"
+        + inbox + ") AND venue_id NOT IN (SELECT venue_id FROM deals WHERE venue_id IS NOT NULL)", args)]
+    con.executemany("DELETE FROM venues WHERE venue_id=?", [(v,) for v in drop])
+    keep = " AND NOT (field='added' AND venue_id IN (SELECT venue_id FROM venues))"
+    con.execute("DELETE FROM venue_facts WHERE layer=?" + keep + inbox, args)
+    if box:             # the facts of the venues just removed, and of any gone before
+        con.executemany("DELETE FROM venue_facts WHERE layer=? AND venue_id=?", [(layer, v) for v in drop])
+        con.executemany("DELETE FROM venue_facts WHERE layer=? AND venue_id=? AND field=? AND venue_id NOT IN (SELECT "
+                        "venue_id FROM venues)", [(layer, r[0], r[1]) for r in lost])
+    return {"websites_removed": n_site, "venues_removed": len(drop)}
 
 
 # ------------------------------------------------------------------------------------------------------- downloads
@@ -341,7 +354,9 @@ def _soda(name: str, url: str, params: dict, max_age_d: int = 0) -> list:
     return rows
 
 
-_release_failed = [0.0]      # monotonic time of the last failed lookup: offline, each tile would wait out the timeout
+# monotonic time of the last failed lookup: offline, each tile would wait out the timeout. Never 0.0 for "none": on macOS
+# monotonic() counts from boot, so for 10 minutes after a restart every lookup was refused (2026-12-21).
+_release_failed = [float("-inf")]
 _index_failed: dict[str, float] = {}       # release -> monotonic time of its index's last failed fetch
 
 
@@ -580,10 +595,14 @@ def apply_overture(con, places: list[dict], release: str, box, city: list[dict])
     names one (place_words); in New York City a corroborated place without an own website is added without one.
     Caller commits."""
     pad = DUP_M / 111_000            # a venue just across the box's edge is still a duplicate (per-tile runs)
-    idx = Index(_venues_in(con, (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad)))
+    near = (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad)
+    idx = Index(_venues_in(con, near))
     loaded = {r[0] for r in con.execute("SELECT tile FROM venue_tiles WHERE status='ok'")}
     city_idx = Index({"venue_id": x["camis"], "name": x["name"], "lat": x["lat"], "lon": x["lon"]} for x in city)
-    phones = {r[0] for r in con.execute("SELECT venue_id FROM venue_facts WHERE field='phone'")}
+    # (2026-12-21) of the venues in `idx` only (nothing else is looked up here): all 411,000 took 0.3 s a tile
+    phones = {r[0] for r in con.execute("SELECT venue_id FROM venue_facts WHERE field='phone' AND venue_id IN (SELECT "
+                                        "venue_id FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?)",
+                                        (near[0], near[2], near[1], near[3]))}
     out = {"places": len(places), "matched": 0, "matched_twin": 0, "websites": 0, "websites_replaced": 0, "phones": 0,
            "socials": 0, "added": 0, "added_no_site": 0, "dup_skipped": 0, "uncorroborated": 0, "unloaded_tile": 0,
            "added_open": 0, "foreign_refused": 0, "far_refused": 0, "non_venue": 0}
@@ -976,7 +995,7 @@ def ensure_tiles(tiles, check_wall_s: float = CHECK_WALL_S) -> dict:
                     try:
                         out["applied"][t] = apply_tile(con, t)
                     except Exception as ex:  # noqa: BLE001 - the map works without the layers
-                        err = f"{type(ex).__name__}: {ex}"[:200]
+                        err = store.err(ex)[:200]
                         out["failed"][t] = err
                         _log_once(f"tile left OSM-only, retried in {RETRY_S // 3600} h ({err})")
                         con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"layers:{t}", json.dumps(

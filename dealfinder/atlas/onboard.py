@@ -876,6 +876,7 @@ def _onboard(con, area, max_sites, usd, outside_circle, deadline, lanes, chunk, 
         return _onboard_area(con, area, tiles, started, max_sites, usd, outside_circle, deadline, lanes, chunk,
                              report_dir, log, save_pages, shared)
     except BaseException:
+        con.rollback()       # (2026-12-21) record_area commits: not with half of the step that failed
         record_area(con, area, tiles, status="error")
         raise
 
@@ -919,16 +920,17 @@ def _onboard_area(con, area, tiles, started, max_sites, usd, outside_circle, dea
     led0 = _ledger(con, ledger_key)
     st0 = (screen.status(area.name, con, slug=slug).get("totals") or {})
     saved: dict[str, str] = {}
-    left = None if deadline is None else deadline - time.monotonic()
-    if left is not None and left < MIN_SCREEN_S:
-        st = {"stopped": "stop time (after mapping)", "totals": st0}
-    elif usd <= 0:
-        st = {"stopped": "usd_cap", "totals": st0}
-    else:
-        st = screen.run([area.name], pools={area.name: rows}, slug=slug, ledger_key=ledger_key, usd_cap=usd,
-                        wall_s=left or 0, chunk=chunk, lanes=lanes, max_sites=max_sites, deep=True, sample=0,
-                        after_slice=_page_saver(save_pages, saved),
-                        halt_if=shared.stopped if shared else None).get(area.name) or {}
+    with shared.screens if shared else nullcontext():
+        left = None if deadline is None else deadline - time.monotonic()     # after any wait for a place
+        if left is not None and left < MIN_SCREEN_S:
+            st = {"stopped": "stop time (after mapping)", "totals": st0}
+        elif usd <= 0:
+            st = {"stopped": "usd_cap", "totals": st0}
+        else:
+            st = screen.run([area.name], pools={area.name: rows}, slug=slug, ledger_key=ledger_key, usd_cap=usd,
+                            wall_s=left or 0, chunk=chunk, lanes=lanes, max_sites=max_sites, deep=True, sample=0,
+                            after_slice=_page_saver(save_pages, saved),
+                            halt_if=shared.stopped if shared else None).get(area.name) or {}
     if shared and st.get("stopped") in ALL_STOP:
         shared.stop(st["stopped"])       # the usage limit, a ceiling or the stop time: every area stops with it
     with gate:
@@ -1170,6 +1172,15 @@ def _net_pace(default: float = 0.5) -> float:
 
 
 PARALLEL_NET_PACE_S = _net_pace()
+# (2026-12-21, docs/DECISIONS.md "A faster crawl and morning") with a feed (the national loop) this many areas beyond
+# the ones reading sites may load their map or close, so a finished area's place is taken at once (never more than
+# PARALLEL_MAX read sites: Shared.screens)
+MAP_AHEAD = 2
+# How long a thread of a parallel run waits for the store's write lock (store.BUSY_S, 15 s, everywhere else). With many
+# areas writing, a 15 s wait ran out: the run of 2026-12-21 lost four areas and some read batches to "database is
+# locked". Waiting costs one thread some time; giving up costs the read.
+PARALLEL_BUSY_S = 90.0
+LOCK_RETRIES = 2                 # times an area cut off by the store's lock is taken again at once (what it read is stored)
 ALL_STOP = ("usage_limit", "upkeep_daily", "wall")    # a screen's stop that stops every area (usd_cap: its own share)
 
 
@@ -1181,6 +1192,7 @@ class Shared:
         import threading
         self.n, self.net_pace_s = n, net_pace_s
         self.gate = threading.Lock()
+        self.screens = threading.BoundedSemaphore(n)     # areas reading sites at once (B63), whatever loads maps ahead
         self._lock = threading.Lock()
         self._why: str | None = None
         self._sites: dict[str, str] = {}
@@ -1216,13 +1228,17 @@ def _settle_shared(con, todo, out: dict) -> None:
             got.update(status="complete", sites_left=0)
 
 
-def run_parallel(specs: list[str], parallel: int = 2, log=_log, **kw) -> dict:
+def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, **kw) -> dict:
     """`jobs onboard --areas "A; B; C" --parallel N` (or --queue FILE --parallel N): up to N areas' screens at once,
     in this one process, under one hold of the morning lock. Same reads, same stores and reports as the queue's; no
     host asked faster than alone, a /24 at most once per PARALLEL_NET_PACE_S (see above). Stops every area at the first usage-limit answer,
     ceiling or stop time (an area cut short stays 'partial' and resumes on the next run; a model failure is never a
     verdict). --usd, when given, is split evenly between the areas (never more in all). An area that raises is
-    recorded 'error' and the others go on."""
+    recorded 'error' and the others go on.
+    (2026-12-21) feed() -> the next area or None (nothing more this hold), asked one caller at a time whenever a place
+    is free, so a finished area is replaced at once instead of when the slowest of the batch ends; still at most
+    `parallel` areas read sites at once. Not with a finite usd (its even split needs the whole list)."""
+    import threading
     from concurrent.futures import ThreadPoolExecutor
     from .. import livefetch as lf
     n = max(1, min(int(parallel or 1), PARALLEL_MAX))
@@ -1235,22 +1251,28 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, **kw) -> dict:
     deadline = time.monotonic() + wall if wall else None
     todo: list[tuple[str, Area]] = []
     seen: set[str] = set()
-    for spec in specs:
+    total = float(kw.get("usd", RUN_USD))
+    if feed is not None and total != float("inf"):
+        raise ValueError("run_parallel: a feed of areas takes no usd ceiling")
+
+    def admit(spec: str):
+        """(spec, area) to run, or None (recorded in out when it is not simply a repeat)."""
         try:
             area = resolve(spec)
         except (ValueError, OSError) as ex:
             out["areas"][spec] = {"error": str(ex)[:200]}
-            continue
+            return None
         if area.key in seen:
-            continue                     # the same area named twice: once
+            return None                  # the same area named twice: once
         seen.add(area.key)
-        row = con.execute("SELECT status FROM onboarded_area WHERE area_key=?", (area.key,)).fetchone()
+        row = store.connect().execute("SELECT status FROM onboarded_area WHERE area_key=?", (area.key,)).fetchone()
         if row and row[0] == "complete" and not kw.get("outside_circle"):
             out["areas"][spec] = {"skipped": "complete"}
-            continue
-        todo.append((spec, area))
+            return None
+        return spec, area
+
+    todo.extend(x for x in map(admit, specs) if x)
     con.commit()
-    total = float(kw.get("usd", RUN_USD))
     each = total if total == float("inf") else round(total / max(1, len(todo)), 4)
     shared = Shared(n, PARALLEL_NET_PACE_S)
     t0 = time.monotonic()
@@ -1263,26 +1285,59 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, **kw) -> dict:
         if deadline is not None and deadline - time.monotonic() <= 0:
             shared.stop("wall")
             return spec, {"not_started": "wall"}
-        try:
-            r = _onboard(store.connect(), area, kw.get("max_sites", 0), each, kw.get("outside_circle", False), deadline,
-                         kw.get("lanes", 2), kw.get("chunk", 60), kw.get("report_dir"), log, None, shared)
-        except Exception as ex:  # noqa: BLE001 - this area is recorded 'error' (_onboard); the others go on
-            log(f"  ! onboard {area.name}: {type(ex).__name__}: {str(ex)[:160]}")
-            return spec, {"error": f"{type(ex).__name__}: {str(ex)[:200]}"}
+        for left in range(LOCK_RETRIES, -1, -1):
+            try:
+                r = _onboard(store.connect(), area, kw.get("max_sites", 0), each, kw.get("outside_circle", False),
+                             deadline, kw.get("lanes", 2), kw.get("chunk", 60), kw.get("report_dir"), log, None, shared)
+                break
+            except Exception as ex:  # noqa: BLE001 - this area is recorded 'error' (_onboard); the others go on
+                store.connect().rollback()       # (nothing half-written goes on holding the lock)
+                again = left and store.lock_error(ex) and not shared.stopped() and \
+                    (deadline is None or deadline - time.monotonic() > MIN_SCREEN_S)
+                log(f"  ! onboard {area.name}: {store.err(ex)}" + (": taken again" if again else ""))
+                if not again:
+                    return spec, {"error": f"{type(ex).__name__}: {str(ex)[:200]}"}
         got = {k: r.get(k) for k in ("status", "wall_s", "report", "sites_left", "deals_new")}
         got.update(sites_read=r["screen"].get("sites_read"), llm_calls=r["screen"].get("llm_calls"),
                    cost_usd=r["screen"].get("cost_usd"), stopped=r["screen"].get("stopped"))
         return spec, got
 
+    feed_lock = threading.Lock()
+
+    def fed() -> None:
+        """One worker of a fed run: the next area from the feed until it has none or every area stops."""
+        while not shared.stopped() and (deadline is None or deadline - time.monotonic() > MIN_SCREEN_S):
+            with feed_lock:
+                try:
+                    spec = feed()
+                except Exception as ex:  # noqa: BLE001 - no more areas this hold; the ones being read go on
+                    log(f"  ! onboard feed: {type(ex).__name__}: {str(ex)[:160]}")
+                    return
+                if spec is None:
+                    return
+                item = admit(spec)
+                if item is None:
+                    continue
+                todo.append(item)
+            _, got = one(item)
+            out["areas"][item[0]] = got
+
     try:
         with morning_lock(con) if kw.get("lock", True) else nullcontext():
             pace0, lf.NET_PACE_S = lf.NET_PACE_S, max(lf.NET_PACE_S, PARALLEL_NET_PACE_S)
-            ex = ThreadPoolExecutor(n, thread_name_prefix="onboard-area")
+            busy0, store.BUSY_S = store.BUSY_S, max(store.BUSY_S, PARALLEL_BUSY_S)      # (each area's threads are new)
+            iso0, store.ISOLATION = store.ISOLATION, "IMMEDIATE"
+            con.execute(f"PRAGMA busy_timeout={int(store.BUSY_S * 1000)}")
+            workers = n + (MAP_AHEAD if feed else 0)
+            ex = ThreadPoolExecutor(workers, thread_name_prefix="onboard-area")
             try:
-                futs = [ex.submit(one, item) for item in todo]
+                futs = [ex.submit(one, item) for item in list(todo)]
+                more = [ex.submit(fed) for _ in range(workers)] if feed else []
                 for f in futs:
                     spec, got = f.result()
                     out["areas"][spec] = got
+                for f in more:
+                    f.result()
             except BaseException:
                 shared.stop("interrupted")       # (review) Ctrl-C: no slice starts, no area begins
                 raise
@@ -1295,7 +1350,8 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, **kw) -> dict:
                         break
                     except KeyboardInterrupt:
                         shared.stop("interrupted")
-                lf.NET_PACE_S = pace0
+                lf.NET_PACE_S, store.BUSY_S, store.ISOLATION = pace0, busy0, iso0
+                con.execute(f"PRAGMA busy_timeout={int(busy0 * 1000)}")
             _settle_shared(con, todo, out)
     except Busy as ex:
         out["error"] = f"busy: {ex}"

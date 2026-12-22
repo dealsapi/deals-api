@@ -339,7 +339,7 @@ def brand_read_policy(url: str | None, read_policy: bool | None = None) -> str |
         return None
     from . import brand_policy
     on = READ_POLICY if read_policy is None else read_policy
-    if on and not brand_policy.stopped():
+    if on and not brand_policy.stopped() and not brand_policy.unread():
         return None                      # the common case: nothing to look up
     a = archived(url)
     h = host_of(a[1] if a else url)

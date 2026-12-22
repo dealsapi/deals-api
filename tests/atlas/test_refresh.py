@@ -572,6 +572,39 @@ def test_a_body_cut_by_our_deadline_is_never_a_miss():
     assert out["deals"]["unread"] == 1 and out["deals"]["absent_first"] == 0 and d["status"] == "active", out["deals"]
 
 
+def test_pages_are_fetched_fetch_slice_at_a_time_and_committed_slice_at_a_time():
+    """(2026-12-21) one watch.fetch for FETCH_SLICE pages, a commit per SLICE; a run with a wall keeps SLICE; the same
+    store either way."""
+    real, size = watch.fetch, (refresh.SLICE, refresh.FETCH_SLICE)
+    sizes, seen = [], []
+
+    def spy(items, **kw):
+        sizes.append(len(items))
+        return real(items, **kw)
+    real_page = refresh._page
+
+    def page_spy(con, t, *a, **k):
+        seen.append(con.in_transaction)
+        return real_page(con, t, *a, **k)
+    refresh.SLICE, refresh.FETCH_SLICE, watch.fetch, refresh._page = 2, 5, spy, page_spy
+    try:
+        stores = []
+        for kw in ({}, {"max_run_s": 3600.0}):
+            con = fresh_db()
+            for i in range(7):
+                add_deal(con, f"d{i}", f"https://bar.test/p{i}")
+            sizes.clear()
+            seen.clear()
+            out = run(Site({f"/p{i}": page() for i in range(7)}), extract=False, identity_cap=0, **kw)
+            assert out["pages"] == 7 and out["deals"]["confirmed"] == {"quote": 7}, out["deals"]
+            assert sizes == ([5, 2] if not kw else [2, 2, 2, 1]), sizes
+            assert [i for i, t in enumerate(seen) if not t] == ([0, 2, 4, 5] if not kw else [0, 2, 4, 6]), seen
+            stores.append([tuple(r) for r in con.execute("SELECT url, outcome, page_hash FROM page_watch ORDER BY url")])
+        assert stores[0] == stores[1] and len(stores[0]) == 7
+    finally:
+        (refresh.SLICE, refresh.FETCH_SLICE), watch.fetch, refresh._page = size, real, real_page
+
+
 def test_a_miss_then_the_offer_back_resets_the_record():
     con = fresh_db()
     add_deal(con)
