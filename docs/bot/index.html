@@ -24,17 +24,18 @@ pages where a restaurant or bar posts its own deals, so that people and AI assis
 near me?" get an answer that links back to the venue's own page.</p>
 
 <h2>How to recognise it</h2>
-<p>User-Agent (exact), today:</p>
-<pre>{{BASEUA}}</pre>
-<p>The robots.txt product token is <code>{{TOKEN}}</code>.</p>
-<p>Request signing with <a href="https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/">Web
-Bot Auth</a> (HTTP Message Signatures, RFC 9421) is built but <strong>switched off for now</strong>, while we wait for
-Cloudflare's verified-bot review, so today's requests are unsigned. Once it is on, the User-Agent becomes</p>
+<p>User-Agent (exact) of every request, signed or not:</p>
 <pre>{{UA}}</pre>
-<p>and every request carries a <code>Signature-Agent</code> header with the URL of our key directory, where our public key
-is published: <a href="{{DIRECTORY}}"><code>{{DIRECTORY}}</code></a> (key id <code>{{KEYID}}</code>). From then on, a
-request that claims to be dealfinder-live without a valid signature from that key is not ours. We will update this
-page the day signing goes on.</p>
+<p>The robots.txt product token is <code>{{TOKEN}}</code>.</p>
+<p><strong>Cloudflare has verified this crawler.</strong> Our scheduled crawls sign their requests with
+<a href="https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/">Web Bot Auth</a> (HTTP Message
+Signatures, RFC 9421), so that you can check they are ours. A signed request carries a <code>Signature-Agent</code>
+header with the URL of our key directory, where our public key is published:
+<a href="{{DIRECTORY}}"><code>{{DIRECTORY}}</code></a> (key id <code>{{KEYID}}</code>). A signature that does not verify with
+that key is not ours.</p>
+<p>Some of our requests are not signed. If sites refuse signed requests clearly more often than usual, our software stops
+signing for the rest of that run. A check we make outside the scheduled crawls may be unsigned too. The User-Agent and
+the rules on this page are the same for every request.</p>
 
 <h2>What it fetches</h2>
 <ul>
@@ -45,7 +46,8 @@ page the day signing goes on.</p>
   <li>GET requests only. It never submits forms, never logs in, sends no cookies of its own (cookies a site sets are kept in
       memory only for the run that received them, never stored), and never fetches pages behind a
       login.</li>
-  <li>It does not fetch from delivery or ordering platforms.</li>
+  <li>It does not search delivery or ordering platforms. Where a restaurant uses a page on one (such as Clover or Slice) as
+      its own website, we may read that page under the rules below.</li>
   <li>Chains' own public offer pages and newsrooms. A chain
       that asks us to stop is stopped the same day, and its offers are withdrawn at the next morning refresh
       (write to the contact below).</li>
@@ -70,16 +72,17 @@ page the day signing goes on.</p>
       when that is longer.</li>
   <li><strong>Rate limits:</strong> an HTTP 429 (or a 503 with <code>Retry-After</code>), on a page or on
       robots.txt, pauses requests to that host for the time asked, or a back-off when none is given.</li>
-  <li><strong>Refusals:</strong> an HTTP 401, 403 or 451, or a challenge page, stops requests to that host (on a
+  <li><strong>Refusals:</strong> an HTTP 401, 403, 406 or 451 stops requests to that host (on a
       platform many sites share by path, such as a file CDN, to that path; a robots.txt rule against a page, to that
       page)
-      for 72 hours; a second refusal for 30 days; a third, for good (we do not ask again).
+      {{REFUSALS}}. A 451, or a refusal telling bots to stay away, stops us for good at once. A challenge or firewall page
+      stops us until the site, or the company that builds or hosts it, lets us in.
       <code>Retry-After</code> is honoured. Nothing is retried around a refusal.</li>
   <li><strong>No evasion:</strong> no rotating IP addresses or proxies, no disguised User-Agent, no CAPTCHA solving,
       no browser fingerprint tricks. A page that builds its text with JavaScript may be rendered once in a headless
       browser, but only after a plain request to it succeeded, with the same User-Agent, signature, robots.txt checks
       and pace; never to get past a challenge.</li>
-  <li><strong>No archive copies instead of a refusal:</strong> when a site refuses us (401, 403, 451, a challenge or
+  <li><strong>No archive copies instead of a refusal:</strong> when a site refuses us (401, 403, 406, 451, a challenge or
       a robots.txt rule) we do not read its pages from the Wayback Machine or any other archive. An archived copy is
       used only for a page that no longer exists (its site is gone, or the page answers 404 or 410), and anything we
       take from it is labelled as archived.</li>
@@ -87,23 +90,26 @@ page the day signing goes on.</p>
 
 <h2>Crawl rules in short</h2>
 <ul>
-  <li>Real identity on every request: the User-Agent above, signed. Never posing as a browser, another crawler or a
+  <li>Real identity on every request: the User-Agent above. Never posing as a browser, another crawler or a
       person.</li>
   <li>No access controls defeated: no logins, accounts, CAPTCHA solving, proxies or IP rotation.</li>
-  <li>Stop means stop: refusals rest the host (72 hours, 30 days, then never again); a robots.txt group that names
+  <li>Stop means stop: refusals rest the host ({{REFUSALS_SHORT}}); a robots.txt group that names
       us and disallows <code>/</code> is a permanent opt-out.</li>
   <li>robots.txt is obeyed as written, <code>*</code> rules included, on every website we read. The one exception
       is an API host: Nominatim's geocoding API, used only under its usage policy (above).</li>
   <li>No Meta properties (Facebook, Instagram, Threads, WhatsApp) are fetched at all.</li>
   <li>Polite load: per-host and per-network pacing, Crawl-delay honoured. We never degrade a site.</li>
-  <li>We serve facts, a short quote and a link to the source page; page text stays internal; no personal data.</li>
+  <li>We serve facts, a short quote and a link to the source page. We do not publish page text, and we do not look for personal data.</li>
 </ul>
 
 <h2>What we keep</h2>
 <p>The facts a page states about a deal (what, price, days, hours), with a short quote, the page's address and the
 date read, so an answer can cite the venue's own page. We keep a compressed copy of the visible text of a page we
-read (the newest three versions, dropped after 30 days without a new read) to check our own extraction; it is never
-served or republished. We do not use your pages to train AI models.</p>
+read, to check our own extraction. We keep the newest three versions and drop one after 30 days without a new read. Some copies
+are kept longer: while a deal we list rests on them, and in our test and training files, which have no fixed end date.
+Backups drop a copy within about 8 days after that. We do not publish or sell the copies.</p>
+<p>An AI model run by another company (Anthropic's Claude) reads the page text for us to find the deals.</p>
+<p>Our statement on AI training changed: see <a href="#changes">Changes</a>.</p>
 
 <h2>To block or limit it</h2>
 <pre>User-agent: {{TOKEN}}
@@ -118,5 +124,8 @@ opt-out list.</p>
 
 <h2>Contact</h2>
 <p>Questions, problems or opt-out requests: <a href="mailto:{{CONTACT}}">{{CONTACT}}</a>.</p>
+
+<h2 id="changes">Changes</h2>
+{{TRAINING}}
 </body>
 </html>

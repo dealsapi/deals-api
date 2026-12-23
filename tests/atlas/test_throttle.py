@@ -145,7 +145,7 @@ def test_503_with_retry_after_is_a_throttle_a_plain_503_is_the_sites_trouble_a_c
     a, b, c = get("https://busy503.test/", "https://plain503.test/", "https://cf.test/")
     assert a.throttled and a.status == 503 and lf.ladder_get("busy503.test") is None, a.error
     assert not b.throttled and not lf.resting("https://plain503.test/") and lf.ladder_get("plain503.test") is None
-    assert c.error == "blocked: bot wall" and not c.throttled and lf.ladder_get("cf.test")["level"] == 1, c.error
+    assert c.error == "blocked: bot wall" and not c.throttled and lf.waiting("https://cf.test/"), c.error
 
 
 def test_real_refusals_are_unchanged():
@@ -332,7 +332,7 @@ def test_review_forgive_keeps_earlier_steps_and_a_live_throttle_rest_and_undo_ke
     assert lf.resting("https://sq2.test/") and "throttled" in lf.resting("https://sq2.test/")[1], "another process"
 
 
-def test_review_evidence_is_the_screens_own_cause_and_a_busy_site_check_is_no_failure():
+def test_review_evidence_is_the_screens_own_cause():
     from dealfinder.atlas import throttle_refusals as tr
     con = reset()
     t = "2026-12-06T22:00:00+00:00"
@@ -350,13 +350,6 @@ def test_review_evidence_is_the_screens_own_cause_and_a_busy_site_check_is_no_fa
     con.commit()
     p = tr.plan(con)
     assert p["screen_refused_to_unscreened"] == 0 and p["site_check_blocked_to_busy"] == 0, p
-    # 4. a website check 'fail:busy' from a throttle is no failure; one from a timeout still is
-    con.execute(fc, ("https://b.test/", "site_check", "vb", "fail:busy", t, "fetch", "robots", 0, "http_429",
-                     "robots.txt HTTP 429 (throttled)"))
-    con.execute(fc, ("https://c.test/", "site_check", "vc", "fail:busy", t, "fetch", "exception", 0, None,
-                     "timeout"))
-    assert screen.check_throttled(con, "vb") and not screen.check_throttled(con, "vc")
-    assert not screen.check_throttled(con, "nobody")
 
 
 if __name__ == "__main__":

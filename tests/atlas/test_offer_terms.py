@@ -55,6 +55,91 @@ def R(title, summary=None, days=None, channel="in_store", **kw):
             "valid_to": None, **kw}
 
 
+# ------------------------------------------------------------------------------------------------ over
+def _over(quote, title="Free shot, half off bottles, bbq, $3 polish sausage, pizza, wine, kids eat free, $18 flights",
+          first=date(2026, 11, 28), read=date(2026, 12, 22), **kw):
+    g = OT.over_of(R(title, **kw), [quote] if isinstance(quote, str) else quote, read, first)
+    return g and (g[0].get("valid_from"), g[0]["valid_to"])
+
+
+def test_over_by_its_own_words():
+    """The lines of the rows taken down by hand on 2026-12-22, and of the ones like them still served."""
+    sun = date(2026, 12, 20)
+    assert _over("free shot today only! new menus. weekly specials.", first=sun) == (None, "2026-12-20")
+    assert _over("today only, perks members score a free regular fry", first=date(2026, 12, 15)) == (None, "2026-12-15")
+    assert _over("20% off this week only!") == (None, "2026-11-29")                       # (that week's Sunday)
+    assert _over("only this weekend --> 50% off on drink", first=date(2026, 12, 22)) == (None, "2026-12-27")
+    assert _over("this friday only: half a dozen oysters $8", first=date(2026, 12, 22)) == (None, "2026-12-25")
+    assert _over("every thursday till labor day weekend half off bottles", days=[3]) == (None, "2026-09-07")
+    assert _over("sundays (memorial day weekend thru labor day) free sunday bbq", days=[6]) == (None, "2026-09-07")
+    assert _over("$3.00 polish sausage 2nd monday in july 3pm - 5pm", days=[0]) == ("2027-07-12", "2027-07-12")
+    assert _over("$18 byo flights on thursdays during the summer!", days=[3]) == (None, "2026-09-30")
+    assert _over("kids eat free mondays this winter", days=[0]) == (None, "2027-03-31")
+    assert _over("buy one pizza, get one 50% off expires 12/4/2026", days=[1]) == (None, "2026-12-04")
+    # the same page read next June means that summer
+    assert _over("half off wine every wednesday this summer", read=date(2027, 6, 10)) == (None, "2027-09-30")
+
+
+def test_over_leaves_standing_offers_alone():
+    for q in ("every monday half off bottles", "daily happy hour 4-6pm", "$5 drafts on the last tuesday of every month",
+              "wings $1 sundays through the season", "happy hour today and every day 3-6pm", "summer rolls $6 all day",
+              "closed labor day. half off wine every wednesday", "join us this week for $5 burgers every tuesday",
+              "$8 burger at the dining room only", "nfl sundays through super bowl: $4 drafts"):
+        assert _over(q, days=[1]) is None, q
+    assert _over("$12 spritz through halloween", read=date(2026, 10, 5)) == (None, "2026-10-31")   # (still on: ends then)
+    assert _over("today only, december 15, chicken tacos $10", days=[1]) is None             # (its weekly special stays)
+    assert _over("free shot today only", valid_to="2026-12-31") is None                      # (a stated end is kept)
+    # another item's line stored beside the offer's own
+    assert _over(["$6 martini mondays: choose from the menu", "this week only: fireside nutcracker"],
+                 title="$6 martinis on Mondays", days=[0]) is None
+
+
+def test_over_date_words_must_be_the_weekly_offers_own():
+    """(review of #422) lines made up by the reviewer: the date belongs to something else, or is a start or a clock time."""
+    for q in ("half off burgers every tuesday. enjoy our patio this summer", "half off burgers every tuesday, new this fall!",
+              "half off burgers every tuesday starting this winter", "half off burgers tuesday; brunch 1st sunday in january",
+              "summer only patio seating. half off burgers tuesdays", "half off burgers every tuesday. gift card promo ends 12/1",
+              "half off burgers every tuesday, closed until labor day", "half off burgers every tuesday until 9/10pm",
+              "tuesday burgers half off. kitchen closed through christmas",
+              "this tuesday only live music. half off burgers every tuesday",
+              "best burger winner this summer - half off burgers every tuesday",
+              "every tuesday half off burgers. new year's eve party till new year's day"):
+        assert _over(q, title="Half off burgers", days=[1]) is None, q
+    assert _over("happy hour mon-fri 4-6pm $5 drafts. this week only: free fries", title="$5 drafts happy hour",
+                 days=[0, 1, 2, 3, 4]) is None
+    # ... and the real lines that keep their end
+    for t, d, q, end in (
+            ("Half off all bottles of wine, Wed", 2, "make wednesdays your favorite day of the week. enjoy half off all bottles "
+             "of wine every wednesday this summer , available all day.", "2026-09-30"),
+            ("$18 BYO flights, Thu", 3, "$18 byo flights on thursdays during the summer!", "2026-09-30"),
+            ("Mondays in-store: 20% off Levant shop grocery items", 0, "mondays in-store 20% off levant shop grocery*. stock "
+             "up on your levant panty goodies on monday's this winter and save!", "2027-03-31")):
+        assert _over(q, title=t, days=[d]) == (None, end), q
+
+
+def test_over_only_from_a_line_the_page_still_prints():
+    """(review of #422) a coupon whose old line said "expires 12/4" stands on the page as "expires 12/30" today."""
+    con = fresh_db()
+    row = dict(R("Topping Tuesday: second pizza 50% off", days=[1]), venue_id="node/7", deal_id="x", scope="venue")
+    old, now = "topping tuesday second pizza 50% off expires 11/4/2031", "topping tuesday second pizza 50% off expires 12/30/2031"
+    for page, want in ((now, None), (old, "2031-11-04")):
+        got = dict(row)
+        OT.fill(got, [old], page, SITE, "2031-11-28T10:00:00+00:00", con)
+        assert got["valid_to"] == want, (page, got["valid_to"])
+        ch = OT.changes_of(dict(row), [old], [page], [SITE], READ, kinds=("over",))
+        assert [c["set"] for c in ch] == ([{"valid_to": want}] if want else [])
+
+
+def test_over_counts_from_the_first_read_not_the_re_read():
+    con = fresh_db()
+    _seed(con, "d1", "Free shot", "free shot today only!", "free shot today only! new menus")
+    r = dict(con.execute("SELECT * FROM deals WHERE deal_id='d1'").fetchone())
+    con.execute("UPDATE deals SET first_seen='2031-11-20T10:00:00+00:00' WHERE deal_id='d1'")
+    again = {**r, "deal_id": "d2", "title": "Free shot today", "valid_to": None}
+    got = OT.fill(again, ["free shot today only!"], "free shot today only! new menus", SITE, "2031-11-28T10:00:00+00:00", con)
+    assert again["valid_to"] == "2031-11-20" and got, (again["valid_to"], got)
+
+
 # ------------------------------------------------------------------------------------------------ channel
 def test_pickup_only_in_its_own_lines_or_a_heading_above():
     q = 'double pie deal $30 two 14" pies. pick up/carry out only.'

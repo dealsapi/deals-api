@@ -171,7 +171,7 @@ def status() -> dict:
 
 
 # ---------------- the operator's tidy-up, the backup and the backfills (docs/ATLAS.md "Upkeep") ----------------
-BACKUP_KEEP_DAYS = 14
+BACKUP_KEEP_DAYS = 7
 # (review of #71) operator-list actions that mean "re-read this row's page" (`jobs reread --file`)
 REREAD_ACTIONS = ("re_extract", "reread", "unserve_reread")
 
@@ -303,22 +303,56 @@ def housekeep(con, dry_run: bool = True, keep_days: int = HOUSEKEEP_KEEP_DAYS) -
     return out
 
 
-BACKUP_LATER_KEEP = 2          # later copies of one UTC day kept beside the day's first (each is the whole graph)
-BACKUP_LATER_DAYS = 1          # ... and only for today and this many days back: older later copies go
-# (review of #137) the two names this change introduced rotate only from the day it shipped: before it, a file named
-# atlas-pre-refresh-<date>.db (three are in data/backups) or atlas-<date>T<time>Z.db was an operator's own copy
-BACKUP_NEW_NAMES_SINCE = "2026-12-06"
-_BACKUP_NAME = re.compile(r"^atlas-(pre-refresh-)?(\d{4}-\d\d-\d\d)(T\d{6}Z)?$")
+# (2026-12-22) every atlas-*.db copy in data/backups rotates with its -shm and -wal, an operator's named copy too. Daily is
+# the morning's copy before the refresh (atlas-pre-refresh-<date>.db: the gate's `pre`); every other name is "other"
+BACKUP_KEEP_DAILY = 3
+BACKUP_KEEP_OTHER = 2
+_BACKUP_FILE = re.compile(r"(atlas-.*\.db)(-shm|-wal)?")
+_BACKUP_DAILY = re.compile(r"atlas-pre-refresh-\d{4}-\d\d-\d\d\.db")
+LSOF = "/usr/sbin/lsof"
 
 
-def backup_db(keep_days: int = BACKUP_KEEP_DAYS, tag: str | None = None) -> str:
+def old_backups(d) -> list:
+    """The files backup_db's rotation removes from folder d (deletes nothing): all but the newest BACKUP_KEEP_DAILY daily
+    and BACKUP_KEEP_OTHER other copies, and any past BACKUP_KEEP_DAYS but the newest daily one. Never a copy with a file
+    that is open or younger than a day, and nothing at all when lsof cannot say what is open."""
+    import subprocess
+    now, copies, kept, old = _now().timestamp(), {}, {True: 0, False: 0}, []
+    for f in d.glob("atlas-*.db*"):
+        if m := _BACKUP_FILE.fullmatch(f.name):
+            try:
+                at = f.stat().st_mtime
+            except FileNotFoundError:       # sqlite removed its -wal/-shm since the listing: in use just now, so young
+                if not m[2]:
+                    continue                # the copy itself: another run's rotation took it, it holds no place
+                at = now
+            copies.setdefault(d / m[1], {})[f] = at
+    for db, files in sorted(copies.items(), key=lambda c: -c[1].get(c[0], 0)):
+        daily, days = bool(_BACKUP_DAILY.fullmatch(db.name)), (now - files.get(db, 0)) / 86400
+        keep = db in files and kept[daily] < (BACKUP_KEEP_DAILY if daily else BACKUP_KEEP_OTHER) and (
+            days <= BACKUP_KEEP_DAYS or (daily and not kept[daily]))
+        kept[daily] += db in files
+        if not keep and now - max(files.values()) > 86400:
+            old.append(files)
+    if not old:
+        return []
+    try:
+        r = subprocess.run([LSOF, "-Fn", "--", *(str(f.resolve()) for fs in old for f in fs)], capture_output=True,
+                           text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.stderr.strip():
+        return []
+    used = {x[1:] for x in r.stdout.splitlines() if x.startswith("n")}
+    return sorted(f for fs in old if not any(str(f.resolve()) in used for f in fs) for f in fs)
+
+
+def backup_db(tag: str | None = None) -> str:
     """Copy the graph with sqlite's online backup (safe while the server writes) to data/backups/atlas-<date>.db and
-    delete copies older than keep_days. Returns the path written.
+    delete what old_backups names. Returns the path written.
 
     (2026-12-06, board #241) The FIRST copy of a UTC day is never replaced: a later run that day writes
-    atlas-<date>T<HHMMSS>Z.db beside it (the newest BACKUP_LATER_KEEP of those are kept, and only for today and
-    BACKUP_LATER_DAYS back, so the folder holds at most two first copies a day for keep_days plus a few later ones:
-    about 2 x 15 + 8 copies at worst against 15 before). Before, a second run
+    atlas-<date>T<HHMMSS>Z.db beside it. Before, a second run
     replaced the day's file, so a store-only job run after the morning refresh overwrote the copy of the store
     before the refresh, which the daily gate reads as its `pre` copy. tag='pre-refresh' (jobs.refresh_prelude)
     names the copy atlas-pre-refresh-<date>.db, the name docs/eval/README.md gives, whatever ran earlier that day;
@@ -347,28 +381,8 @@ def backup_db(keep_days: int = BACKUP_KEEP_DAYS, tag: str | None = None) -> str:
     except BaseException:
         tmp.unlink(missing_ok=True)      # a failed copy (disk full) never stays behind taking the space
         raise
-    # only the dated copies rotate (atlas-YYYY-MM-DD.db, atlas-pre-refresh-YYYY-MM-DD.db and their later copies of
-    # the day); an operator's named copies (atlas-pre-<step>-<date>.db) do not match and are left alone
-    later: dict = {}
-    for f in d.glob("atlas-*.db"):
-        m = _BACKUP_NAME.match(f.stem)
-        if not m:
-            continue
-        if (m.group(1) or m.group(3)) and m.group(2) < BACKUP_NEW_NAMES_SINCE:
-            continue                     # an operator's copy from before these names were the job's
-        try:
-            age = (today - datetime.strptime(m.group(2), "%Y-%m-%d").date()).days
-        except ValueError:
-            continue                     # (review of #137) "atlas-2026-02-30.db": not a date, not ours, never an error
-        if age > keep_days or (m.group(3) and age > BACKUP_LATER_DAYS):
-            if f != dest:
-                f.unlink()
-        elif m.group(3):
-            later.setdefault((m.group(1), m.group(2)), []).append(f)
-    for fs in later.values():
-        for f in sorted(fs)[:-BACKUP_LATER_KEEP]:
-            if f != dest:
-                f.unlink()
+    for f in old_backups(d):
+        f.unlink(missing_ok=True)
     return str(dest)
 
 
@@ -516,6 +530,7 @@ def main(argv=None) -> int:
                    "new ontology items: a full retag also re-derives dayparts, categories and bases)")
     x.add_argument("--add-only", action="store_true", help="add tags the tagger now finds, remove none (tags "
                    "the extraction model or an older tagger set stay)")
+    x.add_argument("--log", default="", help="append one JSON line per changed deal and dimension (old, new) to this file")
     x = sub.add_parser("revalidate", help="re-validate stored venue deals against the page each cites with today's "
                                           "ingest rules (page_checks) and expire what the page rules out: another "
                                           "country's site, a footnote keeping it from this branch, a passed date or "
@@ -632,6 +647,12 @@ def main(argv=None) -> int:
                                            "items, head-noun family, item ceilings, 'from' prices, brunch-menu items, "
                                            "shared_menu caveat); no fetching, no LLM")
     x.add_argument("--dry-run", action="store_true")
+    x = sub.add_parser("menu-items", help="San Francisco pilot: regular menu prices from held pages (atlas/menu_items.py); "
+                                          "no fetching; without --apply only counts, with it Haiku reads up to --usd")
+    x.add_argument("--apply", action="store_true")
+    x.add_argument("--recheck", action="store_true", help="only compare the stored items with the newest held pages; no model")
+    x.add_argument("--usd", type=float, default=2.6, help="stop reading at this list-price cost (0.1%% of a week)")
+    x.add_argument("--limit", type=int, help="read at most this many pages")
     x = sub.add_parser("venue-layers", help="Overture places, NYC DOHMH inspections and NY SLA licences over the box's "
                                             "venues: websites, phones, new venues, possibly-closed and alcohol flags "
                                             "(network: bulk open data, no LLM; downloads cached in data/cache)")
@@ -710,6 +731,8 @@ def main(argv=None) -> int:
                                                        "date (the reader's last change)")
     x.add_argument("--days", type=float, default=30.0, help="with --reread: leave out a site read in full in the last "
                                                             "N days (default 30)")
+    x.add_argument("--urls-file", default="", help="(2026-12-22) with --reread: only the home addresses in this file, "
+                                                   "one a line, in its order (a ranked list; --sites takes the first N)")
     x = sub.add_parser("rolling-rebuild", help="one-off: rebuild the stored rows of every rolling day-by-day specials "
                                                "page from its newest stored text (atlas/rolling.py; no fetch): the "
                                                "parser's rows written, the rows they replace retired, never a row "
@@ -766,6 +789,7 @@ def main(argv=None) -> int:
                    help="clear this host (or shared-platform path) so it may be asked again; repeatable")
     x.add_argument("--all", action="store_true", help="also list keys that rested before and are not resting now")
     x.add_argument("--json", action="store_true")
+    sub.add_parser("closed-sites", help="venues whose own stored pages say they closed for good, on the closed list search obeys")
     x = sub.add_parser("refresh-status", help="one page: links, pages due / overdue, refusals, verdicts, the last "
                                               "refresh run's reads, LLM calls and ledger cost")
     x.add_argument("--json", action="store_true")
@@ -976,6 +1000,10 @@ def main(argv=None) -> int:
     eval_recall.add_parser(sub)     # (2026-12-04) eval-recall: the change test's recall half
     from . import unread_verdicts
     unread_verdicts.add_parser(sub)     # (2026-12-06) unread-verdicts: verdicts written while the model was limited
+    from . import unreached
+    unreached.add_parser(sub)       # (2026-12-22) unreached: sites that gave no answer, looked up and made due again
+    from . import walls
+    walls.add_parser(sub)
     from . import throttle_refusals
     throttle_refusals.add_parser(sub)   # (2026-12-06) throttle-refusals: refusals recorded from a 429 taken back
     from . import offer_terms
@@ -998,6 +1026,8 @@ def main(argv=None) -> int:
     row_check.add_parser(sub)       # (2026-12-09) row-check: new rows checked as stored; staged rows settled
     from . import one_day
     one_day.add_parser(sub)         # (2026-12-21) one-day: held rows their page lists under a date, stored for it
+    from . import holiday_end
+    holiday_end.add_parser(sub)     # (2026-12-22) holiday-end: a holiday's offer with no end ends that day
     from . import adjudicate
     adjudicate.add_parser(sub)      # (2026-12-11) adjudicate: held rows read by two machine readers, no human step
     x = sub.add_parser("carried-audit", help="(2026-12-10, atlas/carried_audit.py) N random carried served deals: page "
@@ -1019,10 +1049,14 @@ def main(argv=None) -> int:
     fsq.add_parser(sub)             # (2026-12-14) fsq: Foursquare OS Places layer (download, extract, backfill, counts)
     from . import national
     national.add_parser(sub)        # (2026-12-14) national / coverage: the national onboarding loop and coverage report
+    from . import city_health
+    city_health.add_parser(sub)     # (2026-12-22) city-health --area: one area of the coverage report
     from . import chain_repair
     chain_repair.add_parser(sub)    # (2026-12-06) chain-repair: chain offers' terms repaired / held from stored text
     from . import chain_regions
     chain_regions.add_parser(sub)   # (2026-12-21) chain-regions: where chain offers run / cost more, from stored text
+    from . import chain_lists
+    chain_lists.add_parser(sub)     # (2026-12-22) chain-lists: the chains' own branch lists against our map
     from . import growth_report
     growth_report.add_parser(sub)   # (2026-12-21) growth: external clients, asks, channels; reads Cloudflare analytics
     a = ap.parse_args(argv)
@@ -1043,7 +1077,7 @@ def main(argv=None) -> int:
             with netguard.store_only(job, allow_llm=job in ("rolling-rebuild --classify", "page-set --ask", "catch-up",
                                                             "page-set-replay --second-look", "unit-read",
                                                             "unit-check", "row-check", "one-day", "carried-recheck",
-                                                            "adjudicate", "restore-retired")):
+                                                            "adjudicate", "restore-retired", "menu-items")):
                 return _usage_exit(a, _run(a, ap))
         return _usage_exit(a, _run(a, ap))
     finally:
@@ -1069,7 +1103,7 @@ def _usage_exit(a, rc) -> int:
 
 # (2026-11-27, docs/DECISIONS.md "Store-only jobs cannot reach the network") the commands documented as working from
 # the graph alone run inside netguard.store_only: no socket, no model call, no networked subprocess
-STORE_ONLY = ("rolling-rebuild", "drop-non-us", "housekeep", "request-log-prune", "refresh-status", "coverage",
+STORE_ONLY = ("rolling-rebuild", "drop-non-us", "housekeep", "request-log-prune", "refresh-status", "coverage", "closed-sites",
               "deal-override", "deal-overrides", "repoint-dead", "own-source", "chain-agree", "hosts", "status", "outcomes",
               "windows", "registry-gaps", "brands", "hours-check", "menu-repair", "reread", "catch-up",
               "page-set-trial", "unretire-still-on-page", "restore-source-retired", "hold-unpriced",
@@ -1115,6 +1149,8 @@ STORE_ONLY = ("rolling-rebuild", "drop-non-us", "housekeep", "request-log-prune"
               "row-check",
               # (2026-12-21, atlas/one_day.py) stored rows and page texts; --apply runs the row check
               "one-day",
+              # (2026-12-22, atlas/holiday_end.py) stored rows only
+              "holiday-end",
               # (2026-12-10, atlas/carried_audit.py) stored rows and page texts; asks the model, no socket of its own
               "carried-recheck",
               # (2026-12-11, atlas/adjudicate.py) stored rows and page texts; asks the model, no socket of its own
@@ -1122,7 +1158,9 @@ STORE_ONLY = ("rolling-rebuild", "drop-non-us", "housekeep", "request-log-prune"
               # (2026-12-15, atlas/restore_retired.py) the same, for page-set retirements
               "restore-retired",
               # (2026-12-15, atlas/market.py) the market-data bank's files only; not even the store
-              "market-export")
+              "market-export",
+              # (2026-12-23, atlas/menu_items.py) stored page texts; asks the model, no socket of its own
+              "menu-items")
 
 
 def store_only_job(a) -> str | None:
@@ -1149,6 +1187,8 @@ def store_only_job(a) -> str | None:
     # (review of #79) also documented as no network: the rescreen's dry run, the audit's scoring
     if c == "rescreen" and getattr(a, "dry_run", False):
         return "rescreen --dry-run"
+    if c == "city-health":
+        return c
     if c == "refresh-audit" and getattr(a, "score", None):
         return "refresh-audit --score"
     return None
@@ -1251,6 +1291,9 @@ def _run(a, ap) -> int:
     if a.cmd == "one-day":
         from . import one_day
         return one_day.cli(a)
+    if a.cmd == "holiday-end":
+        from . import holiday_end
+        return holiday_end.cli(a)
     if a.cmd == "adjudicate":
         from . import adjudicate
         return adjudicate.cli(a)
@@ -1273,6 +1316,13 @@ def _run(a, ap) -> int:
     if a.cmd == "growth":
         from . import growth_report
         return growth_report.cli(a)
+    if a.cmd == "menu-items":
+        from . import menu_items
+        print(json.dumps(menu_items.run(store.connect(), apply=a.apply, usd=a.usd, limit=a.limit, recheck_only=a.recheck), indent=1))
+        return 0
+    if a.cmd == "chain-lists":
+        from . import chain_lists
+        return chain_lists.cli(a)
     if a.cmd == "chain-regions":
         from . import chain_regions
         return chain_regions.cli(a)
@@ -1301,6 +1351,9 @@ def _run(a, ap) -> int:
     if a.cmd == "fsq":
         from . import fsq
         return fsq.cli(a)
+    if a.cmd == "city-health":
+        from . import city_health
+        return city_health.cli(a)
     if a.cmd in ("national", "coverage"):
         from . import national
         return national.cli(a)
@@ -1316,6 +1369,12 @@ def _run(a, ap) -> int:
     if a.cmd == "unread-verdicts":
         from . import unread_verdicts
         return unread_verdicts.cli(a)
+    if a.cmd == "unreached":
+        from . import unreached
+        return unreached.cli(a)
+    if a.cmd == "walls":
+        from . import walls
+        return walls.cli(a)
     if a.cmd == "throttle-refusals":
         from . import throttle_refusals
         return throttle_refusals.cli(a)
@@ -1646,9 +1705,11 @@ def _run(a, ap) -> int:
             if not a.sites or a.sites <= 0 or a.no_extract:
                 print(json.dumps({"error": "--reread needs --sites N (and reads with the model: no --no-extract)"}))
                 return 2
+            from pathlib import Path
             kw = dict(sites=a.sites, days=a.days, max_requests=a.max_requests, wall_s=a.wall, usd=a.usd,
                       screened=tuple(x.strip() for x in a.reread_screened.split(",") if x.strip()),
-                      before=a.read_before)
+                      before=a.read_before,
+                      urls=Path(a.urls_file).read_text().split() if a.urls_file else None)
             try:        # (review of #224) a bad --read-before or verdict list is refused before anything runs
                 rescreen.read_candidates(con, urls=[], screened=kw["screened"], before=kw["before"])
             except ValueError as ex:
@@ -1899,7 +1960,7 @@ def _run(a, ap) -> int:
     if a.cmd == "retag":
         from . import discover
         out = discover.retag(dry_run=a.dry_run, dims=[d.strip() for d in a.dims.split(",") if d.strip()] or None,
-                             add_only=a.add_only)
+                             add_only=a.add_only, log=a.log)
         for x in out.pop("examples"):
             print("  " + x)
         if a.llm_usd > 0:
@@ -1910,6 +1971,10 @@ def _run(a, ap) -> int:
             d = dishes_backfill(store.connect())
             out["dishes"] = {k: d.get(k) for k in ("changed", "linked", "kind_only", "unlinked", "orphans_removed")}
         print(json.dumps(out))
+        return 0
+    if a.cmd == "closed-sites":
+        from . import offer_checks
+        print(json.dumps(offer_checks.closed_sites(store.connect(), datetime.now(timezone.utc).strftime("%Y-%m-%d"))))
         return 0
     if a.cmd == "housekeep":
         print(json.dumps(housekeep(store.connect(), dry_run=not a.apply, keep_days=a.keep_days)))

@@ -14,11 +14,16 @@ import argparse
 import json
 import math
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from . import spots
 
 # ---- what we load (venues.py re-exports these) ----
 AMENITIES = ("fast_food", "restaurant", "cafe", "bar", "pub", "food_court", "ice_cream", "biergarten", "nightclub")
@@ -95,14 +100,51 @@ def build_extract(pbf: str, poly: str, out: str) -> dict:
     rd = osmium.io.Reader(pbf, osmium.osm.osm_entity_bits.NOTHING)
     osm_date = rd.header().get("osmosis_replication_timestamp") or ""
     rd.close()
-    write_extract(out, rows, read_poly(poly), source=os.path.basename(pbf), osm_date=osm_date)
+    write_extract(out, rows, read_poly(poly), read_spots(pbf), source=os.path.basename(pbf), osm_date=osm_date)
     return {"elements": len(rows), "ways": len(ways), "relations_skipped": n_rel, "osm_date": osm_date,
             "bytes": os.path.getsize(out), "wall_s": round(time.monotonic() - t0, 1)}
 
 
-def write_extract(out: str, rows, rings, **meta) -> None:
-    """The extract file: rows (type, id, lat, lon, tags) indexed by tile, the boundary rings and `meta`; written
-    to a .part file and moved into place, so a server never reads half a file."""
+def read_spots(pbf: str):
+    """The `spot` rows (spots.py) of a PBF: named malls, parks, venues ... at the middle of their outline, and one
+    address per block and 0.02-degree square of each street. osmium-tool first cuts the file down to those objects, so
+    the node positions of their outlines fit in memory."""
+    import osmium                                            # noqa: PLC0415 - optional, only for this build
+    want = ["nwr/addr:housenumber"] + [f"nwr/{k}" + ("" if v is True else "=" + ",".join(sorted(v)))
+                                       for k, v in spots.KINDS.items()]
+    tool = os.environ.get("ATLAS_OSMIUM") or shutil.which("osmium") or "/opt/homebrew/bin/osmium"
+    outline = lambda way: [(n.lat, n.lon) for n in way.nodes if n.location.valid()]  # noqa: E731
+    seen: set[int] = set()
+    with tempfile.TemporaryDirectory() as d:
+        cut, at = os.path.join(d, "spots.osm.pbf"), "sparse_file_array," + os.path.join(d, "nodes")   # not in memory
+        subprocess.run([tool, "tags-filter", pbf, *want, "-o", cut, "--no-progress"], check=True)
+        member = {m.ref: [] for o in osmium.FileProcessor(cut, osmium.osm.RELATION) for m in o.members
+                  if m.type == "w" and m.role in ("outer", "")}
+        for o in osmium.FileProcessor(cut, osmium.osm.NODE | osmium.osm.WAY).with_locations(at + "1") \
+                .with_filter(osmium.filter.EntityFilter(osmium.osm.WAY)).with_filter(osmium.filter.IdFilter(member)):
+            member[o.id] = outline(o)
+        for o in osmium.FileProcessor(cut).with_locations(at + "2") \
+                .with_filter(osmium.filter.KeyFilter("name", "addr:housenumber")):
+            tags = dict(o.tags)
+            if o.is_node():
+                pts = [(o.location.lat, o.location.lon)]
+            elif o.is_way():                # (one corner of a house is enough: the whole outline of 37 million is slow)
+                pts = outline(o) if spots.is_named(tags) else [(x.lat, x.lon) for x in (o.nodes[0],) if x.location.valid()]
+            else:
+                pts = [x for m in o.members if m.type == "w" for x in member.get(m.ref, ())]
+            if not pts:
+                continue
+            la, lo = [x[0] for x in pts], [x[1] for x in pts]
+            for r in spots.spot_rows(tags, (min(la) + max(la)) / 2, (min(lo) + max(lo)) / 2):
+                h = hash((r[0], r[1], r[2] // 200, r[3] // 200, r[4]))      # (addresses: one per block and square)
+                if r[1] < 0 or h not in seen:
+                    seen.add(h)
+                    yield r
+
+
+def write_extract(out: str, rows, rings, named=(), **meta) -> None:
+    """The extract file: rows (type, id, lat, lon, tags) indexed by tile, the spots.py rows,
+    the boundary rings and `meta`; written to a .part file and moved into place, so a server never reads half a file."""
     tmp = out + ".part"
     if os.path.exists(tmp):
         os.remove(tmp)
@@ -114,6 +156,10 @@ def write_extract(out: str, rows, rings, **meta) -> None:
                         [(ty, i, round(la, 7), round(lo, 7), tile_of(la, lo), json.dumps(tg, ensure_ascii=False))
                          for ty, i, la, lo, tg in rows])
         con.execute("CREATE INDEX el_tile ON el(tile)")
+        con.execute(spots.SCHEMA)
+        con.execute("CREATE TEMP TABLE t AS SELECT * FROM spot")
+        con.executemany("INSERT INTO t VALUES (?,?,?,?,?,?,?)", named)
+        con.execute("INSERT OR IGNORE INTO spot SELECT * FROM t ORDER BY k, n, lat, lon")
         built = datetime.now(timezone.utc).isoformat(timespec="seconds")
         con.executemany("INSERT INTO meta VALUES (?,?)", list({**meta, "built_at": built, "rings": json.dumps(rings),
                                                               "licence": "ODbL 1.0, (c) OpenStreetMap contributors"}.items()))

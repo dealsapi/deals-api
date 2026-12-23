@@ -36,7 +36,7 @@ lines, its summary, its title). The extraction's `gates` (tags dim 'gate', serve
 on their own: a bare gate has no value and was often loose ("minimum of 6 wings" and "no minimum" both gated
 min_spend). Nothing is guessed: a clause in a
 negative ("no minimum", "not valid during happy hour"), a "dine in & to go", a row naming two meal periods or an
-"all-day happy hour" gives no condition, and a quote line that names another offer's price is not read. `day_part` is stored only for a row with NO stored hours: clock hours, when stored, are the limit.
+"all-day happy hour" gives no condition (an event that turns the deal off is a `limit`), and a quote line that names another offer's price is not read. `day_part` is stored only for a row with NO stored hours: clock hours, when stored, are the limit.
 
     derive(row, quotes) -> [condition dict]               pure
     write_conditions(con, deal_id) -> int                 one deal, from its stored row (store.upsert_deal calls it)
@@ -57,8 +57,7 @@ import os
 import re
 
 SWITCH = "ATLAS_CONDITIONS"
-RULES = 3                       # bump when a rule changes what derive() returns: every stored sig then goes stale
-                                # (2: the review of #137; 3: price-terms, the 12-06 evening gate's title-only terms)
+RULES = 4                       # bump when a rule changes what derive() returns: every stored sig then goes stale
 KINDS = ("discount", "min_spend", "audience", "with_purchase", "location_in_venue", "dine_in_only", "day_part",
          "during_event", "limit")
 COLS = ("deal_id", "ord", "kind", "value", "amount", "applies_to", "text", "source", "sig")
@@ -72,7 +71,7 @@ def on() -> bool:
 
 
 # ---------------------------------------------------------------- the rules (pure)
-_NEG = re.compile(r"(?:\bnot?\b|\bnon[- ]?|\bwithout\b|\bexclud\w+|\bexcept\b|\bother than\b|\bunless\b|\bcannot\b|"
+_NEG = re.compile(r"(?:\b(?:paused?|suspended|unavailable)\b|\bnot?\b|\bnon[- ]?|\bwithout\b|\bexclud\w+|\bexcept\b|\bother than\b|\bunless\b|\bcannot\b|"
                   r"\bcan'?t\b|\bnever\b)[\w ,'’/&-]{0,40}$", re.I)
 # (review of #137) said of the thing just named: "lunch special excluded", "kids menu not included"
 _NEG_AFTER = re.compile(r"^\s*(?:items?\s+|menu\s+)?(?:(?:is|are)\s+)?(?:excluded|not (?:included|available|valid|offered)|"
@@ -421,6 +420,24 @@ def _discounts(text: str) -> list[tuple[str, float, str | None, int, int]]:
     return out
 
 
+def groups_only(con, ids: list[str]) -> dict[str, list[str]]:
+    """{deal_id: ["military only"]} for the rows only some people can get whose title does not name them: what a page
+    that lists the row must say beside it (rank.condition_of, as an answer does)."""
+    from . import ontology as _onto, rank as _rank, store as _store
+    out: dict[str, list[str]] = {}
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        qs = ",".join("?" * len(chunk))
+        tags, ev = _store.deal_tags(con, chunk), {}
+        for r in con.execute(f"SELECT deal_id, quote FROM evidence WHERE deal_id IN ({qs})", chunk):
+            ev.setdefault(r[0], []).append({"quote": r[1]})
+        for did, title, summary, days in con.execute(f"SELECT deal_id, title, summary, days FROM deals WHERE deal_id IN ({qs})", chunk):
+            said = _rank.condition_of({"title": title, "summary": summary, "days": days, "tags": tags.get(did, {}), "evidence": ev.get(did)}) or ""
+            if said.endswith(" only") and not _onto.tag(title)["audience"]:
+                out[did] = [said]
+    return out
+
+
 def _names_audience(text: str, aid: str) -> bool:
     """Do these words name the group at all (the facet's own words, with no context asked)?"""
     from . import ontology as _onto
@@ -432,6 +449,58 @@ def _names_audience(text: str, aid: str) -> bool:
                                    r"\bcard\b", re.I),
          "coupon_holders": re.compile(r"\bcoupons?\b", re.I)}.get(aid)
     return bool(rx and rx.search(text.lower()))
+
+
+# ---- (2026-12-22, the owner's test: going there knowing only what we show, can they get it?) A group that alone can get the
+# deal is every audience above but the unrestricted ones (kids eat free). "Bar only" or "limit 2" is none
+_GROUP_WORDS = {                # bare words of a limit already known to be one, where the facet's rules want a context
+    "members": r"\bmembers?(?:hip)?\b|\b(?:rewards?|loyalty) (?:program|club)\b", "ladies": r"\bladies\b", "locals": r"\blocals\b",
+    "new_customers": _NEW.pattern + r"|\bfirst[- ](?:time|visit|order|purchase)\b", "ticket_holder": r"\btickets?\b",
+    "employee": r"\bemployees?\b|\bstaff only\b", "cardholders": _CARDHOLDERS.pattern, "coupon_holders": r"\bcoupons?\b(?! code)"}
+_GROUP_NOT = re.compile(r"\b(?:not?|cannot|can'?t|never|excl\w+|except)\b", re.I)
+_GROUP_OUT = re.compile(r"(?: (?!only\b)[\w'-]+){0,2} (?:not included|excluded)\b", re.I)       # "locals tower not included"
+
+
+def groups_in(text: str | None, page: bool = False) -> list[str]:
+    """The audience ids these limits (";" between) keep the offer to; page: every group a page's text names. Pure."""
+    from . import ontology as _onto
+    facet = {e["id"]: r for e, r in _onto._RX["audience"]}
+    out, parts = [], [str(text or "").lower()] if page else str(text or "").lower().split(";")
+    for aid in AUDIENCE_NAMES:
+        rx = re.compile(_GROUP_WORDS[aid], re.I) if aid in _GROUP_WORDS else facet[aid]
+        hits = [(c, m) for c in parts for m in [rx.search(c)] if m] if _onto.restricted(aid) else []
+        if not page and aid == "employee" and {"healthcare", "industry", "teacher"} & set(out):
+            continue                           # "health care employee badge": one group, not two
+        if any(page or not _GROUP_NOT.search(c[:m.start()]) and not _GROUP_OUT.match(c[m.end():]) for c, m in hits):
+            out.append(aid)
+    return out
+
+
+def groups_note(aids: list[str]) -> str:
+    """These groups as a limit derive() reads back, whatever words the page used. Pure."""
+    who = [AUDIENCE_NAMES[a] for a in aids if a != "coupon_holders"]
+    return "; ".join(([f"for {' or '.join(who)} only"] if who else []) + (["coupon required"] if "coupon_holders" in aids else []))
+
+
+def shown_groups(row: dict, quotes=()) -> set[str]:
+    """The groups an answer names for this row. Pure."""
+    return {c["value"] for c in derive(row, quotes) if c["kind"] == "audience"} - {"kids"}
+
+
+_AGE = re.compile(r"(?<![$\d])[5-7]\d ?(?:\+|(?:years )?(?:and|or|&) (?:older|over|up|above)\b)", re.I)       # "62 and older", "55+"
+
+
+def keep_groups(con, deal_id: str, row: dict, quotes, page_text: str | None) -> None:
+    """A new read of a stored row that leaves out the group the row is for gets it back, unless the page it was read
+    from no longer names that group, or the new words name a group themselves (the next offer on the page). Mutates `row`."""
+    words = f"{row.get('title')}. {row.get('summary')}"
+    if _AGE.search(words) or groups_in(words, page=True):
+        return
+    had = {c["value"] for c in of(con, deal_id) if c["kind"] == "audience"} - shown_groups(row, quotes)
+    named = groups_in(page_text, page=True) if page_text else list(AUDIENCE_NAMES)
+    lost = [a for a, name in AUDIENCE_NAMES.items() if name in had and a in named]
+    if lost:
+        row["summary"] = with_note(row, groups_note(lost))["summary"]
 
 
 def day_part_of(row: dict) -> tuple[str, str, str] | None:
@@ -467,7 +536,7 @@ def derive(row: dict, quotes=()) -> list[dict]:
 
     def add(kind, value, amount, text, source, applies_to=None):
         if not any(c["kind"] == kind and c["value"] == value and c["amount"] == amount and
-                   c["applies_to"] == applies_to for c in out):
+                   c["applies_to"] == applies_to and (kind != "limit" or c["text"] == text) for c in out):
             out.append({"kind": kind, "value": value, "amount": amount, "applies_to": applies_to,
                         "text": (text or None), "source": source})
 
@@ -568,14 +637,53 @@ def derive(row: dict, quotes=()) -> list[dict]:
         if m and not _negated(t, m.start()):
             add("limit", None, None, _clause(t, m.start(), m.end()), src)
             break
+    # ---- limit: what the reader noted and no rule above read; an event that turns the deal off ("not on game days")
+    said = {w for x in out if x["kind"] != "discount" for w in _NOTE_WORDS.findall((x["text"] or "").lower())}
+    off = [_clause(row["summary"][m.start():], 0, len(m[0])) for m in _EVENT_OFF.finditer(row["summary"])]
+    for c in dict.fromkeys(note_of(row["summary"]) + off):
+        if not said.issuperset(_NOTE_WORDS.findall(_NOTE_VERB.sub("", c.lower()))):
+            add("limit", None, None, c, "summary")
     out.sort(key=lambda c: KINDS.index(c["kind"]))
     return out[:MAX_CONDITIONS]
 
 
-def _row_for(row: dict) -> dict:
-    """The fields derive() reads, from a stored or a served row (its items too: quote_times.row_terms takes the
-    row's own prices from them, which decides whether a quote line is the row's)."""
-    return {k: row.get(k) for k in ("title", "summary", "items", "start_time", "end_time")}
+# the reader's own condition note: ingest keeps it as the summary's closing parenthesis ("(requires any brunch entree)")
+_NOTE = re.compile(r"\s*\(((?:[^()]|\([^()]*\))*)\)[\s.]*$")
+_NOTE_LIMITS = re.compile(r"\b(?:only|excl\w+|except|not? (?:valid|available|offered|substitut\w+|combin\w+|to[- ]?go|take[- ]?out)|"
+                          r"not during|can(?:not|'t)|must|requir\w+|with (?:a |an |any |the )?purchase|purchase of|minimum|maximum|min\.?|"
+                          r"at (?:the )?(?:bar|counter)|participating|while supplies|per (?:person|table|guest|party|check)|"
+                          r"whole table|ages? \d+|\d+ minutes?|members?|mention|reservations?|dine[- ]?in|in[- ]house|"
+                          r"pick[- ]?up|carry[- ]?out|take[- ]?out)\b", re.I)
+_NOTE_ASIDE = re.compile(r"\b(?:page|listed|listing|excerpt|heading|conflict\w*|wording|text|stated?|not a deal)\b|^no (?:code|app|limit|minimum|purchase)\b", re.I)
+
+_EVENT_OFF = re.compile(r"\b(?:not|never|except(?:ing)?|exclud\w*|paused?|unavailable|suspended)\b[^.;()]{0,80}?"
+                        r"\b(?:games?|matche?s?|shows?|concerts?|events?|season)\b(?: (?:day|night)s?)?", re.I)
+_NOTE_WORDS = re.compile(r"[^\W\d_]{3,}|\d+")
+_NOTE_VERB = re.compile(r"\b(?:requir\w+|must|valid|only)\b")
+
+
+def note_of(summary: str | None) -> list[str]:
+    """The limits in a summary's closing parenthesis, one per clause: not the menu's description ("includes soup"),
+    nor the reader's remark about the page. Pure."""
+    m = _NOTE.search(str(summary or ""))
+    return [c for c in (re.sub(r"\s+", " ", x).strip(" .") for x in (m.group(1).split(";") if m else ()))
+            if c and len(c) <= TEXT_MAX and _NOTE_LIMITS.search(c) and not _NOTE_ASIDE.search(c)]
+
+
+def with_note(row: dict, note: str) -> dict:
+    """The row with one more limit in its summary's closing parenthesis. Pure."""
+    note = re.sub(r"\s*[()]+\s*", ", ", str(note)).strip(" ,.")
+    s = str(row.get("summary") or row.get("title") or "").strip()
+    m = _NOTE.search(s)
+    return {**row, "summary": f"{s[:m.start()]} ({m.group(1)}; {note})" if m else f"{s.rstrip(' .')} ({note})"}
+
+
+def without_note(row: dict, words: str) -> dict:
+    """The row without the clauses of its summary's closing parenthesis that these words name. Pure."""
+    s, gone = str(row.get("summary") or ""), re.sub(r"\s+", " ", str(words)).lower()
+    m = _NOTE.search(s)
+    left = [c.strip() for c in m.group(1).split(";") if c.strip(" .").lower() not in gone] if m else []
+    return {**row, "summary": s[:m.start()] + (f" ({'; '.join(left)})" if left else "")} if m else row
 
 
 # ---------------------------------------------------------------- the stored rows

@@ -1,0 +1,169 @@
+/* dealsapi.dev as a till receipt: one narrow font, one paper, dashed rules, prices at the right edge, an hours bar under
+   each deal. The look is all here (map.css has the map's part); dealfinder/receipt.py has the empty elements it draws on.
+   Words that only decorate (the hour scale, the key, the bands) are `content` here, so the pages' own text stays as is. */
+@font-face{font-family:Iosevka;src:url(/assets/fonts/iosevka-latin.woff2) format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:Iosevka;src:url(/assets/fonts/iosevka-latin-700.woff2) format("woff2");font-weight:700;font-display:swap}
+:root{color-scheme:light dark;--bg:#c4c7c9;--paper:#fdfdfb;--fg:#1b1b1d;--muted:#55565a;--line:#77787c;--tick:#c4c5c7;
+--text:Iosevka,ui-monospace,Menlo,Consolas,"Liberation Mono",monospace;--strip:25.5rem;--pad:14px;--gap:20px}
+@media(prefers-color-scheme:dark){:root{--bg:#0c0d0e;--paper:#222326;--fg:#ececea;--muted:#b2b3b6;--line:#8d8e92;--tick:#505156}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{-webkit-text-size-adjust:100%;scroll-padding-top:34px}
+body{margin:0;overflow-wrap:break-word;background:var(--bg);color:var(--fg);font:16px/1.35 var(--text);padding:8px}
+a{color:inherit;text-underline-offset:.2em;overflow-wrap:anywhere}
+a:hover{text-decoration-thickness:2px}
+:focus-visible{outline:3px solid var(--fg);outline-offset:2px}
+code,pre,small{font:inherit}
+code{overflow-wrap:anywhere}
+p{margin:.8em 0}
+ul,ol{padding-left:2ch;margin:.8em 0}ul{list-style:"* "}li{margin:.35em 0}
+:where(p>a:only-child:not(.button)){padding-block:.6em}
+:is(.links,.crumbs) a{display:inline-block;line-height:44px}
+
+/* ---- paper ---- */
+.top,.paper,.strip,.doc main,footer{background:var(--paper);padding-inline:var(--pad);max-width:31rem;margin-inline:auto}
+.paper,.strip,.doc main{display:flow-root;padding-bottom:1px}
+.top{padding-top:14px;text-align:center}
+.brand{display:inline-block;font-size:26px;line-height:44px;font-weight:700;text-transform:uppercase;text-decoration:none;transform:scaleY(1.7);margin-block:8px 10px}
+/* the logo is drawn by the stylesheet: decoration beside the name, nothing for a reader of the text */
+.brand::before{content:"";display:inline-block;width:40px;height:40px;margin-right:.6ch;vertical-align:middle;background:url(/assets/logo.svg) center/contain no-repeat;transform:scaleY(calc(1/1.7));margin-block:-10px}
+nav{display:flex;flex-wrap:wrap;justify-content:center;gap:0 1.5ch;font-size:clamp(13px,3.7vw,15px)}
+nav a{display:inline-flex;align-items:center;min-height:44px}
+nav a[aria-current]{font-weight:700;text-decoration:none}
+footer{padding-block:6px 20px;text-align:center}
+footer p:first-child{border-top:1px dashed var(--line);padding-top:1.2em}
+
+/* ---- headings and rules ---- */
+h1{font-size:19px;line-height:1.35;text-align:center;text-transform:uppercase;text-wrap:balance;margin:.8em 0}
+h1 .sub{display:block;font-weight:400;text-transform:none}
+h2{font-size:17px;line-height:1.35;text-transform:uppercase;text-wrap:balance;margin:1.6em 0 .7em;padding:.6em 0;border-block:1px dashed var(--line)}
+h3{font-size:16px;text-transform:uppercase;margin:1.4em 0 .5em}h4{font-size:16px;margin:1.2em 0 .3em}
+:is(h1,h2,h3,h4) code{text-transform:none}
+.tonear{text-align:center;margin:.3em 0}.tonear a{display:inline-flex;align-items:center;min-height:44px;font-weight:700}
+.strip>h2:first-child,.strip>h3:first-child{margin-top:0;border-top:0}
+.crumbs{font-size:14px;margin:.5em 0}.crumbs small{color:inherit}
+.asof,.type,.enum,small{color:var(--muted)}
+.button{display:flex;align-items:center;justify-content:center;min-height:44px;border:1px solid var(--fg);padding:0 1ch;font-weight:700;text-decoration:none;text-align:center}
+.button:hover{background:var(--fg);color:var(--paper)}
+p:has(>.button){display:flex;flex-wrap:wrap;gap:10px}p>.button{flex:1 1 auto}
+pre{margin:.8em 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;border-block:1px dashed var(--line);padding:.6em 0}
+h2+pre,.slip+pre{border-top:0;margin-top:0;padding-top:0}
+.schema{padding-left:0;list-style:none}.schema .schema{padding-left:2ch}
+.req{font-weight:700}.tool,.op{border-top:1px dashed var(--line);margin-top:1.4em}
+.tag::before{content:"("}.tag::after{content:")"}
+
+/* a line that opens: the full answer on the home page, the map's filters */
+:is(.paper>details,.tools)>summary{min-height:44px;display:flex;align-items:center;gap:1ch;cursor:pointer;font-weight:700}
+:is(.paper>details,.tools)>summary::before{content:"+"}:is(.paper>details,.tools)[open]>summary::before{content:"\2212"}summary::-webkit-details-marker{display:none}
+
+/* ---- lines with the figure at the right edge ---- */
+.jump{display:flex;flex-wrap:wrap;align-items:center;gap:0 2ch}
+.jump a{display:inline-flex;align-items:center;gap:1ch;min-height:44px;padding:0}.jump span{flex:none}
+.sums{display:block;border-bottom:3px double var(--fg)}
+.sums a{display:flex;justify-content:space-between;gap:2ch}
+
+/* ---- tables of figures ---- */
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;vertical-align:bottom;padding:4px 6px 4px 0}
+table:not(.stack){font-size:14px}table:not(.stack) th{border-bottom:1px dashed var(--line)}
+table:not(.stack) :is(td,th):last-child{padding-right:0}
+.sums :is(td,th):not(:first-child),.figures :is(td,th):not(:first-child){text-align:right}
+@media(max-width:480px){.figures,.figures :is(thead,tbody,tr,td){display:block}.figures thead{display:none}
+.figures tr{padding-block:6px;border-bottom:1px dashed var(--line)}.figures td{padding:0;border:0!important}.figures td:first-child{font-weight:700}
+.figures tr>td:not(:first-child){display:inline;text-align:left}.figures td:nth-child(2)::before{content:"on our map "}.figures td:nth-child(3)::before{content:" · with a website "}
+.figures td:nth-child(4)::before{content:" · sites read "}.figures td:nth-child(5)::before{content:" · with a deal "}.figures td:nth-child(6)::before{content:" · "}}
+table.sums{display:table}table.sums a,:is(h3,h4)>a:only-child{display:flex;align-items:center;min-height:44px}table.sums td{vertical-align:middle}
+
+/* ---- deals: one item, its detail indented under it, like an order and its extras ---- */
+.stack,.stack tbody,.stack thead,.stack thead tr{display:block}
+.stack thead{position:sticky;top:0;z-index:2;background:var(--paper);border-bottom:1px solid var(--line);padding-block:3px}
+.stack thead th{padding:0;font-size:0;line-height:0}.stack thead th:not(:has(.scale)){position:absolute;clip-path:inset(50%)}
+.stack thead th:has(.scale){display:block}
+.scale{display:flex;justify-content:space-between;font-size:14px;line-height:20px;font-weight:400}
+.scale span{width:0;display:flex;justify-content:center}
+.scale span:first-child{justify-content:flex-start}.scale span:last-child{justify-content:flex-end}
+.scale span:nth-child(1)::after{content:"11am"}.scale span:nth-child(2)::after{content:"1"}.scale span:nth-child(3)::after{content:"3"}
+.scale span:nth-child(4)::after{content:"5"}.scale span:nth-child(5)::after{content:"7"}.scale span:nth-child(6)::after{content:"9"}
+.scale span:nth-child(7)::after{content:"11pm"}
+tbody[data-n]::before{display:flex;justify-content:space-between;font-weight:700;text-transform:uppercase;padding:4px 1ch;margin-top:6px;border:1.5px solid var(--fg);content:"Another day: " attr(data-n)}
+tbody.now[data-n]::before{content:"On today: " attr(data-n);background:var(--fg);color:var(--paper)}
+.stack tbody tr{display:flex;flex-wrap:wrap;column-gap:2ch;padding-top:12px}
+.stack .g th{flex:1;text-align:left;text-transform:uppercase;border-bottom:1px dashed var(--line);padding:4px 0}
+.stack td{padding:0;order:4}.stack td:empty{display:none}
+.stack td:first-child{order:1;flex:1 1 50%}.stack td:first-child strong{text-transform:uppercase}
+.stack td:first-child br{display:none}.stack td:first-child small{margin-left:1ch}
+.stack td[data-l=Price]{order:2;font-weight:700;text-align:right;margin-left:auto;white-space:nowrap}
+.stack td[data-l=Deal]{order:3;flex:0 0 100%;padding-left:2ch}
+.stack .same td[data-l=Deal]{order:1;flex:1 1 60%}.stack .same::before{content:"";flex:0 0 100%;order:3}.stack tbody .same{padding-top:6px}
+.stack td[data-l=Days]{flex:1 1 auto;padding-left:2ch}
+.on::before{content:"\00b7  "}
+.stack td[data-l=Hours]{display:contents}
+.h{order:4;margin-left:auto;text-align:right}
+.stack td[data-l="Venue's page"]{order:6;flex:1 1 50%;min-width:0;overflow-wrap:anywhere}
+.stack td[data-l="Venue's page"] a{display:inline-flex;min-height:44px;padding-top:3px}
+.stack td[data-l="Last checked"]{order:7;padding-top:3px;color:var(--muted)}
+.stack td[data-l="Last checked"]::before{content:"Checked "}
+
+/* the hours bar: 11 am to 11 pm, a tick every hour. Solid today, outline another day, striped where the page gives no
+   start or end, < or > where the deal goes on past the scale */
+.b{order:5;flex:0 0 100%;display:block;position:relative;height:12px;margin-top:2px;border-bottom:1px solid var(--tick);
+background:repeating-linear-gradient(90deg,var(--tick) 0 1px,#0000 1px calc((100% - 1px)/12))}
+.b[class*=" w"]::before{content:"";position:absolute;top:1px;height:9px;left:calc(var(--s)*100%/24);width:calc(var(--w)*100%/24);background:var(--paper);border:1.5px solid var(--fg)}
+.t .b::before{background:var(--fg)}
+.b.ns::before,.b.ne::before{border-style:solid;border-width:0;background:repeating-linear-gradient(90deg,var(--fg) 0 5px,#0000 5px 9px)}
+tr:not(.t) .b:is(.ns,.ne)::before{background:repeating-linear-gradient(90deg,var(--fg) 0 1.5px,#0000 1.5px 7px);border-width:1.5px}
+.b:is(.lt,.gt)::after{position:absolute;top:-4px;left:-1.35ch;right:-1.35ch;line-height:18px;font-weight:700;content:"<"}
+.b.gt::after{content:">";text-align:right}.b.lt.gt::after{content:"< >";text-align:left;text-align-last:justify}
+.s0{--s:0}.s1{--s:1}.s2{--s:2}.s3{--s:3}.s4{--s:4}.s5{--s:5}.s6{--s:6}.s7{--s:7}.s8{--s:8}.s9{--s:9}.s10{--s:10}.s11{--s:11}.s12{--s:12}
+.s13{--s:13}.s14{--s:14}.s15{--s:15}.s16{--s:16}.s17{--s:17}.s18{--s:18}.s19{--s:19}.s20{--s:20}.s21{--s:21}.s22{--s:22}.s23{--s:23}
+.w1{--w:1}.w2{--w:2}.w3{--w:3}.w4{--w:4}.w5{--w:5}.w6{--w:6}.w7{--w:7}.w8{--w:8}.w9{--w:9}.w10{--w:10}.w11{--w:11}.w12{--w:12}
+.w13{--w:13}.w14{--w:14}.w15{--w:15}.w16{--w:16}.w17{--w:17}.w18{--w:18}.w19{--w:19}.w20{--w:20}.w21{--w:21}.w22{--w:22}.w23{--w:23}.w24{--w:24}
+/* the Food and Drinks switches: which radio is on hides the other kind's rows, and what then has none left */
+.fd{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}.fd input{position:absolute;opacity:0;width:1px;height:1px}
+.fd label{display:none;align-items:center;gap:1ch;min-height:44px;padding:0 1.5ch;border:1px solid var(--fg);cursor:pointer}
+.fd :is(#fd-b:checked~.on,#fd-f:checked~:is(.lf.on,.ld:not(.on)),#fd-d:checked~:is(.ld.on,.lf:not(.on))){display:inline-flex}
+.fd .on{background:var(--fg);color:var(--paper)}.lf::after{content:"Food"}.ld::after{content:"Drinks"}
+.fd label::before{content:"[ ]"}.fd .on::before{content:"[x]"}.fd:has(:focus-visible) label{outline:3px solid var(--fg);outline-offset:2px}
+.fd[data-n]::after{content:attr(data-n)}.fd[data-n]:has(#fd-f:checked)::after{content:attr(data-f) " of " attr(data-n)}.fd[data-n]:has(#fd-d:checked)::after{content:attr(data-d) " of " attr(data-n)}
+body:has(#fd-f:checked) :is(.od,[data-f="0"]:not(.fd),tbody:has(.g):not(:has(.t:not(.od)))),
+body:has(#fd-d:checked) :is(.of,[data-d="0"]:not(.fd),tbody:has(.g):not(:has(.t:not(.of)))){display:none!important}
+body:has(#fd-f:checked,#fd-d:checked) .n{font-size:0}body:has(#fd-f:checked) .n::after{content:attr(data-f);font-size:16px}body:has(#fd-d:checked) .n::after{content:attr(data-d);font-size:16px}
+.key{display:grid;grid-template-columns:1fr 1fr;gap:2px 2ch;margin:1em 0;color:var(--muted);font-size:14px}
+.key span{display:flex;align-items:center;gap:1ch}
+.key span::before{content:"";flex:none;width:4ch;height:9px;border:1.5px solid var(--fg)}
+.key span:nth-child(1)::before{background:var(--fg)}.key span:nth-child(1)::after{content:"on today"}
+.key span:nth-child(2)::after{content:"another day"}
+.key span:nth-child(3)::before{border:0;background:repeating-linear-gradient(90deg,var(--fg) 0 5px,#0000 5px 9px)}.key span:nth-child(3)::after{content:"no start or end"}
+.key span:nth-child(4)::before{content:"< >";border:0;height:auto;color:var(--fg);font-weight:700}.key span:nth-child(4)::after{content:"before 11, after 11"}
+
+/* the example answer on the home page, printed */
+.slip{margin-bottom:1em}
+.slip p{display:flex;justify-content:space-between;gap:2ch;margin:0}
+.slip p::before{content:attr(data-l)}.slip p::after{content:attr(data-r);text-align:right}
+.slip .v{font-weight:700;text-transform:uppercase;border-top:1px dashed var(--line);margin-top:8px;padding-top:8px}.slip .v::after{font-weight:400;text-transform:none;white-space:nowrap}
+.slip .d+p{color:var(--muted)}.slip .d+p::after{white-space:nowrap}
+.slip .sum{border-block:3px double var(--fg);margin-block:12px;padding:8px 0;font-weight:700;text-transform:uppercase;align-items:center}.slip .sum::after{font-size:26px;line-height:1}
+
+
+body:has(#fd-f:checked) tbody[data-n]::before{content:"Another day: " attr(data-f)}body:has(#fd-d:checked) tbody[data-n]::before{content:"Another day: " attr(data-d)}
+body:has(#fd-f:checked) tbody.now[data-n]::before{content:"On today: " attr(data-f)}body:has(#fd-d:checked) tbody.now[data-n]::before{content:"On today: " attr(data-d)}
+
+/* ---- a wider screen lays strips side by side instead of stretching one ---- */
+@media(min-width:760px){
+body{display:grid;justify-content:center;column-gap:var(--gap);padding:var(--gap);grid-template-rows:repeat(5,auto) 1fr;align-items:start}
+.top,.paper,footer{grid-column:1;width:100%;max-width:none}
+.cols{grid-template-columns:repeat(2,minmax(0,var(--strip)))}.cols main{display:contents}
+.strips{grid-area:1/2/-1/3;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap);align-items:start;min-width:0}.strip{width:100%;max-width:none}
+.strip>h2:first-child{padding-top:1.2em}
+.doc{grid-template-columns:18rem minmax(0,46rem);grid-template-rows:auto 1fr}
+.doc main{grid-area:1/2/-1/3;width:100%;max-width:none;padding:6px 2.5ch 20px}
+.doc h1{text-align:left}
+.cols.mapped{grid-template-rows:auto auto 1fr auto auto}.cols.mapped .strips{grid-row:4/-1;margin-top:var(--gap)}
+}
+@media(min-width:1080px){
+.cols{grid-template-columns:repeat(3,minmax(0,var(--strip)))}.strips{grid-column:2/4;grid-template-columns:repeat(2,minmax(0,1fr))}
+.strip:only-child{grid-column:1/-1}
+.doc{grid-template-columns:var(--strip) minmax(0,46rem)}
+}
+@media(max-width:300px){.key{grid-template-columns:minmax(0,1fr)}h1,h2,h3{overflow-wrap:anywhere;hyphens:auto}.slip p{flex-wrap:wrap}table.sums :is(th,td){overflow-wrap:anywhere}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

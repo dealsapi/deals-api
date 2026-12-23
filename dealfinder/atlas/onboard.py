@@ -42,6 +42,7 @@ import time
 import zipfile
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from . import store, thirdparty as _tp
@@ -207,6 +208,7 @@ def parse_name(spec: str) -> tuple[str, str | None]:
     return _norm(s), None
 
 
+@lru_cache(maxsize=1)
 def _bundled() -> dict:
     try:
         return json.loads(SEED_BOUNDS.read_text())["cities"]
@@ -550,8 +552,7 @@ def screened_keys(con) -> set[str]:
     from . import discover, screen
     cutoff = (datetime.now(timezone.utc) - timedelta(days=screen.SCREEN_DAYS)).isoformat(timespec="seconds")
     return {discover._site_key(r[0]) for r in con.execute(
-        "SELECT url FROM page_watch WHERE scope='venue' AND checked_at >= ? AND outcome IN "
-        "('screened_none','new','unchanged_304','unchanged_hash','changed','thin','rebaselined')", (cutoff,))}
+        f"SELECT url FROM page_watch WHERE {screen.SCREENED_SQL}", (cutoff,))}
 
 
 def summarise(con, vs: list[dict]) -> dict:
@@ -1181,7 +1182,8 @@ MAP_AHEAD = 2
 # locked". Waiting costs one thread some time; giving up costs the read.
 PARALLEL_BUSY_S = 90.0
 LOCK_RETRIES = 2                 # times an area cut off by the store's lock is taken again at once (what it read is stored)
-ALL_STOP = ("usage_limit", "upkeep_daily", "wall")    # a screen's stop that stops every area (usd_cap: its own share)
+ALL_STOP = ("usage_limit", "upkeep_daily", "wall", "names_down")    # a screen's stop that stops every area
+#                                                                        (usd_cap: its own share)
 
 
 class Shared:
@@ -1363,31 +1365,6 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, **kw)
     if why:
         out["stopped"] = why
     return out
-
-
-def area_status(con) -> list[dict]:
-    """For `jobs refresh-status`: each onboarded area, its pages the morning refresh reads (by map tile) and their
-    oldest and newest read."""
-    areas = [dict(r) for r in con.execute("SELECT * FROM onboarded_area ORDER BY name")]
-    if not areas:
-        return []
-    tile_area: dict[str, list[int]] = {}
-    for i, a in enumerate(areas):
-        for t in json.loads(a.get("tiles") or "[]"):
-            tile_area.setdefault(t, []).append(i)
-        a.update(pages=0, never_read=0, oldest_read=None, newest_read=None)
-    for r in con.execute("SELECT p.checked_at, v.lat, v.lon FROM page_watch p JOIN venues v ON v.venue_id=p.owner "
-                         "WHERE p.scope='venue' AND p.outcome != 'screened_none'"):
-        for i in tile_area.get(V.tile_of(r[1], r[2]), ()):
-            a = areas[i]
-            a["pages"] += 1
-            if not r[0]:
-                a["never_read"] += 1
-                continue
-            a["oldest_read"] = min(a["oldest_read"] or r[0], r[0])
-            a["newest_read"] = max(a["newest_read"] or r[0], r[0])
-    return [{k: a.get(k) for k in ("name", "status", "venues", "sites", "screened", "offer_sites", "deals", "first_at",
-                                   "last_run_at", "pages", "never_read", "oldest_read", "newest_read")} for a in areas]
 
 
 # ------------------------------------------------------------------------------------------------ command line

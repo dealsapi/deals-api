@@ -36,6 +36,7 @@ import difflib
 import re
 from datetime import datetime
 
+from .. import who as _who
 from . import ontology as _onto, store
 
 RELATIONS = ("exact", "narrower", "broader", "contains", "near")
@@ -83,9 +84,11 @@ CHAIN = ("chain", "local")
 AVOID = {"min_spend": (("min_spend",), ("min_spend",)), "membership": (("membership", "loyalty", "card"), ()),
          "app": (("app",), ()), "code": (("code",), ()), "purchase_required": ((), ("with_purchase",)),
          "dine_in_only": (("dine_in",), ("dine_in_only",)), "new_customer": (("new_customer",), ()),
-         "restricted_audience": (("student", "senior", "military", "kids"), ("audience",))}
+         "restricted_audience": (("student", "senior", "military", "kids"), ("audience",)),
+         "takeout_only": (("pickup_only", "delivery_only"), ())}        # (and the channel column: search._typed_ok)
 KEYS = ("near", "radius_m", "at", "open_only", *FACETS, "relation", "filling", "max_price", "max_price_strict", "venue", "brand",
-        "exclude", "tier", "trust", "style", "everyday", "limit", "exclude_ids", "venue_kind", "chain", "avoid")
+        "exclude", "tier", "trust", "style", "everyday", "limit", "exclude_ids", "venue_kind", "chain", "avoid",
+        *_who.KEYS)
 
 
 def schema() -> dict:
@@ -98,7 +101,7 @@ def schema() -> dict:
                 "rows that fit: no `also`, no alternatives. Dish ids: describe_ontology section=dishes.",
         "keys": {
             "near": {"type": "object", "one_of": [{"lat": "number", "lon": "number"}, {"place": "a neighbourhood, "
-                     "address, city or ZIP (resolved as place= of /v2/deals)"}], "required": True},
+                     "city or ZIP (resolved as place= of /v2/deals)"}], "required": True},
             "radius_m": {"type": "number", "range": [100, 8000],
                          "default": "1600, widened once to 2500 when thin; nothing beyond the circle is returned"},
             "at": {"type": "string", "description": "the moment the answer is for: ISO 8601 or words (\"thu 5pm\"); "
@@ -144,6 +147,7 @@ def schema() -> dict:
             "avoid": {"type": "list", "ids": list(AVOID),
                       "description": "leave out offers that STATE this condition; an offer that states none is kept "
                                      "(its conditions are not known to be absent)"},
+            **{k: {"type": "integer" if k == "group_size" else "boolean", "description": _who.SAY[k]} for k in _who.KEYS},
             "limit": {"type": "integer", "range": [1, MAX_LIMIT]},
             "exclude_ids": {"type": "list", "of": "deal id", "description": "rows already shown (the answer's `next`)"},
         },
@@ -380,6 +384,7 @@ def validate(q, max_radius_m: float = 8000) -> dict:
         if ch not in CHAIN:
             raise ValueError("chain is \"chain\" or \"local\"")
         out["chain"] = ch
+    out.update(_who.read(*(q.get(k) for k in _who.KEYS)))
     lim = _num(q.get("limit"), "limit", 1, MAX_LIMIT, integer=True)
     if lim is not None:
         out["limit"] = lim
@@ -409,12 +414,13 @@ def to_intent(q: dict, local_now: datetime) -> dict:
     got = {k: list(ex[f]) for f, k in EXCLUDE.items() if ex.get(f)}
     if got:
         out["exclude"] = got
+    if q.get("chain"):
+        out["chain"] = q["chain"]
     if q.get("filling"):
         out["fillings"] = dict(q["filling"])
     for s in q.get("style") or ():
         out[STYLE[s]] = True
-    if out.get("couple"):
-        out["group"] = True
+    _who.apply(out, q.get("group") or out.get("group"), q.get("group_size"), q.get("family"))
     if out["by_slice"] and "pizza" not in out["items"]:
         out["by_slice"] = False
     # a diet said with a dish is said back with it, as the parser does ("no vegan burger deals")
@@ -474,11 +480,13 @@ def from_intent(intent: dict, lat: float, lon: float, *, radius_m: float | None 
         got["brand"] = sorted(not_brands)[:MAX_IDS]
     if got:
         q["exclude"] = got
-    style = [s for s, k in STYLE.items() if intent.get(k)]
-    if "couple" in style and "group" in style:
-        style.remove("group")                    # (a couple is the parser's group ask for two: to_intent sets both)
+    style = [s for s, k in STYLE.items() if intent.get(k) and k != "group"]        # (a group is its own key, who.py)
     if style:
         q["style"] = style
+    q.update({k: v for k, v in (("group", intent.get("several")), ("group_size", intent.get("group_size")),
+                                ("family", intent.get("family"))) if v})
+    if intent.get("chain"):
+        q["chain"] = intent["chain"]
     if everyday == "exclude":
         q["everyday"] = "exclude"
     if limit:

@@ -12,13 +12,16 @@ rows (dry-run / apply with a log / undo). The write point at ingest (ATLAS_QUOTE
   windows    a window the row's own title states that neither the row nor a same-title sibling row holds
              (windows._more_windows): its windows are derived again
   day-range  a row stored as exactly two non-adjacent days ("mon~fri", "mon · fri" read as Monday and Friday) whose
-             own quote states the range: widened to it
-  window-gaps  a page-set read's single stored window that states less than the row's packed fields (no days where
-             the row stores days, no hours where it stores a start; rank reads the window): derived from the row
+             own quote states the range: widened to it; also from a tilde range on its cited page (tilde_range)
+  window-days  a page read's windows that state less than their row (windows.settle, what every new page read gets):
+             filled where a page quote gives them and nothing else could own them, cleared where the page says otherwise: the rows whose days change
+  window-hours the same for the rows whose hours alone change
+  all-day    a row with no hours whose own words call its days "all day" and whose stored window took the other days'
+             hours from them ("Tue-Fri 4-6pm, all day Monday"): its windows are derived again
   wrong-branch-report   served rows whose cited page is on another host than the venue's own website, or on another
              branch's path of the same site: listed only (a separate piece of work)
 
-    jobs window-fixes --fix dates|all-night|windows|window-gaps|day-range (--dry-run | --apply --log F | --undo --log F) [--report F]
+    jobs window-fixes --fix dates|all-night|windows|day-range|window-days|window-hours|all-day (--dry-run | --apply --log F | --undo --log F) [--report F]
     jobs wrong-branch-report --report F
 
 No fetch, no model. Owner-decided rows and rolling-parser rows are skipped; deal_tier is never touched."""
@@ -27,10 +30,11 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from urllib.parse import urlparse
 
-FIXES = ("dates", "all-night", "windows", "window-gaps", "day-range")
+FIXES = ("dates", "all-night", "windows", "day-range", "window-days", "window-hours", "all-day")
 SOURCE = "window-fixes"
 STATUS = "backfilled"
 
@@ -187,6 +191,48 @@ def calendar_date(text: str | None, quotes, row: dict, today: date) -> tuple[dic
 
 # ---------------------------------------------------------------- jobs over existing rows (store only)
 
+_TILDE_DAYS = re.compile(rf"\b({_WD})s?\.?\s*[~\u2053\u301c\u223c\uff5e]\s*({_WD})s?\b", re.I)
+
+
+def tilde_range(con, r: dict) -> dict | None:
+    """(2026-12-22) The patch for a row that stores only the two ends of a range its quote or its cited page writes with a
+    tilde ("mon ~ sat" read as Monday and Saturday): its days, and "Mon & Sat" in its title and summary. Only a row of just
+    those two days, or whose title names them as a pair; never where the source also writes the pair as a list. Pure of
+    writes. `_pair`: (the two days, the range), for its windows."""
+    from . import discover, page_store
+    have = set(_jl(r["days"]) or [])
+    pairs = list(re.finditer(rf"\b({_WD}s?)\s*(?:&|and)\s*({_WD}s?)\b", str(r["title"] or ""), re.I))
+    if len(have) != 2 and not pairs:
+        return None
+    idx = lambda w: discover._DAY_NAMES[w.lower()[:3]]  # noqa: E731
+    named = [{idx(m.group(1)), idx(m.group(2))} for m in pairs]
+    urls = [u for (u,) in con.execute("SELECT DISTINCT url FROM evidence WHERE deal_id=?", (r["deal_id"],)) if u]
+    texts = r["quotes"] + [p[0] for p in (page_store.newest(con, u) for u in urls) if p]
+    for m in (m for t in texts for m in _TILDE_DAYS.finditer(t)):
+        a, b = idx(m.group(1)), idx(m.group(2))
+        span = {(a + i) % 7 for i in range((b - a) % 7 + 1)}
+        if not {a, b} <= have or span <= have or (have != {a, b} and {a, b} not in named):
+            continue
+        if any(_pair_rx(a, b).search(t) for t in texts):
+            return None
+        return {"days": sorted(have | span), **_ranged(r, a, b), "_pair": [sorted({a, b}), sorted(span)]}
+    return None
+
+
+def _pair_rx(a: int, b: int):
+    return re.compile(rf"\b({_WORDS[a]})\s*(?:&|and|,|/|\+)\s*({_WORDS[b]})\b", re.I)
+
+
+def _ranged(r: dict, a: int, b: int) -> dict:
+    """The title and summary with "Mon & Sat" written "Mon-Sat", where that changes them."""
+    new = {k: _pair_rx(a, b).sub(r"\1-\2", r[k]) for k in ("title", "summary") if r[k]}
+    return {k: v for k, v in new.items() if v != r[k]}
+
+
+_WORDS = [r"mon(?:days?)?", r"tue(?:s|sdays?)?", r"wed(?:nesdays?)?", r"thu(?:rs?|rsdays?)?", r"fri(?:days?)?",
+          r"sat(?:urdays?)?", r"sun(?:days?)?"]
+
+
 def _rows(con, where: str = "") -> list[dict]:
     rows = [dict(r) for r in con.execute(
         "SELECT deal_id, venue_id, title, summary, items, days, start_time, end_time, valid_from, valid_to, found_by, "
@@ -220,13 +266,16 @@ def _windows_now(con, did: str) -> list[tuple]:
                                           "WHERE deal_id=? ORDER BY ord", (did,))]
 
 
-def _derived(con, did: str, ignore_page_set: bool = False) -> list[tuple]:
-    """The windows windows.write_windows would store for the row now (with the switch's rules on), not written.
-    ignore_page_set: derive from the row even where a page-set read wrote its windows (window-gaps)."""
+def _took_hours(now: list[tuple], new: list[tuple]) -> bool:
+    return bool(now and new and now[0][2] and new[0][4] == "all_day")
+
+
+def _derived(con, did: str) -> list[tuple]:
+    """The windows windows.write_windows would store for the row now (with the switch's rules on), not written."""
     from . import windows as W
     r = con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone()
     d = W._with_tags(con, [dict(r)])[0]
-    if not ignore_page_set and W.page_set_kept(con, d):
+    if W.page_set_kept(con, d):
         return _windows_now(con, did)
     col_v = d.get("venue_id")
     sibs = [dict(x) for x in con.execute("SELECT days, start_time, end_time FROM deals WHERE scope='venue' AND "
@@ -245,7 +294,7 @@ def plan(con, fix: str, today: date | None = None) -> list[dict]:
     today = today or datetime.now(timezone.utc).date()
     out = []
     from . import quote_times
-    with quote_times.job_rules():
+    with nullcontext() if fix == "all-day" else quote_times.job_rules():    # all-day: as the write derives
         if fix == "dates":
             from . import eval_gate as G
             st = G.Store(con, datetime.now(timezone.utc).isoformat(timespec="seconds"))
@@ -285,6 +334,13 @@ def plan(con, fix: str, today: date | None = None) -> list[dict]:
             from . import discover
             for r in _rows(con, "AND days IS NOT NULL"):
                 ds = sorted(set(_jl(r["days"]) or []))
+                patch = tilde_range(con, r)
+                if patch:
+                    sk = _skip(r)
+                    out.append({"deal_id": r["deal_id"], "title": r["title"], "found_by": r["found_by"], "quotes": r["quotes"],
+                                "action": "skip" if sk else "fill", "reason": sk, "pair": patch.pop("_pair"),
+                                "patch": patch, "before": {"days": ds}})
+                    continue
                 if len(ds) != 2 or (ds[1] - ds[0]) % 7 in (1, 6):
                     continue
                 old_read = [discover.days_from_text(q) for q in r["quotes"]]
@@ -314,48 +370,52 @@ def plan(con, fix: str, today: date | None = None) -> list[dict]:
                     continue
                 out.append({"deal_id": r["deal_id"], "title": r["title"], "found_by": r["found_by"],
                             "quotes": r["quotes"], "action": "fill", "reason": None,
-                            "patch": {"days": want}, "before": {"days": ds}})
-        elif fix == "window-gaps":
-            # a page-set read's single window that states LESS than the row's packed fields (no days where the row
-            # stores days, or no hours where it stores a start): rank reads the window, so a Mon-Sat row was on every
-            # day (P138), a 6am-9pm row had no hours (P177); the packed fields are what ingest checked against the quote
+                            "patch": {"days": want, **(_ranged(r, *ds) if want == sorted(span) else {})},
+                            "pair": [ds, want], "before": {"days": ds}})
+        elif fix in ("window-days", "window-hours"):
             from . import windows as W
-            for r in _rows(con, "AND start_time IS NOT NULL"):
-                ws = [dict(w) for w in con.execute("SELECT * FROM time_window WHERE deal_id=? ORDER BY ord",
-                                                   (r["deal_id"],))]
-                if len(ws) != 1 or not str(ws[0]["source_text"] or "").startswith(W.PAGE_SET_MARK):
-                    continue
-                d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?",
-                                                        (r["deal_id"],)).fetchone())])[0]
-                if ws[0]["sig"] != W.row_sig(d):
-                    continue                # not read: search uses the packed fields already
-                packed_days = bool(r["days"] and r["days"] not in ("[]", "null"))
-                gap = ("days" if packed_days and ws[0]["days_basis"] == "unstated" else
-                       "hours" if ws[0]["hours_basis"] == "unstated" else None)
-                if not gap:
-                    continue
-                sk = _skip(r)
-                if sk:
-                    out.append({"deal_id": r["deal_id"], "title": r["title"], "action": "skip", "reason": sk})
-                    continue
-                out.append({"deal_id": r["deal_id"], "title": r["title"], "found_by": r["found_by"], "action": "fill",
-                            "reason": None, "gap": gap, "windows_before": _windows_now(con, r["deal_id"]),
-                            "windows_after": _derived(con, r["deal_id"], ignore_page_set=True)})
+            page_set = f"(SELECT deal_id FROM time_window WHERE source_text LIKE '{W.PAGE_SET_MARK}%')"
+            venues = {v["venue_id"]: dict(v) for v in con.execute("SELECT venue_id, opening_hours FROM venues")}
+            one = {x[0] for x in con.execute(f"SELECT deal_id FROM time_window WHERE deal_id NOT IN {page_set} GROUP BY 1 HAVING count(*)=1")}
+            for r in _rows(con, "AND days IS NOT NULL") if fix == "window-days" else ():
+                stored = set(json.loads(r["days"] or "[]"))
+                # stored on the very days its quote leaves out
+                said = next(filter(None, (W.left_out(t, stored) for t in r["quotes"])), None)
+                rule = "left_out" if said else None
+                if not rule and r["deal_id"] in one:
+                    said = W.summary_days(con, r, venues.get(r["venue_id"]))      # fewer days than its summary and page both say
+                    rule = "summary" if said else "no_days" if W.no_days(con, r) else None
+                if rule:
+                    sk = _skip(r)
+                    out.append({"deal_id": r["deal_id"], "title": r["title"], "action": "skip" if sk else "fill" if said else "clear",
+                                "reason": sk, "before": {"days": r["days"]}, "patch": {"days": said}, "rule": rule})
+            for r in _rows(con, f"AND deal_id IN {page_set}"):
+                d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (r["deal_id"],)).fetchone())])[0]
+                wins = W.load(con, [r["deal_id"]])[r["deal_id"]]
+                patch, new = W.settle(con, d, wins) if W.page_set_kept(con, d) else ({}, wins)
+                moves = "days" in patch or [w["days"] for w in new] != [w["days"] for w in wins] or \
+                    [w["days_basis"] for w in new] != [w["days_basis"] for w in wins]
+                if (patch or new != wins) and moves == (fix == "window-days"):
+                    sk = _skip(r)
+                    out.append({"deal_id": r["deal_id"], "title": r["title"], "action": "skip" if sk else
+                                "clear" if None in patch.values() else "fill", "reason": sk, "before": {k: d[k] for k in patch}, "patch": patch})
         else:
             if fix == "all-night":
                 where = ("AND (lower(title) LIKE '%all night%' OR lower(summary) LIKE '%all night%' OR lower(title) "
                          "LIKE '%all-night%' OR lower(summary) LIKE '%all-night%')")
             else:
-                where = ""
+                where = "AND start_time IS NULL AND end_time IS NULL" if fix == "all-day" else ""
             for r in _rows(con, where):
                 sk = _skip(r)
                 now = _windows_now(con, r["deal_id"])
                 if sk:
-                    if fix == "all-night":
+                    if fix == "all-night" or fix == "all-day" and _took_hours(now, _derived(con, r["deal_id"])):
                         out.append({"deal_id": r["deal_id"], "title": r["title"], "action": "skip", "reason": sk})
                     continue
                 new = _derived(con, r["deal_id"])
                 if new == now:
+                    continue
+                if fix == "all-day" and not _took_hours(now, new):
                     continue
                 if fix == "all-night":
                     gone = [w for w in now if w[4] == "all_day"]
@@ -364,7 +424,7 @@ def plan(con, fix: str, today: date | None = None) -> list[dict]:
                     out.append({"deal_id": r["deal_id"], "title": r["title"], "found_by": r["found_by"],
                                 "action": "fill", "reason": None, "windows_before": now, "windows_after": new})
                 else:
-                    if len(new) <= len(now):
+                    if fix != "all-day" and len(new) <= len(now):
                         continue            # only windows gained
                     out.append({"deal_id": r["deal_id"], "title": r["title"], "found_by": r["found_by"],
                                 "action": "fill", "reason": None, "windows_before": now, "windows_after": new})
@@ -372,16 +432,18 @@ def plan(con, fix: str, today: date | None = None) -> list[dict]:
 
 
 def _state(con, did: str) -> dict:
-    r = con.execute("SELECT days, start_time, end_time, valid_from, valid_to FROM deals WHERE deal_id=?",
+    r = con.execute("SELECT days, start_time, end_time, valid_from, valid_to, title, summary FROM deals WHERE deal_id=?",
                     (did,)).fetchone()
     wins = [dict(w) for w in con.execute("SELECT * FROM time_window WHERE deal_id=? ORDER BY ord", (did,))]
-    return {k: r[k] for k in ("days", "start_time", "end_time", "valid_from", "valid_to")} | {"windows": wins}
+    return {k: r[k] for k in r.keys()} | {
+        "windows": wins, "marks": sorted(v for (v,) in con.execute(
+            "SELECT value FROM tags WHERE deal_id=? AND dim='basis' AND value IN ('days_unstated','hours_unstated')", (did,)))}
 
 
-def run(con, fix: str, mode: str, log: str | None = None, today: date | None = None) -> dict:
+def run(con, fix: str, mode: str, log: str | None = None, today: date | None = None, leave_out=()) -> dict:
     """dry-run | apply (log required) | undo (from the log; a row changed since by another writer is left alone)."""
     from collections import Counter
-    from . import quote_times, store, writer
+    from . import store, writer
     if mode == "undo":
         if not log or not os.path.exists(log):
             raise SystemExit(f"refused: --undo needs the --log of the --apply run ({log!r} not found)")
@@ -391,21 +453,22 @@ def run(con, fix: str, mode: str, log: str | None = None, today: date | None = N
                 continue
             did, a, b = e["deal_id"], e["after"], e["before"]
             now = _state(con, did)
-            if {k: now[k] for k in now if k != "windows"} != {k: a[k] for k in a if k != "windows"} or \
+            if {k: now[k] for k in a if k != "windows"} != {k: a[k] for k in a if k != "windows"} or \
                     [{k: w[k] for k in ("days", "start_time", "end_time", "hours_basis")} for w in now["windows"]] != \
                     [{k: w[k] for k in ("days", "start_time", "end_time", "hours_basis")} for w in a["windows"]]:
                 done["changed_since"] += 1
                 continue
-            con.execute("UPDATE deals SET valid_from=?, valid_to=?, days=? WHERE deal_id=?",
-                        (b["valid_from"], b["valid_to"], b["days"], did))
-            quote_times._restore_windows(con, did, b["windows"])
+            from . import windows as W
+            W.set_row(con, did, {k: b[k] for k in b if k not in ("windows", "marks")}, b["windows"],
+                      {m: m in b["marks"] for m in W.UNSTATED} if "marks" in b else
+                      {"days_unstated": False} if e.get("marked") else None)      # (a log of before 12-23)
             writer.log_change(con, did, STATUS, f"{SOURCE} --undo", None, None, reason=f"undo of {fix}")
             done["undone"] += 1
         con.commit()
         with open(log, "a") as f:
             f.write(json.dumps({"kind": "undo", "fix": fix, "at": store.now_iso(), **done}) + "\n")
         return {"fix": fix, "mode": "undo", **done}
-    decisions = plan(con, fix, today)
+    decisions = [d for d in plan(con, fix, today) if d["deal_id"] not in leave_out]
     cnt = Counter((d["action"], d["reason"]) for d in decisions)
     fills = [d for d in decisions if d["action"] == "fill"]
     out = {"fix": fix, "mode": mode, "fill": len(fills),
@@ -417,9 +480,8 @@ def run(con, fix: str, mode: str, log: str | None = None, today: date | None = N
         out["fill_already_past"] = sum(1 for d in fills if d.get("past"))
     elif fix == "day-range":
         out["rows_widened"] = len(fills)
-    elif fix == "window-gaps":
-        out["gap_days"] = sum(1 for d in fills if d.get("gap") == "days")
-        out["gap_hours"] = sum(1 for d in fills if d.get("gap") == "hours")
+    elif fix in ("window-days", "window-hours"):
+        out["cleared"] = cnt[("clear", None)]
     else:
         out["windows_gained"] = sum(len(d["windows_after"]) - len(d["windows_before"]) for d in fills)
         out["all_day_windows_changed"] = sum(sum(1 for w in d["windows_before"] if w[4] == "all_day") for d in fills)
@@ -430,21 +492,21 @@ def run(con, fix: str, mode: str, log: str | None = None, today: date | None = N
     if not log:
         raise SystemExit("refused: --apply needs --log (the undo reads it)")
     from . import quote_times
-    with quote_times.job_rules():
+    with nullcontext() if fix == "all-day" else quote_times.job_rules():    # all-day: as the write derives
         from . import windows as W
         with open(log, "a") as f:
-            for d in fills:
+            for d in [d for d in decisions if d["action"] in ("fill", "clear")]:
                 did = d["deal_id"]
                 before = _state(con, did)
-                if fix == "dates":
-                    con.execute("UPDATE deals SET valid_from=?, valid_to=? WHERE deal_id=?",
-                                (d["patch"]["valid_from"], d["patch"]["valid_to"], did))
-                if fix == "window-gaps":
-                    con.execute("DELETE FROM time_window WHERE deal_id=?", (did,))   # derive from the packed fields
-                if fix == "day-range":
-                    con.execute("UPDATE deals SET days=? WHERE deal_id=?", (json.dumps(d["patch"]["days"]), did))
-                    con.execute("DELETE FROM time_window WHERE deal_id=?", (did,))
-                W.write_windows(con, did, False)
+                if fix in ("window-days", "window-hours") and not d.get("rule"):
+                    row = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())])[0]
+                    W.put(con, row, W.load(con, [did])[did])
+                else:
+                    W.set_row(con, did, d.get("patch") or {}, None, {"days_unstated": True} if d.get("rule") == "no_days" else None)
+                    if d.get("pair"):           # each stored window of the two days takes the range; the others stay
+                        row = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())])[0]
+                        W._store(con, did, [{**w, **(W.window(d["pair"][1], w["start_time"], w["end_time"], w["hours_basis"] == "all_day")
+                                                     if _jl(w["days"]) == d["pair"][0] else {}), "sig": W.row_sig(row)} for w in before["windows"]])
                 after = _state(con, did)
                 writer.log_change(con, did, STATUS, SOURCE, None, None, reason=f"{fix}: " +
                                   (f"dates {d['patch']['valid_from']}..{d['patch']['valid_to']} from its own words"
@@ -546,6 +608,7 @@ def add_parser(sub) -> None:
     g.add_argument("--undo", action="store_true")
     x.add_argument("--log", default=None)
     x.add_argument("--report", default=None, help="write every decision to this JSON file")
+    x.add_argument("--leave-out", default="", help="deal ids to leave as they are, comma-separated")
     x.add_argument("--no-backup", action="store_true", help="--apply / --undo on a scratch copy: skip the backup (C10)")
     y = sub.add_parser("wrong-branch-report", help="(2026-11-30) served rows whose cited page is not the venue's own "
                                                    "site (another host, or another branch's path); a report only")
@@ -575,7 +638,7 @@ def cli(a) -> int:
     if mode in ("apply", "undo") and not a.no_backup:
         from .jobs import backup_db
         print(json.dumps({"backup": backup_db()}))
-    r = run(con, a.fix, mode, log=a.log)
+    r = run(con, a.fix, mode, log=a.log, leave_out=set(a.leave_out.split(",")))
     if a.report:
         open(a.report, "w").write(json.dumps(r, indent=1, default=str))
     print(json.dumps({k: v for k, v in r.items() if k not in ("decisions", "sample")}, indent=1, default=str))

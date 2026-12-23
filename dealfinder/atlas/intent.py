@@ -59,7 +59,7 @@ _DAYPART_RX = _lex.facet("daypart")
 _CATEGORY_RX = _lex.facet("category")      # a meal word alone ("breakfast") names the daypart, not "food"
 _ITEM_RX = _lex.facet("item")              # canonical item -> pattern
 _CUISINE_RX = _lex.facet("cuisine")
-_NEAR_ME = re.compile(r"\b(?:near(?:by| ?to)? (?:me|here|us)|nearby|around (?:me|here|us)|close(?: to|\s?by)(?: me| here| us)?|"
+_NEAR_ME = re.compile(r"\b(?:near(?:by| ?to)? (?:me|here|us)|nearby|around (?:me|here|us)|close(?: to(?: me| here| us|\W*$)|\s?by(?: me| here| us)?)|"
                       r"in (?:my|this|the) (?:area|neighbou?rhood|hood)|within walking distance|walking distance|"
                       r"(?:near|around|by|at|from) my (?:location|place|office|hotel|house|apartment|work)|"
                       r"where i am|my (?:current )?location|around the corner|in the area|close to where i am)\b", re.I)
@@ -67,13 +67,20 @@ _PLACE = re.compile(r"\b(near|around|close to|by|next to|outside|in|at)\s+((?:th
                     re.I)
 _NOT_PLACE = re.compile(r"^(?:me|here|us|my|this|that|a|an|there|town|general|particular|total|budget|mind|"
                         r"\d+\s*(?:min|minute|hour|hr)s?|an?\s+(?:hour|minute|bit|while)|advance|store|person|app|"
-                        r"the (?:app|morning|afternoon|evening|area|neighbou?rhood|hood|city|mood)|order|stock|time|"
+                        r"the (?:app|morning|afternoon|evening|area|neighbou?rhood|hood|city|mood)|order|stock|time(?! out\b)|"
                         r"happy hour|lunch|dinner|breakfast|brunch|bulk|cash|half)\b", re.I)
 _WEEKDAYS = {"monday": 0, "mon": 0, "tuesday": 1, "tue": 1, "tues": 1, "wednesday": 2, "wed": 2, "thursday": 3,
              "thu": 3, "thur": 3, "thurs": 3, "friday": 4, "fri": 4, "saturday": 5, "sat": 5, "sunday": 6, "sun": 6}
 _WEEKDAY_RX = re.compile(r"\b(?:(this|next|on)\s+)?(" + "|".join(sorted(_WEEKDAYS, key=len, reverse=True)) + r")(?:day)?s?\b", re.I)
+# a bare number after "at" is an hour only when the words end there or go on as an ask does, never as a name does ("7 Grand")
+_HOUR_ENDS = (r"(?=\s*(?:$|[^\w\s$&']|(?:or|and|to|till?|until|in|near|at|around|by|close|next|on|for|with|under|please|o'?clock|sharp|ish|"
+              r"tonight|today|tomorrow|this|now|cheap|deals?|specials?|happy|dinner|lunch|brunch|breakfast|drinks?|food|"
+              r"(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*)\b))")
 _CLOCK_RX = re.compile(r"\b(?:at|around|by|after|before|@)?\s*(?<![$\d.])(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)(?![a-z])|"
-                       r"(?:\b(?:at|around|by|@)\s+|(?<![\d$£€.:/]))(\d{1,2}):(\d{2})\b|\b(?:at|around|by|@)\s+(\d{1,2})\b(?!\s*(?:%|bucks|dollars|min|\$))", re.I)
+                       r"(?:\b(?:at|around|by|@)\s+|(?<![\d$£€.:/]))(\d{1,2}):(\d{2})\b|\b(?:at|around|by|@|before|after|until|till)\s+(\d{1,2})(?:ish)?\b" + _HOUR_ENDS, re.I)
+_SAID_TIME = re.compile(r"\b(?:at|around|by|before|after|until|till|from|to)\s+(?:about\s+)?(?:\d{1,2}(?::\d{2})?\s*[ap]\.?m\b\.?|"
+                        r"(?:\d{1,2}(?::\d{2})?(?:\s*(?:or|to|-)\s*\d{1,2}(?::\d{2})?)?(?:ish|\s+o'?clock)?|noon|midday|midnight|sunset|"
+                        r"dusk|night|home)" + _HOUR_ENDS + ")", re.I)
 _PRICE_RX = [
     re.compile(r"(?:under|below|less than|max(?:imum)?|up to|no more than|at most|<=?|within|cheaper than)\s*\$?\s?(\d{1,3}(?:\.\d{1,2})?)"
                r"(?!\s*(?:min|minute|hour|hr|block|mile|km|m\b|%))", re.I),
@@ -93,6 +100,17 @@ _CHEAP = re.compile(r"\b(?:cheap(?:est|er)?|best (?:value|deal|bang)|bargains?|b
 _CHANNEL_RX = _lex.facet("channel")        # online / delivery / pickup: a "find" ask about food (rank.channel_fit)
 _DEALTYPE_RX = _lex.facet("deal_type")     # bogo, free, percent_off, combo, everyday: rank.deal_type_fit
 _AUDIENCE_RX = _lex.facet("audience")       # kids, student, senior, military, industry ...: who the offer is for
+_I_AM = r"\b(?:i['’]?m|i am|we['’]?re|we are|as|i(?= work\b)|we(?= work\b))\s+(?:both\s+|all\s+)?(?:an?\s+)?(?:\w+\s+){0,2}?"
+_DISCOUNT = re.compile(r"\bdiscounts?\b")
+_ANY_GROUP = "|".join(rx for c, rx in _AUDIENCE_RX if c != "kids")
+# "not a student", "veterans park", "police station", "cop a deal": words of a group that name none
+_NO_GROUP = re.compile(rf"\bnot (?:an? |for )?(?:{_ANY_GROUP})\b|\bcop (?=an?\b|some\b)|\b(?:{_ANY_GROUP}) (?:park|station|base|plaza|"
+                       r"center|union|memorial|stadium|museum|bridge|hospital|housing|st|street|ave|avenue|blvd|boulevard|pkwy|parkway|hwy|highway)\b")
+_ITS_OFFER = r"(?:discounts?|deals?|specials?|offers?|free|menus?|nights?|happy hour|early birds?|eats|rates?|prices?|pricing|perks?|ids?)\b"
+# a clear ask for a group's own offers: "military lunch deals", "55 and over specials", "deals for local teachers"
+_ASKS_FOR = {c: re.compile(rf"\b(?:{rx})\+?(?: (?:and|&|or) \w+)?(?: (?!(?:for|to|at|wants?|needs?)\b)\w+)? {_ITS_OFFER}|"
+                           rf"\b{_ITS_OFFER}(?: \w+){{0,2}}? for (?:(?:the|an?|all|local|retired) )*(?:{rx})")
+             for c, rx in _AUDIENCE_RX if c != "kids"}
 _QUICK = _lex.style_rx("quick")          # "something quick": counter service first (ontology.json style facet)
 _SIT_DOWN = _lex.style_rx("sit_down")    # "date night", "fancy": a sit-down place, not a counter (rank.rank_find)
 _GROUP = _lex.style_rx("group")          # "for the family", "for a group": party-size offers are wanted (rank.rank_find)
@@ -349,6 +367,8 @@ def _when(text: str, now: datetime, dayparts: list[str]) -> tuple[datetime | Non
     plain = re.sub(r"late[- ]?night|date night", " ", low)
     part = next((hm for rx, hm in _MOMENTS if rx.search(plain)), None)
     if part:
+        if not day_word and now.hour < NIGHT_ENDS_H and re.search(r"\btonight\b", plain):
+            return None, "now", False         # said at 00:30: the night still going on, not the evening to come
         t = _at(day, *part)
         if not day_word and now <= t <= now + MOMENT_NOW_WITHIN:
             # (2026-12-14, real-use eval) "cheap tacos tonight" said at 6:30pm, "dollar oysters tonight" at 5:30pm: the
@@ -367,6 +387,47 @@ def _when(text: str, now: datetime, dayparts: list[str]) -> tuple[datetime | Non
             return None, "now", False       # "Monday" said on a Monday with no time: today, now
         return _at(day, h, mi), "text", True
     return None, "now", False
+
+
+NIGHT_ENDS_H = 5        # before this hour the night of the day before is still going on (rank.NIGHT_END)
+_DAY_NAMES = r"(mon|tue|wed|thu|fri|sat|sun)(?:day|sday|nesday|rsday|urday|s|rs)?s?"
+_TWO_DAYS = re.compile(rf"\b{_DAY_NAMES}\s*(?:-|–|&|to|or|and|through|thru)\s*{_DAY_NAMES}\b")
+
+
+def _span(low: str, now: datetime, when: datetime | None) -> tuple[datetime, datetime] | None:
+    """(2026-12-22, docs/DECISIONS.md "Another day's deals are not part of the answer") (from, to) when the words name a
+    stretch of days, not a moment: "this weekend", "this week", "friday or saturday", "tomorrow" with no hour. `when` is
+    then only the point the answer is worded around; a deal on at any time inside the stretch fits (rank.span_moment)."""
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    wd = now.weekday()
+
+    def days(first: int, n: int):
+        a = day0 + timedelta(days=first)
+        return max(a, now), a + timedelta(days=n)
+    if _clock_time(low):
+        return None
+    if re.search(r"\btonight\b", low) and not re.search(r"\blate(?:r|st)?\b", low):
+        # an evening, from the first happy hours on: `when` alone (19:00) lost the 4-7pm ones. After midnight it is the
+        # night still going on (_when: now), so what is on now
+        return (max(now, _at(now, 17, 0)), day0 + timedelta(days=1)) if now.hour >= NIGHT_ENDS_H else None
+    if re.search(r"\bnext week\b(?!end)", low):
+        return days(7 - wd, 7)
+    if re.search(r"\bweekend\b", low):
+        return days((when.date() - now.date()).days - when.weekday() + 5 if when else 5 - wd, 2)
+    if re.search(r"\b(?:this|all|during the|rest of the|later this) week\b", low):
+        return days(0, 7 - wd if wd < 6 else 7)
+    if any(rx.search(re.sub(r"late[- ]?night|date night", " ", low)) for rx, _hm in _MOMENTS):
+        return None                       # "tomorrow night", "friday after work": a part of one day
+    m = _TWO_DAYS.search(low)
+    if m:
+        a, b = _WEEKDAYS[m[1]], _WEEKDAYS[m[2]]
+        n = (b - a) % 7 + 1
+        if (wd - a) % 7 < n:              # inside it today
+            return days(0, (b - wd) % 7 + 1)
+        return days((a - wd) % 7, n)
+    if when is not None and when.date() != now.date():
+        return days((when.date() - now.date()).days, 1) if when > now else None
+    return None
 
 
 def when_words(text: str | None, local_now: datetime) -> datetime | None:
@@ -494,8 +555,8 @@ def _prepare(text: str | None, fuzzy: bool = True) -> tuple[str, list[str], list
     read_as = [(a, b) for a, b in read_as if a.lower() != b.lower()]
     if fuzzy:
         for w in sorted(set(leftover(s, fuzzy=False).split()), key=len, reverse=True):
-            if _place_word(w):
-                continue                    # (review of #97) "cheap eats in Vegas" is not "in vegan"
+            if _place_word(w) or w.lower() in _lex._DATA["not_typos"]:
+                continue                    # (review of #97) "cheap eats in Vegas" is not "in vegan", nor lamb chops chips
             fix = _lex.correct(w, _fuzzy_vocab())
             if fix:
                 s = re.sub(rf"(?<![\w']){re.escape(w)}(?![\w'])", fix, s)
@@ -519,16 +580,20 @@ def _prepare(text: str | None, fuzzy: bool = True) -> tuple[str, list[str], list
 MOMENT_NOW_WITHIN = timedelta(hours=2)   # a part of the day in words starting this soon means now
 
 
-def parse(text: str | None, local_now: datetime) -> dict:
-    """Read the ask. Never raises on odd input; an empty or unreadable text gives the clock defaults."""
-    raw, negated, read_as = _prepare(text)
+_SAYS_NOW = re.compile(r"\b(?:now|today|tonight)\b")      # (rank.names_a_time)
+
+
+def parse(text: str | None, local_now: datetime, fuzzy: bool = True) -> dict:
+    """Read the ask. Never raises on odd input; an empty or unreadable text gives the clock defaults. fuzzy=False:
+    no misspelling is corrected (a place's own words are read before any correction: "Desert Ridge")."""
+    raw, negated, read_as = _prepare(text, fuzzy)
     low = raw.lower()
     out: dict = {"dayparts": [], "daypart_source": "clock", "categories": [], "cuisines": [], "items": [],
                  "max_price": None, "cheap": False, "when": None, "when_source": "now", "about_now": True,
                  "place": None, "place_explicit": False, "place_prep": None, "leftover": "", "near_me": False,
-                 "max_price_strict": False, "channels": [], "deal_types": [], "audiences": [], "quick": False, "meal": None, "mode": "best",
-                 "by_slice": False, "sit_down": False, "group": False, "exclude": {}, "read_as": read_as,
-                 "deal_words": False}
+                 "max_price_strict": False, "channels": [], "deal_types": [], "audiences": [], "member_of": [], "quick": False, "meal": None, "mode": "best",
+                 "by_slice": False, "sit_down": False, "group": False, "several": False, "family": False, "exclude": {}, "read_as": read_as,
+                 "deal_words": False, "span": None, "says_now": bool(_SAYS_NOW.search(low))}
 
     dayparts = [d for d, rx in _DAYPART_RX if _wb(rx).search(low)]
     if "dinner" in dayparts and "date night" in low and "late_night" in dayparts and "late night" not in low:
@@ -595,6 +660,7 @@ def parse(text: str | None, local_now: datetime) -> dict:
         # a daypart word filters; it never moves the clock (each deal then shows its real status for the reader)
         out["dayparts"], out["daypart_source"] = dayparts, "text"
     out["when"], out["when_source"] = when, src
+    out["span"] = _span(low, local_now, when)
     out["about_now"] = when is None
     if not dayparts:
         out["dayparts"] = [daypart_at(when or local_now)]
@@ -603,12 +669,23 @@ def parse(text: str | None, local_now: datetime) -> dict:
     out["deal_types"] = [c for c, rx in _DEALTYPE_RX if _wb(rx).search(low)]
     if "bogo" in out["deal_types"]:
         out["deal_types"] = ["bogo"]         # "buy one get one free" is a BOGO, not a free item
-    out["audiences"] = [c for c, rx in _AUDIENCE_RX if _wb(rx).search(low)]
+    who = _NO_GROUP.sub(" ", low)
+    named = [c for c, rx in _AUDIENCE_RX if _wb(rx).search(who if c != "kids" else low)]
+    # only a clear ask for a group's offers ("military discount") hides everyone else's. Any other mention ("I'm a
+    # teacher, what's good for lunch", "dinner with my veteran dad") may be who asks: theirs are added (rank.rank_find)
+    def asks(c, rx):
+        rest = re.sub(rf"{_I_AM}(?:{rx})\b", " , ", who)
+        own = any(re.search(rf"\b{_ITS_OFFER}", m.group(0)) for m in _wb(rx).finditer(rest))       # "industry night"
+        return own or bool(_DISCOUNT.search(low) or _ASKS_FOR[c].search(rest))
+    out["member_of"] = [c for c, rx in _AUDIENCE_RX if c in named and c != "kids" and not asks(c, rx)]
+    out["audiences"] = [c for c in named if c not in out["member_of"]]
     out["quick"] = bool(_QUICK.search(low))
     out["sit_down"] = bool(_SIT_DOWN.search(low)) and not out["quick"]
     big = bool(_PARTY_N.search(low) or _PARTY_N.search(str(text or "")))
     out["group"] = bool(_GROUP.search(low) or big or _COUPLE.search(low))
     out["couple"] = out["group"] and bool(_COUPLE.search(low)) and not big and not _BIGGER.search(low)
+    from .. import who
+    who.apply(out, **who.read_words(low, _GROUP, _PARTY_N, out["couple"]))
     # "slice of pizza": the item is pizza, and only a slice (not a whole pie) answers it (rank.rank_find)
     out["by_slice"] = "pizza" in out["items"] and bool(re.search(r"\b(?:slices?|by the slice)\b", low)) \
         and not re.search(r"\bslices? of (?:pie|cake|cheesecake|bread|quiche|toast)\b", low)
@@ -621,7 +698,9 @@ def parse(text: str | None, local_now: datetime) -> dict:
     out["mode"] = mode_of(out)
     out["near_me"] = bool(_NEAR_ME.search(low))
     stripped = _NEAR_ME.sub(" ", raw)
-    for m in _PLACE.finditer(stripped):
+    stripped, m, pos = _SAID_TIME.sub(" ; ", stripped), None, 0      # (a time is no place: "lunch at noon in Chicago")
+    while m := _PLACE.search(stripped, pos):
+        pos = m.start(2)                         # what is no place may hold one: "at a rooftop bar in Chicago"
         cand = m.group(2).strip(" ,.")
         # cut the place at the first word that belongs to the ask rather than to a place name
         cand = re.split(r"\b(?:right now|now|today|tonight|tomorrow|this (?:morning|afternoon|evening|weekend)|at \d|"
@@ -754,9 +833,9 @@ _FILLER = re.compile(
     r"what|whats|what's|where|wheres|where's|when|is|are|the|a|an|for|on|at|in|near|around|to|of|and|or|with|please|i|we|"
     r"want|looking|look|get|got|have|my|our|right|this|that|there|here|places?|spots?|open|under|over|below|less|than|"
     r"up|max|most|more|no|by|from|after|before|until|till|today|tonight|tomorrow|tmrw|morning|afternoon|evening|night|"
-    r"weekend|next|later|soon|time|day|bucks|dollars|can|could|do|does|you|know|something|anything|different|nearby|"
+    r"weekend|next|later|soon|time(?! out\b)|day|bucks|dollars|can|could|do|does|you|know|something|anything|different|nearby|"
     r"close|walking|distance|area|neighbou?rhood|hood|location|current|cheap(?:est|er)?|bargains?|budget|inexpensive|"
-    r"affordable|value|bang|steals?|now|currently|asap|immediately|happening|going|available|valid|but|just|only|"
+    r"affordable|value|bang|steals?|now|currently|asap|immediately|o'?clock|happening|going|available|valid|but|just|only|"
     r"instead|either|else|other|options?|ideas?|"
     # (panel 57) who the food is for and how it is asked, never a venue's name nor a misspelling to correct ("party" was
     # read as "patty", "friends" as "frieds")
@@ -815,7 +894,8 @@ def summary(intent: dict | None) -> str:
     if intent.get("daypart_source") == "text":
         bits += intent.get("dayparts") or []
     bits += intent.get("categories") or []
-    bits += (intent.get("items") or [])[:3] + (intent.get("cuisines") or [])[:2]
+    # a diet can say something of a person's health or faith: never logged
+    bits += [i for i in intent.get("items") or [] if i not in _lex.DIET_DISHES][:3] + [c for c in intent.get("cuisines") or [] if c not in _lex.DIETS][:2]
     if intent.get("max_price") is not None:
         bits.append(f"<=${intent['max_price']:g}")
     if intent.get("cheap"):

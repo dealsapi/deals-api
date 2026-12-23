@@ -81,7 +81,10 @@ COVER_M = 500                     # a DOHMH establishment this close: the city l
 GENERATED_HOSTS = ("business.site", "negocio.site", "hub.biz", "edan.io", "poi.place", "dinehere.us", "placeweb.site",
                    "gastrobars.com", "cafecityguide.website", "jany.io", "keeq.io", "lany.io", "paqe.io",
                    "eat24hour.com", "mybistro.online", "bestcafes.online", "gastro-america.com", "usdirectory.com",
-                   "tablehero.com", "food-places.com", "foodeist.com", "netwaiter.com", "food94.com")
+                   "tablehero.com", "food-places.com", "foodeist.com", "netwaiter.com", "food94.com",
+                   # (2026-12-22) copied menus and customers' remarks: one listed another chain's happy hour as the cafe's
+                   "cafes-city.com", "cafes-usa.com", "local-cafes.com", "cafe-inspector.com", "cafes-nearby.com",
+                   "res-menu.com", "menu-world.com")
 NOT_OWN = SOCIAL_HOSTS + DIRECTORY_HOSTS + DEAL_LISTING_HOSTS + BLOCKED_HOSTS + GENERATED_HOSTS + ("linktr.ee",)
 # Outside the city list's coverage a new venue rests on Overture alone. Calibrated on NYC (review 2026-11-17): of
 # would-be new venues, a same-named DOHMH record was found for 73% at confidence >= 0.98, 58% at 0.96-0.98, 8% at
@@ -1070,7 +1073,7 @@ CLOSED = re.compile(r"permanently closed|closed permanently|(?:have|has) (?:offi
                     r"closed for good", re.I)
 SPAM = re.compile(r"\b(?:slots?|casinos?|togel|judi|gacor|poker|baccarat|sbobet|maxwin|jackpot|sportsbook|betting|"
                   r"bandar|situs|deposit|escort|viagra|cialis|replica|payday loans?)\b", re.I)
-from ..livefetch import BOT_WALL  # noqa: E402  (one list: the fetcher refuses a challenge page by its title)
+from ..livefetch import BOT_WALL, UNREACHED_RETRY_D, said  # noqa: E402  (one list: the fetcher refuses a challenge page by its title)
 
 
 _ADDR_TAIL = re.compile(r",\s*([A-Za-z][A-Za-z .'-]{2,40})(?:,\s*[A-Z]{2}(?:\s+(\d{5}))?)?(?:,\s*USA)?\s*$")
@@ -1144,30 +1147,33 @@ def placed(raw: str, low: str, v: dict, url: str = "") -> bool:
 
 
 # ... and a verdict younger than CHECK_RETRY_S (any failure verdict, 'closed' too): the sweep does not read that
-# address again before then (the check fetches it again after CHECK_RETRY_S)
+# address again before then (the check fetches it again after CHECK_RETRY_S). 'unreached' stands UNREACHED_RETRY_D days:
+# each of its counted tries is a new request
 NO_SITE_RECENT_SQL = ("EXISTS (SELECT 1 FROM venue_facts z WHERE z.venue_id=venues.venue_id AND z.field='site_check' "
                       "AND z.release=venues.website AND z.value LIKE 'fail:%' AND z.value != 'fail:busy' AND z.at > "
-                      f"strftime('%Y-%m-%dT%H:%M:%S', 'now', '-{CHECK_RETRY_S // 86400} days'))")
+                      "strftime('%Y-%m-%dT%H:%M:%S', 'now', CASE z.value WHEN 'fail:unreached' THEN "
+                      f"'-{UNREACHED_RETRY_D} days' ELSE '-{CHECK_RETRY_S // 86400} days' END))")
 
 
 def unusable(p, url: str) -> str | None:
     """'fail:<why>' when a fetched home page (verify._get result) is no usable website whoever it belongs to: no
-    answer (busy / dead), refused (blocked), an excluded host, a bot wall, a parked or for-sale domain, spam, a closing
+    answer (busy / unreached / dead), refused (blocked), an excluded host, a bot wall, a parked or for-sale domain, spam, a closing
     notice, or a blank / script-only page; None when it is a readable page."""
     from . import discover, verify
     raw = p.text or ""
     if p.error or not raw:
         err = str(p.error or "empty")
-        if p.status == 429 or "ReadTimeout" in err or getattr(p, "throttled", False) or "throttled" in err or \
-                re.search(r"\bHTTP 429\b", err):
+        told = said(p.status, err, getattr(p, "throttled", False))
+        if told == "wait" or p.status == 429 or "ReadTimeout" in err:
             # rate-limited (Squarespace, at bursts; its robots.txt too, or a 503 with Retry-After): again in
             # BUSY_RETRY_S. (2026-12-06, "A throttle is not a refusal") a robots.txt 429 was 'fail:blocked' below
             return "fail:busy"
-        if "unreachable" in err or err in ("timeout", "ConnectError", "ConnectTimeout"):
-            return "fail:dead"                           # no DNS, refused, no answer (robots.txt is asked first)
-        if err.startswith("blocked") or "robots" in err or p.status in (401, 403, 503):
-            return "fail:blocked"                        # a bot wall or robots.txt: the sweep could not read it either
-        return "fail:empty" if p.status == 200 else "fail:dead"
+        if told == "stop":
+            return "fail:blocked"                        # the site's own word: a refusal, a bot wall, a robots.txt rule
+        if p.status == 200:
+            return "fail:empty"
+        # a page that is not there (a 404), else nothing: no connection, TLS, a 5xx, a robots.txt we could not fetch
+        return "fail:dead" if 300 <= p.status < 500 else "fail:unreached"
     final = getattr(p, "final_url", None) or url
     if not _own_site(final):
         return "fail:excluded_host"
@@ -1334,14 +1340,13 @@ def far_twin(con, venue_id: str, lat: float, lon: float, website: str) -> bool:
     """The venue's website's registrable domain is also the website of a venue more than FAR_TWIN_M away (Overture
     lent hongkongharvard.com to six "Hong Kong" venues in New York and San Diego; a chain's site is on every
     branch): the site must then agree on the venue's place (placed) to be this venue's own."""
-    from . import verify
-    dom = verify.reg_domain(host_of(website if re.match(r"^https?://", website or "", re.I) else f"https://{website}"))
-    if not dom or verify._in(dom, verify.SHARED_HOSTS):
+    from .tiers import site_key          # (2026-12-22) on a shared platform the tenant's site, not the platform
+    dom = site_key(website)
+    if not dom:
         return False
     for r in con.execute("SELECT website, lat, lon FROM venues WHERE website LIKE ? AND venue_id != ?",
                          (f"%{dom}%", venue_id)):
-        w = r["website"] if re.match(r"^https?://", r["website"], re.I) else "https://" + r["website"]
-        if verify.reg_domain(host_of(w)) == dom and store.haversine_m(lat, lon, r["lat"], r["lon"]) > FAR_TWIN_M:
+        if site_key(r["website"]) == dom and store.haversine_m(lat, lon, r["lat"], r["lon"]) > FAR_TWIN_M:
             return True
     return False
 
@@ -1410,7 +1415,9 @@ async def _factory():
     async with lf.client(lf.httpx.Limits(max_connections=CHECK_CONCURRENCY * 2)) as client:
         async def get(url: str, deadline: float):
             # as much as the sweep reads: a Wix page's <title> can sit past 400 kB of inline style (The Saddle, Tucson)
-            return await verify._get(client, lf, url, deadline, max_bytes=SITE_PAGE_BYTES, req_timeout_s=8.0, cache=False)
+            # (2026-12-22) robots.txt gets the page's time: at its default 2.2 s a slow site was never read at all
+            return await verify._get(client, lf, url, deadline, max_bytes=SITE_PAGE_BYTES, req_timeout_s=8.0, cache=False,
+                                     robots_timeout_s=8.0)
         yield get
 
 
@@ -1446,10 +1453,11 @@ async def _fetch_all(rows: list[dict], deadline: float) -> dict:
             if p.error == "timeout" and deadline - time.monotonic() < 0.5 or str(p.error).startswith("paced"):
                 own_wait(r["venue_id"])
                 return            # our own wall ran out, or the host's Crawl-delay: not the site's fault, next call
-            if getattr(p, "own_wait", False):
+            if getattr(p, "own_wait", False) or getattr(p, "unreached", None) == "dns_unsure":
                 # (2026-12-07) the request was never sent: our own queue for its shared network (no slot, or the
                 # network's spacing) ran past its 10 s. Not the site's answer, so no verdict: next call. Two parallel
-                # trials on a copy had turned 10 such waits into 'fail:dead'
+                # trials on a copy had turned 10 such waits into 'fail:dead'. (2026-12-22) nor when the name lookup
+                # itself failed on our side
                 own_wait(r["venue_id"])
                 return
             OWN_WAITS.discard(r["venue_id"])
@@ -1472,7 +1480,7 @@ async def _fetch_all(rows: list[dict], deadline: float) -> dict:
 
 def check_due(con, box, only: set | None = None) -> list[dict]:
     """Websites in the box the sweep may not read before a check (UNCHECKED_SQL) whose check is due: none yet for the
-    current address, or a failure older than CHECK_RETRY_S (BUSY_RETRY_S for a 429 / timeout). Likelier deal posters
+    current address, or a failure older than CHECK_RETRY_S (BUSY_RETRY_S for a 429 / timeout, UNREACHED_RETRY_D days for no answer). Likelier deal posters
     first (bars and pubs before cafes: discover.deal_prior), so a short check window reaches them first."""
     from .discover import deal_prior
     s, w, n, e = box
@@ -1484,8 +1492,9 @@ def check_due(con, box, only: set | None = None) -> list[dict]:
         f"BETWEEN ? AND ? AND lon BETWEEN ? AND ? AND website != '' AND {UNCHECKED_SQL}", (s, n, w, e))]
     if only is not None:                                 # (the local screen: its own venues only)
         rows = [r for r in rows if r["venue_id"] in only]
+    retry = {"fail:busy": BUSY_RETRY_S, "fail:unreached": UNREACHED_RETRY_D * 86400}
     due = [r for r in rows if not (r["chk_url"] == r["website"] and
-                                   _age_s(r["chk_at"]) < (BUSY_RETRY_S if r["chk"] == "fail:busy" else CHECK_RETRY_S))]
+                                   _age_s(r["chk_at"]) < retry.get(r["chk"], CHECK_RETRY_S))]
     return sorted(due, key=lambda r: -deal_prior(r.get("amenity"), r.get("cuisine")))
 
 
@@ -1520,7 +1529,7 @@ def check_sites(con, box, deadline: float, only: set | None = None) -> dict:
         _check_slots.release()
     now = store.now_iso()
     facts = []
-    fetch_fails = ("fail:blocked", "fail:dead", "fail:busy", "fail:empty")    # (no page read: not a page's verdict)
+    fetch_fails = ("fail:blocked", "fail:dead", "fail:unreached", "fail:busy", "fail:empty")    # (no page read: not a page's verdict)
     for r in todo:
         if r["venue_id"] not in got:
             continue

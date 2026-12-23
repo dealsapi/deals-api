@@ -12,12 +12,14 @@ What is stored per site, in `page_watch` (scope 'venue', one row per page, hashe
   * a site that posts offers we store: its home page and each page that stated them, outcome 'new' (watched daily
     from then on by `jobs refresh`), with offers_stated / offers_found per page;
   * a site with nothing: one row for its home address, outcome 'screened_none', `error` = why (no_offers,
-    no_offer_stored, dead, parked, script_only, unreadable, closed, refused, robots, not_own_site, failed), next_due
+    no_offer_stored, unreached, dead, parked, script_only, unreadable, closed, refused, robots, not_own_site, failed), next_due
     30 days ahead. The cell sweep skips it until then (`discover.screened_none_keys`): one clock, not two.
 A venue already holding such a row from the last 30 days is not read again (the run is resumable), nor is a site in
 a rest period (a persistent rest, `watch.rest_skip`, or the sweep's refusal code 'x' from the last 7 days), nor a
 website the website check failed recently (its verdict is reused). A fetch that failed for our own reasons (time ran
-out, a 429 or a 503 with Retry-After: a throttle, never a refusal, or a timeout) is tried again on a later pass; after two failures the site is recorded as 'failed'.
+out, our own queue) leaves no row and is tried again on a later pass; a site that told us nothing (a timeout, a 5xx)
+or to wait (a 429, a 503 with Retry-After) too, and is recorded as 'failed' by the run's last pass, to be asked again
+on the schedule AGAIN_D.
 
 Progress, cost and request counts are in meta `screen:<city>`. Spend is upkeep's (its '@upkeep' ledger rows, never
 the queue's daily discovery ceiling), capped by usd_cap per run and by jobs.UPKEEP_DAILY_USD / UPKEEP_DAILY_STARTS
@@ -44,7 +46,8 @@ CHECK_WALL_S = 90.0           # the website check of a slice's unchecked address
 PASSES = 2
 LOCK_RETRIES = 2       # times a slice the store's lock cut off is taken again at once
 # website-check verdicts (venue_facts site_check) reused as a screen reason, no fetch
-_VERDICT_REASON = {"fail:dead": "dead", "fail:parked": "parked", "fail:spam": "parked", "fail:empty": "script_only",
+_VERDICT_REASON = {"fail:dead": "dead", "fail:unreached": "unreached",
+                   "fail:parked": "parked", "fail:spam": "parked", "fail:empty": "script_only",
                    "fail:blocked": "refused", "fail:closed": "closed", "fail:not_venue": "not_own_site",
                    "fail:elsewhere": "not_own_site", "fail:moved": "not_own_site", "fail:excluded_host": "not_own_site"}
 _UNUSABLE_REASON = dict(_VERDICT_REASON)
@@ -105,13 +108,9 @@ def reason_of(s: dict, stored: int) -> str | None:
             return "robots"
         if "ordering marketplace" in err:
             return "not_own_site"
-        if "robots.txt HTTP 5" in err or "unreachable" in err or "busy" in err:
-            return None                           # "not now" (RFC 9309 2.3.1.4): asked again later
         return "refused"
     if code == "f":
-        if bad == "fail:dead":
-            return "dead"
-        return None
+        return _UNUSABLE_REASON.get(bad or "")
     return None
 
 
@@ -120,20 +119,6 @@ def throttled(s: dict) -> bool:
     with Retry-After, page or robots.txt, or a rest one set): not the site's doing."""
     from .. import livefetch as lf
     return s.get("code") in ("x", "f", "z") and lf.throttle_error(s.get("error"))
-
-
-def check_throttled(con, venue_id: str | None) -> bool:
-    """(2026-12-06, review) The venue's website check said 'fail:busy' because of a throttle (its fetch cause: a 429,
-    a robots.txt 429, a 503 with Retry-After, or a rest one set), not a timeout."""
-    try:
-        r = con.execute("SELECT stage, status, robots, error FROM fetch_cause WHERE owner=? AND source='site_check' "
-                        "ORDER BY at DESC LIMIT 1", (venue_id,)).fetchone()
-    except Exception:  # noqa: BLE001 - an older store without the table
-        return False
-    if not r:
-        return False
-    stage, st, robots, err = r[0] or "", int(r[1] or 0), r[2] or "", str(r[3] or "")
-    return stage == "throttled" or st == 429 or robots == "http_429" or "throttled" in err or "HTTP 429" in err
 
 
 def limit_error(err) -> bool:
@@ -145,6 +130,41 @@ def limit_error(err) -> bool:
     if e.startswith("AnswerError"):
         return False
     return "usage_limit" in e[:60] or bool(llm.RATE_RX.search(e))
+
+
+# (2026-12-22, docs/DECISIONS.md "Only the site's own word is a refusal") THE rule for a site that told us nothing or
+# told us to wait: asked again after AGAIN_D[n - 1] days (+-20%, so a bad night's sites do not come back together), n the
+# failures in a row, then every AGAIN_D[-1] days for good. Never an end. page_watch.checks counts them; `jobs unreached`
+# takes the due ones and makes them readable (interval_h 0). A host's rest (a Retry-After) holds in the fetcher whatever
+# the date here. 'unreached' is called 'dead' from the DEAD_AFTER-th time: only a word, on the same clock.
+AGAIN = ("unreached", "dead", "failed", "script_only")
+AGAIN_D = (1, 3, 9, 27, 30)
+REFUSED_D = 30                # a site that refused us once or twice; the third is for good (livefetch.LADDER_S)
+from .fetch_cause import DEAD_AFTER  # noqa: E402 - kept there so the public server can read it without the model code
+# page_watch rows whose site the screen does not read again now: a verdict of the last SCREEN_DAYS (? the cutoff)
+SCREENED_SQL = ("scope='venue' AND checked_at >= ? AND outcome IN ('screened_none','new','unchanged_304',"
+                "'unchanged_hash','changed','thin','rebaselined') AND NOT (outcome='screened_none' AND "
+                "COALESCE(interval_h, 1)=0)")
+
+
+def again(reason: str, n: int) -> tuple[str, float]:
+    """(the label, hours until it is asked again) of a site's n-th failure in a row."""
+    h = (REFUSED_D if reason == "refused" else AGAIN_D[min(max(n, 1), len(AGAIN_D)) - 1]) * 24 * random.uniform(0.8, 1.2)
+    return "dead" if reason == "unreached" and n >= DEAD_AFTER else reason, round(h, 3)
+
+
+def save_none(con, url: str, owner: str | None, state: dict) -> None:
+    """Write a screened_none row (state["error"]: why). A reason of AGAIN is counted and spaced as above."""
+    from . import watch
+    prev = watch._row(con, url)
+    if state.get("error") not in (*AGAIN, "refused"):
+        watch.save(con, url, "venue", owner, "screened_none", state, prev)
+        return
+    had = int((prev or {}).get("checks") or 0) if (prev or {}).get("error") in AGAIN else 0
+    label, h = again(state["error"], had + 1)
+    watch.save(con, url, "venue", owner, "screened_none", {**state, "error": label}, {**(prev or {}), "checks": had})
+    con.execute("UPDATE page_watch SET interval_h=?, next_due=? WHERE url=?", (h, (
+        datetime.fromisoformat(state["checked_at"]) + timedelta(hours=h)).isoformat(timespec="seconds"), url))
 
 
 def _rest_key(url: str) -> str:
@@ -173,8 +193,7 @@ def _pending(con, pool: list[dict], st: dict, skip, refused: set | None = None,
     days = SCREEN_DAYS if screen_days is None else screen_days
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
     done = {discover._site_key(r[0]) for r in con.execute(
-        "SELECT url FROM page_watch WHERE scope='venue' AND checked_at >= ? AND outcome IN "
-        "('screened_none','new','unchanged_304','unchanged_hash','changed','thin','rebaselined')", (cutoff,))}
+        f"SELECT url FROM page_watch WHERE {SCREENED_SQL}", (cutoff,))}
     today_day = int(time.time() // 86400)
     sweep: dict[str, list] = {}
     for _k, v in store.meta_prefix(con, "sweep:"):
@@ -210,9 +229,6 @@ def _pending(con, pool: list[dict], st: dict, skip, refused: set | None = None,
         if key in done:
             why["screened_already"] = why.get("screened_already", 0) + 1
             continue
-        if (st.get("failed") or {}).get(key, 0) >= 2:
-            why["failed_twice"] = why.get("failed_twice", 0) + 1
-            continue
         sw = sweep.get(p["venue_id"])
         if sw and sw[1] == "x" and today_day - int(sw[0]) < REST_X_DAYS:
             why["resting_sweep_refusal"] = why.get("resting_sweep_refusal", 0) + 1
@@ -229,8 +245,9 @@ def _pending(con, pool: list[dict], st: dict, skip, refused: set | None = None,
 
 
 def _write(con, city: str, s: dict, reason: str, stored_by_venue: dict, now_iso: str) -> None:
-    """page_watch rows for one read site (see the module doc)."""
-    from . import watch
+    """page_watch rows for one read site (see the module doc), and why it gave no deal (site_reason)."""
+    from . import site_reason, watch
+    site_reason.keep(con, s, now_iso)
     owner = s["venue_ids"][0]
     pages = {p[0]: p for p in s.get("pages_seen") or []}
     counts = {p["url"]: p for p in s.get("pages") or []}
@@ -248,14 +265,14 @@ def _write(con, city: str, s: dict, reason: str, stored_by_venue: dict, now_iso:
     pg = pages.get(s["url"]) or (next(iter(pages.values())) if pages else (s["url"], None, None, None))
     c = counts.get(s["url"]) or (next(iter(counts.values())) if counts else {})
     state = {"checked_at": now_iso, "status": 200 if pg[1] else 0, "page_hash": pg[1], "chars": pg[2],
-             "norm_v": watch.NORM_V, "error": reason, "offers_stated": c.get("stated"), "offers_found": c.get("covered")}
-    watch.save(con, s["url"], "venue", owner, "screened_none", state, watch._row(con, s["url"]))
+             "norm_v": watch.NORM_V, "error": reason, "why": s.get("error"), "offers_stated": c.get("stated"), "offers_found": c.get("covered")}
+    save_none(con, s["url"], owner, state)
 
 
 def _record_unread(con, city: str, item: dict, reason: str, now_iso: str) -> None:
     from . import watch
     state = {"checked_at": now_iso, "status": 0, "norm_v": watch.NORM_V, "error": reason}
-    watch.save(con, item["_url"], "venue", item["venue_id"], "screened_none", state, watch._row(con, item["_url"]))
+    save_none(con, item["_url"], item["venue_id"], state)
 
 
 AREA_DEG = 0.06                # slices group venues of one ~6 km square: one town-level label fits them all
@@ -305,7 +322,7 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
     areas screened at once stop together (the usage limit, an operator's ceiling, the stop time).
     (2026-12-14, atlas/ask_read.py) screen_days: a site read this recently is not read again (default SCREEN_DAYS)."""
     from .. import livefetch as lf
-    from . import discover, layers, watch
+    from . import discover, layers, site_reason, watch
     con = store.connect()
     t0 = time.monotonic()
     spent = [0.0]
@@ -324,7 +341,7 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
         # (2026-11-26, op68) the stored status is an earlier run's: its stop label is not this run's (LA's 11-25 "wall"
         # was printed again for a run that read its pool to the end)
         st.pop("stopped", None)
-        st.setdefault("failed", {})
+        st.pop("failed", None)      # (2026-12-22) an older run's strikes: two kept a site out for good
         res = st.setdefault("totals", {})
         res["pool"] = n_pool
         allowed: set | None = None       # (max_sites) the sites this run may read: chosen on the first pass
@@ -375,6 +392,9 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                 if llm.usage_latched():
                     # (2026-12-06) every later model call fails the same way: no slice is fetched for nothing
                     halt("usage_limit")
+                    return None
+                if lf.names_down():
+                    halt("names_down")      # (2026-12-22) no site can be read or judged: all stay due
                     return None
                 why_all = halt_if() if halt_if else None
                 if why_all:
@@ -472,13 +492,12 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                             # (2026-12-07, review) its shared network had no room before the slice ended (our own
                             # queue; nothing was sent): read on a later pass or run, never counted towards 'failed'
                             res["own_wait"] = res.get("own_wait", 0) + 1
-                        elif reason is None and throttled(s):
-                            # (2026-12-06, "A throttle is not a refusal") nor a platform's throttle (429 / 503
-                            # Retry-After): retried on a later pass or run, never counted towards 'failed'
-                            res["throttled"] = res.get("throttled", 0) + 1
                         elif reason is None:
-                            st["failed"][key] = st["failed"].get(key, 0) + 1
-                            if st["failed"][key] >= 2:
+                            # the site told us nothing, or to wait: tried once more by this run's last pass, then
+                            # asked again on the one schedule (AGAIN_D)
+                            if throttled(s):
+                                res["throttled"] = res.get("throttled", 0) + 1
+                            if pass_no == PASSES - 1:
                                 reason = "failed"
                         if reason == "refused":
                             with lock:
@@ -488,6 +507,7 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                             res.setdefault("reasons", {})[reason] = res.setdefault("reasons", {}).get(reason, 0) + 1
                             res["sites_read"] = res.get("sites_read", 0) + 1
                         else:
+                            site_reason.keep(c, s, now_iso)
                             res["retry"] = res.get("retry", 0) + 1
                         if log:
                             log.write(json.dumps({"city": city, "url": s["url"], "venues": s["venue_ids"],
@@ -511,12 +531,10 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                             # asked again later, never counted towards 'failed'
                             layers.OWN_WAITS.discard(p["venue_id"])
                             res["own_wait"] = res.get("own_wait", 0) + 1
-                        elif v and v[0] == "fail:busy" and check_throttled(c, p["venue_id"]):
-                            # (2026-12-06, "A throttle is not a refusal"; review) the website check was throttled
-                            # (not a timeout): asked again later, never counted towards 'failed'
-                            res["throttled"] = res.get("throttled", 0) + 1
-                        else:
-                            st["failed"][p["_key"]] = st["failed"].get(p["_key"], 0) + 1
+                        elif v and v[0] == "fail:busy" and pass_no == PASSES - 1:     # throttled or slow: as above
+                            _record_unread(c, city, p, "failed", now_iso)
+                            res.setdefault("reasons", {})["failed"] = res.setdefault("reasons", {}).get("failed", 0) + 1
+                        else:                                   # no check, no read: nothing was asked
                             res["unchecked_retry"] = res.get("unchecked_retry", 0) + 1
                     for k in ("calls", "n_found", "n_stored", "pages", "stated", "covered_first", "covered",
                               "deep_pages"):

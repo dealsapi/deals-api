@@ -35,6 +35,7 @@ already split that offer into one row per window).
 from __future__ import annotations
 
 import hashlib
+import difflib
 import json
 import re
 
@@ -43,6 +44,7 @@ from . import rank as _rank
 COLS = ("deal_id", "ord", "days", "days_basis", "start_time", "end_time", "hours_basis", "crosses_midnight", "source",
         "source_text", "sig")
 MAX_WINDOWS = 4
+UNSTATED = {"days_unstated", "hours_unstated"}      # basis tags: the page does not say
 
 
 def row_sig(d: dict) -> str:
@@ -151,7 +153,9 @@ def text_windows(text: str) -> list[dict]:
     timed = [c for c in found if c["start"] is not None]
     covered = set().union(*[set(c["days"] or range(7)) for c in timed]) if timed else set()
     # "all day Tuesday, 11am-9pm": the hours are the window, "all day" is a word
-    found = [c for c in found if not (c["all_day"] and set(c["days"] or range(7)) <= covered)]
+    # (2026-12-22) unless the hours are a wider day range's: "every day 5-6pm, all day Sunday"
+    found = [c for c in found if not (c["all_day"] and set(c["days"] or range(7)) <= covered and not (
+        c["days"] and all(set(c["days"]) < set(x["days"] or ()) for x in timed if set(c["days"]) & set(x["days"] or range(7)))))]
     merged: list[dict] = []
     for c in found:
         same = next((m for m in merged if (m["start"], m["end"], m["all_day"]) == (c["start"], c["end"], c["all_day"])
@@ -168,27 +172,38 @@ def _fmt(m: int | None) -> str | None:
     return None if m is None else _rank._hhmm(m)
 
 
-def _days_basis(days: list | None, d: dict) -> str:
-    if days and len(set(days)) < 7:
-        return "stated"
-    return "unstated" if _rank.days_unstated(d) else "daily"
+_HM = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$|^24:00$")
+
+
+def faults(days, start, end) -> list[str]:
+    """What is wrong with one schedule: days are distinct weekdays 0..6 (none = not stated), times 'HH:MM'. Pure."""
+    ok = isinstance(days or [], (list, tuple)) and all(type(x) is int and 0 <= x <= 6 for x in days or []) and \
+        len(set(days or [])) == len(days or [])
+    return ([] if ok else [f"days {days!r}"]) + [f"{k} {t!r}" for k, t in (("start_time", start), ("end_time", end))
+                                                if t is not None and not (isinstance(t, str) and _HM.match(t))]
+
+
+def window(days, start, end, all_day: bool = False) -> dict:
+    """(2026-12-22) The one typed schedule value. `days`: weekdays; all seven = stated every day; none = not stated. An
+    end not after its start is on the next day (00:00 ends the same day). Raises ValueError on anything else."""
+    days = list(days or ())
+    bad = faults(days, start, end)
+    if bad:
+        raise ValueError("; ".join(bad))
+    days.sort()
+    return {"days": days if 0 < len(days) < 7 else None,
+            "days_basis": "stated" if 0 < len(days) < 7 else "daily" if days else "unstated",
+            "start_time": start, "end_time": end,
+            "hours_basis": "stated" if start and end else "start_only" if start else "end_only" if end else
+            "all_day" if all_day else "unstated",
+            "crosses_midnight": int(bool(start and end and end != "00:00" and end <= start))}
 
 
 def _window(d: dict, days, st, en, source: str, text: str | None, sig: str, ord_: int) -> dict:
     view = {**d, "days": list(days) if days else None, "start_time": st, "end_time": en}
-    a, b = _rank._hm(st), _rank._hm(en)
-    if a is not None and b is not None:
-        hb = "stated"
-    elif a is not None:
-        hb = "start_only"
-    elif b is not None:
-        hb = "end_only"
-    else:
-        hb = "all_day" if _rank.all_day(view) else "unstated"
-    return {"deal_id": d.get("deal_id"), "ord": ord_, "days": sorted(set(days)) if days and len(set(days)) < 7 else None,
-            "days_basis": _days_basis(list(days or []), view), "start_time": st, "end_time": en, "hours_basis": hb,
-            "crosses_midnight": int(a is not None and b is not None and b != 0 and b <= a), "source": source,
-            "source_text": (text or "")[:160] or None, "sig": sig}
+    days = set(days or (() if _rank.days_unstated(view) else range(7)))
+    return {"deal_id": d.get("deal_id"), "ord": ord_, **window(sorted(days), st, en, _rank.all_day(view)),
+            "source": source, "source_text": (text or "")[:160] or None, "sig": sig}
 
 
 def _matches(c: dict, days: list, st: int | None, en: int | None) -> bool:
@@ -280,7 +295,7 @@ def _more_windows(d: dict, out: list[dict], days: list, st: int | None, en: int 
 
 # ---------------------------------------------------------------- storage (the table is in store.SCHEMA)
 def _cells(w: dict) -> list:
-    return [json.dumps(w[c]) if c == "days" and w[c] is not None else w[c] for c in COLS]
+    return [json.dumps(w[c]) if c == "days" and isinstance(w[c], list) else w[c] for c in COLS]
 
 
 def _store(con, did: str, wins: list[dict]) -> None:
@@ -314,6 +329,301 @@ def page_set_kept(con, d: dict) -> int:
     if rows and str(rows[0][0] or "").startswith(PAGE_SET_MARK) and rows[0][1] == row_sig(d):
         return len(rows)
     return 0
+
+
+_EVERY = re.compile(r"\b(?:any|every|each)(?: single)? (?:day|night|evening)\b|\bnightly\b|\bincluding weekends\b|"
+                    r"\bdaily\b(?! (?:[a-z]+ ){0,3}(?:specials?|deals?|features?|menu)\b)", re.I)
+# "daily food and drink specials" is a name, a row of bare weekdays a table's head: neither says when an offer runs
+_NOT_DAILY = re.compile(r"\b(?:daily|nightly) (?:[a-z]+ ){0,3}(?:specials?|deals?|features?|menu)\b|"
+                        r"\bmon(?:day)? tue(?:s|sday)? wed(?:nesday)? thu(?:r|rs|rsday)? fri(?:day)? sat(?:urday)? sun(?:day)?\b")
+
+
+_DAILY_OF = re.compile(r"\bdaily\W+(?=(?:from )?(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?\s*(?:-|–|—|to|thru|through|until)\s*"
+                       r"(?:mon|tue|wed|thu|fri|sat|sun))", re.I)      # "daily, Monday to Saturday" is six days
+_BUT = re.compile(rf"(?: ?{_rank.BUT_RX}|[^|]{{0,40}}?\b(?:except(?:ing)?|excluding|excl|other than|{_rank.NOT_RX}))"
+                  r"(?: for| on)?\W+", re.I)
+_A_DATE = re.compile(r"[\s,]*(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? ?\d|\d+/\d|the \d)", re.I)     # one day, not a weekday
+_SENT = re.compile(r"[.!?|;](?:\s|$)|\$\d[\d.]*")        # a price ends a menu line too
+_SHUT = re.compile(r"[\s:–—-]*closed\b", re.I)            # "Monday: closed"
+_SHUT_BEFORE = re.compile(r"\bclosed(?: on)?\W*$", re.I)
+
+
+_DOUBT = re.compile(r"(?:\bnot|n't) (?:\w+ )?(?:limit|say|state|name|give|specify)\b[^.;]*\b(?:days?|weekdays?|when)\b", re.I)
+# words of an offer's name: not the schedule's, not those every offer has
+_COMMON = re.compile(r"(?:every|daily|night|evening|weekday|weekend|(?:mon|tues|wednes|thurs|fri|satur|sun)day|available|special|except|with|from|your|"
+                     r"only|time|free|price|menu|offer|deal|order|photo|this|that|each|valid|open|clos|until|served?)")
+# "10% off monday - friday | lunch 11 am - 3 pm": the days open the next line
+_NEXT_LINE = re.compile(r"\s*\|\s*[a-z][a-z &'-]{2,30}\d{1,2}(?::\d\d)?\s?[ap]\.?m", re.I)
+
+
+def _names(text: str) -> set[str]:
+    return {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", text.lower()) if not _COMMON.match(w)}
+
+
+_WEEK = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def _spelt(m: re.Match) -> str:
+    """A weekday one or two letters off ("wedneday", "wensday") as the weekday; any other word as it is. Pure."""
+    near = difflib.get_close_matches(m.group(1).title(), _WEEK, 1, 0.85)
+    return near[0] + m.group(2) if near else m.group(0)
+
+
+def day_statements(text: str) -> list[tuple[set, bool, str, str, str]]:
+    """What a text says of its days, in order: (weekdays, whether it said every day, its sentence, the one
+    before, the rest of the text). An exception ("every day but Monday")
+    and a closed day ("closed Mondays") are taken off, never read as the days. Pure."""
+    t = _DAILY_OF.sub("", _NOT_DAILY.sub(" | ", re.sub(r"\bd ?a ?i ?l ?y\b", "daily", text or "", flags=re.I)))
+    t = re.sub(r"\b([a-z]{2,8}day)(s?)\b", _spelt, t, flags=re.I)
+    found = [(m.start(), m.end(), set(range(7))) for m in _EVERY.finditer(t)]
+    found += [(a, b, set(ds)) for a, b, ds in _day_groups(t) if not any(a < y and x < b for x, y, _ in found)]
+    out, shut, end = [], set(), 0
+    for a, b, ds in sorted(found, key=lambda x: x[:2]):
+        if a < end:
+            continue
+        m = _SHUT.match(t, b)
+        if len(ds) < 7 and (m or _SHUT_BEFORE.search(t[end:a])):
+            shut, end = shut | ds, m.end() if m else b
+            continue
+        every, start = len(ds) == 7, a
+        if m := _BUT.match(t, b):
+            off = _day_groups(t[m.end():m.end() + 60].title())      # .title(): "sat" in a folded page is a word
+            if off and off[0][0] == 0 and not _A_DATE.match(t, m.end() + off[0][1]):
+                ds, b = ds - set(off[0][2]), m.end() + off[0][1]
+        *prev, before = _SENT.split(t[:start])
+        out.append((ds, every, before + " " + _SENT.split(t[b:], maxsplit=1)[0], prev[-1] if prev else "", t[b:]))
+        end = b
+    return [(ds - shut if every else ds, every, *x) for ds, every, *x in out]
+
+
+def left_out(text: str, stored: set) -> list[int] | None:
+    """The other days when a text leaves out exactly the stored ones ("not valid Fridays" on a row stored Friday). None
+    when it also gives those days, or hours of their own ("daily 3-6pm except Tuesdays, 3-9pm"). Pure."""
+    for m in _BUT.finditer(text):
+        off = _day_groups(text[m.end():m.end() + 60].title())
+        if not off or off[0][0] or set(off[0][2]) != stored:
+            continue
+        rest = text[m.end() + off[0][1]:]
+        if not (re.match(r"[\s,:(–-]*\d", rest) or _A_DATE.match(rest)
+                or stored in [x[0] for x in day_statements(text[:m.end()] + " | " + rest)]):
+            return sorted(set(range(7)) - stored)
+    return None
+
+
+def own_days(d: dict) -> list[int] | None:
+    """The row's stored days when its title, else its summary, names exactly those; the days of "every day" (less its
+    exceptions) when the words say it; None when they do not bear the stored days out. Pure."""
+    from . import quote_times as _qt
+    own = set(_rank._days(d))
+    for t in (str(d.get("title") or ""), str(d.get("summary") or "")):
+        said = day_statements(t)
+        if every := next((ds for ds, e, *_ in said if e), None):
+            return sorted(every)
+        if t is not d.get("title") and (_qt._DATE.search(t) or _qt._OPENING.search(t) or _DOUBT.search(t)):
+            continue       # "starting Monday 11/23", "business hours are Tuesday to Saturday", "does not limit it to weekdays"
+        union = set().union(*(x[0] for x in said))
+        if said and (own in [x[0] for x in said] or own == union):
+            # "Mon-Fri 4-8pm and weekends noon-8pm": without hours, the row is for both
+            return sorted(own if d.get("start_time") else union)
+    return None
+
+
+def _page_days(con, d: dict, own: set):
+    """For each page quote of a row: (the day statements that are this offer's: in its quote, else above it in a sentence
+    that names the offer or as the heading right before it; all those within 300 characters above; whether the quote's
+    last days open the next line; the page's text; the 300 characters after the quote). `own`: the days a bare heading must give. Reads only."""
+    from . import discover, page_set, verify
+    for url, quote in con.execute("SELECT url, quote FROM evidence WHERE deal_id=? AND quote IS NOT NULL", (d["deal_id"],)):
+        t, quote = verify._fold(page_set.stored_text(con, url)[0] or ""), verify._fold(quote)
+        at = discover._quote_pos(t, quote)
+        above = day_statements(t[max(0, at[0] - 300):at[0]]) if at else []
+        mine = day_statements(quote)
+        if next_line := bool(mine and at and not mine[-1][4].strip() and _NEXT_LINE.match(t, at[0] + len(quote))):
+            mine = mine[:-1]
+        if not mine:
+            mine = [x for x in above if (_names(x[2]) or _names(x[3])) & _names(quote) or
+                    x is above[-1] and re.fullmatch(r"[^.!?$]{0,40}", x[4]) and
+                    (x[0] == own or x[1] and len(own) == 7 and not _names(x[2]))]
+        yield mine, above, next_line, t, t[at[0] + len(quote):at[0] + len(quote) + 300] if at else ""
+
+
+def said_days(con, d: dict) -> list[int] | None:
+    """The days the page gives a row's offer (_page_days), when our words name the same. Our words alone never give them
+    (2026-12-23), nor do other days near the offer: they may be a neighbour's. None is unclear; [] is a page that speaks against our days. Reads only."""
+    own = set(own_days(d) or ())
+    sure = False
+    pages = list(_page_days(con, d, own))
+    # "happy hour, weekly. 3-6pm mon-fri": days behind the quote on one page outweigh another page
+    against = None if own and any(own == x[0] for p in pages for x in day_statements(p[4])) else []
+    for mine, above, next_line, *_ in pages:
+        if 0 < len(own) < 7 and any(len(x[0]) == 7 for x in mine):
+            return against                               # "a Sunday Supper any day of the week": a name, or two schedules
+        if mine and mine[-1][1] and len(mine[-1][0]) < 7:
+            return sorted(mine[-1][0])                   # "every day except Saturday"
+        said = own if own in [x[0] for x in mine] else set().union(*(x[0] for x in mine))
+        sure = sure or bool(own) and said == own and not next_line
+        if said - own:
+            return None if mine[0] in above else against  # the page and our words disagree; above the quote: a neighbour's
+    return sorted(own) if sure else None
+
+
+def summary_days(con, d: dict, venue: dict | None) -> list[int] | None:
+    """The one set of days a row's summary and its page both give the offer (less the days the place is closed) when the
+    row is stored on fewer ("Weekday lunch", summary and page Monday to Saturday); None when either says anything else,
+    or another row of the place holds the missing days (one offer, split by its hours). Reads only."""
+    from . import quote_times as _qt
+    text, title, stored = str(d.get("summary") or ""), str(d.get("title") or ""), set(_rank._days(d))
+    said = day_statements(text)
+    if len(said) != 1 or not said[0][0] & stored or _qt._DATE.search(text) or _qt._OPENING.search(text) or _DOUBT.search(text) \
+            or re.search(r"mid-?week", text, re.I):          # (no days of its own: often Wednesday)
+        return None
+    if any(w in title for w in _WEEK) and stored in [x[0] for x in day_statements(title)]:
+        return None                                          # "Sunday $5 mimosas", in the summary "Sunday weekend special"
+    own = said[0][0]
+    want = own & set(_rank.open_weekdays(venue, d.get("start_time")) or range(7))
+    if want <= stored:
+        return None
+    page = [(x[0], t) for mine, _, _, t, _ in _page_days(con, d, own) for x in mine]
+    if not page or any(x != own for x, _ in page) or any(
+            set(ds) & (want - stored) and (_SHUT.match(t, b) or _SHUT_BEFORE.search(t[max(0, a - 20):a]))
+            for t in {t for _, t in page} for a, b, ds in _day_groups(t)):
+        return None
+    name = _names(title)
+    for x in con.execute("SELECT * FROM deals WHERE venue_id=? AND status='active' AND deal_id!=?", (d["venue_id"], d["deal_id"])):
+        other = _names(str(x["title"] or ""))
+        if set(_rank._days(dict(x)) or range(7)) & (want - stored) and 2 * len(name & other) >= min(len(name), len(other)):
+            return None
+    return sorted(want)
+
+
+def no_days(con, d: dict) -> bool:
+    """A row with days but no hours whose title, summary and quotes name no day, and whose page names none of its days,
+    nor a brunch, within 300 characters: nothing gives it those days ("sun-dried" is no Sunday). Reads only."""
+    from . import discover, page_set, verify
+    own, found = set(_rank._days(d)), False
+    if not own or d.get("start_time") or d.get("end_time") or d.get("valid_from") or \
+            day_statements(f"{d.get('title')} | {d.get('summary')}"):
+        return False
+    for url, quote in con.execute("SELECT url, quote FROM evidence WHERE deal_id=? AND quote IS NOT NULL", (d["deal_id"],)):
+        t, quote = verify._fold(page_set.stored_text(con, url)[0] or ""), verify._fold(quote)
+        at = discover._quote_pos(t, quote)
+        near = t[max(0, at[0] - 300):at[0] + len(quote) + 300] if at else ""
+        if not at or day_statements(quote) or any(x[0] & own for x in day_statements(near)) or \
+                re.search(rf"\b(?:brunch|{'|'.join(_WEEK[i][:3] for i in own)})(?!\W?dried)(?:s|day|sday|nesday|rs|rsday|urday)?\b",
+                          f"{near} | {d.get('title')} | {d.get('summary')}", re.I):
+            return False
+        found = True
+    return found
+
+
+_OFFER = re.compile(r"[$£€]\s?\d[\d.,]*(?:\s?off\b)?|\b\d+\s?%(?:\s?off\b)?|(?:\bhalf|\b1/2)[- ](?:off|priced?)\b|\bfree\b|\bcomplimentary\b|"
+                    r"\bbogo\b|\b\d[- ]for[- ]\d\b|\bhappy hours?\b", re.I)
+_ELSE = re.compile(r"\b(?:live|jazz|music|band|dj|karaoke|trivia|bingo|comedy|show|game|event|pop-?up|including weekends|plus|then|open|opens|kitchen|closes|closed)\b", re.I)
+
+
+def _lone(con, d: dict) -> tuple[set | None, tuple | None]:
+    """(the days, the hours) a page quote of the row gives when nothing else could own them: one offer or price in it, no
+    event, one day set, one time range; None for each it does not give so. Reads only."""
+    from . import discover, verify
+    days = hours = None
+    for (q,) in con.execute("SELECT quote FROM evidence WHERE deal_id=? AND quote IS NOT NULL", (d["deal_id"],)):
+        q = verify._fold(q)
+        said, ranges = [x[0] for x in day_statements(q)], set(discover.times_from_text(q))
+        if len(_OFFER.findall(q)) > 1 or _ELSE.search(q) or len(said) > 1 or len(ranges) > 1:
+            continue
+        days = days or (said[0] if said else None)
+        if ranges and re.search(r"\d\s?[ap]\.?m\b", q) and (not said or said[0] == set(_rank._days(d) or range(7))):
+            hours = hours or ranges.pop()
+    return days, hours
+
+
+def _all_day_beside(con, d: dict, days: list[int], timed: list[dict]) -> bool:
+    """The page calls these days all day right beside the hours of the row's other windows, near a quote of the row
+    ("monday - friday 3pm - 6pm, all day sunday"). Reads only."""
+    from . import discover, page_set as P, verify
+    for url, quote in con.execute("SELECT url, quote FROM evidence WHERE deal_id=? AND quote IS NOT NULL", (d["deal_id"],)):
+        q, t = verify._fold(quote), verify._fold(P.stored_text(con, url)[0] or "")
+        at = discover._quote_pos(t, q)
+        t = t[max(0, at[0] - 1500):at[0] + len(q) + 300] if at else q
+        for m in re.finditer(P._ALL_DAY_W, t):
+            beside = t[max(0, m.start() - 120):m.end() + 120]
+            if P._all_day_for(days, beside) and any(P._hour_on(w["start_time"] or w["end_time"], beside) for w in timed):
+                return True
+    return False
+
+
+def settle(con, d: dict, wins: list[dict]) -> tuple[dict, list[dict]]:
+    """(the row's fields to change, the windows) so that the two agree: a page read's windows never state less than the
+    row. Days or hours only the row has go into the windows when a page quote gives them and nothing else could own them
+    (_lone); our title and summary are no source. Days the page speaks against and hours such a quote gives otherwise leave
+    the row; the rest stays there, "not listed" in the windows. Days the page moved are the row's. Reads only."""
+    patch: dict = {}
+    timed = [w for w in wins if w["start_time"] or w["end_time"]]
+    if timed:
+        wins = [{**w, "hours_basis": "all_day"} if w["hours_basis"] == "unstated" and w["days"] and
+                _all_day_beside(con, d, w["days"], timed) else w for w in wins]
+    lone_days, lone_hours = _lone(con, d)
+    if wins and all(w["days_basis"] == "unstated" for w in wins) and not _rank.days_unstated(d):
+        days, had = said_days(con, d), set(_rank._days(d))
+        listed = bool(days) and set(days) != lone_days       # beside other offers or days: not for code to settle
+        days = None if listed else days
+        if days and had and set(days) - had:                 # days the page adds: those the place opens
+            r = con.execute("SELECT opening_hours FROM venues WHERE venue_id=?", (d.get("venue_id"),)).fetchone()
+            days = [x for x in days if x in had or x in (_rank.open_weekdays(dict(r) if r else None, d.get("start_time")) or range(7))]
+        wins = [{**w, **window(days, w["start_time"], w["end_time"], w["hours_basis"] == "all_day")} for w in wins]
+        brunch = 0 < len(had) and had <= {5, 6} and "brunch" in f"{d.get('title')} {d.get('summary')}".lower() and \
+            all(x[0] <= had for p in _page_days(con, d, had) for x in p[0])
+        keep = listed or not days and (brunch or days is None and set(own_days(d) or ()) == (had or set(range(7))))
+        if not keep and (not days or set(days) != (had or set(range(7)))):
+            patch["days"] = days or None
+    elif wins and all(w["days_basis"] != "unstated" for w in wins) and not _rank.days_unstated(d):
+        said = {x for w in wins for x in w["days"] or range(7)}
+        if len(wins) < MAX_WINDOWS and not said >= set(_rank._days(d) or range(7)):
+            patch["days"] = sorted(said)
+    if (d.get("start_time") or d.get("end_time")) and all(w["hours_basis"] == "unstated" for w in wins):
+        if lone_hours == (d.get("start_time"), d.get("end_time")) and len(wins) == 1:
+            wins = [{**w, **window(w["days"] or (range(7) if w["days_basis"] == "daily" else None), *lone_hours)} for w in wins]
+        elif lone_hours and all(lone_hours) and lone_hours != (d.get("start_time"), d.get("end_time")):
+            patch |= {"start_time": None, "end_time": None}
+    return patch, wins
+
+
+def put(con, d: dict, wins: list[dict]) -> dict:
+    """Store a page read's windows for the row `d` (with its tags) and bring the row into line (settle); returns the
+    fields changed on the row. Caller commits and logs."""
+    patch, wins = settle(con, d, wins)
+    if patch:
+        set_row(con, d["deal_id"], patch, [], {m: True for k, m in (("days", "days_unstated"), ("start_time", "hours_unstated"))
+                                               if k in patch and patch[k] is None})
+        d = _with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (d["deal_id"],)).fetchone())])[0]
+    _store(con, d["deal_id"], [{**w, "sig": row_sig(d)} for w in wins])
+    return patch
+
+
+def set_row(con, did: str, new: dict, wins: list[dict] | None = None, basis: dict | None = None) -> None:
+    """Every later change of a stored row's days, hours, dates or words (store.upsert_deal writes the whole row): checked,
+    and the windows follow. A page read's windows stay while days and hours do. `wins`: put back exactly these (an undo).
+    `basis`: {basis tag: set or not}, for a change that moves them too. Caller commits."""
+    def row():
+        return _with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())])[0]
+    old = row()
+    bad = faults(_rank._jlist(new.get("days")), new.get("start_time"), new.get("end_time"))
+    if bad:
+        raise ValueError("; ".join(bad))
+    kept = page_set_kept(con, old)
+    if new:
+        con.execute(f"UPDATE deals SET {', '.join(k + '=?' for k in new)} WHERE deal_id=?",
+                    [json.dumps(v) if isinstance(v, (list, dict)) else v for v in new.values()] + [did])
+    for v, on in (basis or {}).items():
+        con.execute("INSERT OR IGNORE INTO tags VALUES (?, 'basis', ?)" if on else
+                    "DELETE FROM tags WHERE deal_id=? AND dim='basis' AND value=?", (did, v))
+    if wins is not None:
+        return _store(con, did, wins)
+    now = row()
+    if kept and all(old[k] == now[k] for k in ("days", "start_time", "end_time")) and \
+            _rank._basis(old) & UNSTATED == _rank._basis(now) & UNSTATED:
+        con.execute("UPDATE time_window SET sig=? WHERE deal_id=?", (row_sig(now), did))
+    write_windows(con, did, False)
 
 
 def write_windows(con, deal_id: str, _sibs: bool = True) -> int:

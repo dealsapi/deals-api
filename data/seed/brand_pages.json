@@ -897,6 +897,13 @@
      "probe": "blocked"
     },
     {
+     "url": "https://locations.pizzahut.com/or/eugene/lunch-specials",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-12-22",
+     "note": "a city page of the chain's own locations site: it states the national $7 Deal Lover's Menu; www.pizzahut.com and blog.pizzahut.com do not answer for robots.txt"
+    },
+    {
      "url": "https://blog.pizzahut.com/",
      "kind": "news",
      "probe": "blocked",
@@ -1446,6 +1453,12 @@
    "kind": "pizza",
    "pages": [
     {
+     "url": "https://www.marcos.com/deals",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-12-22"
+    },
+    {
      "url": "https://www.marcos.com/press-releases",
      "kind": "news",
      "probe": "ok",
@@ -1948,6 +1961,25 @@
      "probe": "ok",
      "probe_at": "2026-12-10",
      "note": "2026-12-10 chain audit: every request (robots.txt too) answers after ~9 s, past the 6 s live-ask cap: read with discover.BRAND_REQ_TIMEOUT_S. robots.txt (User-agent: *) disallows /coupons/ and /specials/print-coupon/ only"
+    }
+   ]
+  },
+  "anthony coal fired pizza": {
+   "brand": "Anthony's Coal Fired Pizza",
+   "domains": [
+    "acfp.com"
+   ],
+   "cuisines": [
+    "pizza",
+    "italian"
+   ],
+   "kind": "pizza",
+   "pages": [
+    {
+     "url": "https://acfp.com/daily-specials/",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-12-23"
     }
    ]
   }

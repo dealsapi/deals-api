@@ -1,9 +1,12 @@
-"""City pages on dealsapi.dev: "happy hours and deals in <city> today" for every onboarded US city that clears the
+"""City pages on dealsapi.dev: "<city> food deals today", food first (geopages.SECTIONS), for every onboarded US city that clears the
 bar below, and a /cities index. Static, rebuilt with the NYC pages every morning (dealfinder/geopages.py builds both).
 
   .venv/bin/python -m dealfinder.citypages stats     # which cities clear the bar, from the store alone (no network)
 
-Paths: /<state>/<city> (two-letter state code, lower case: /ca/san-diego, /tx/austin), and /cities. New York City has
+Paths: /<state>/<city> (two-letter state code, lower case: /ca/san-diego, /tx/austin), and /cities. A city whose own
+neighborhood boundaries are on file (data/seed/*_areas.json, keyed by Census place: San Diego today) also gets
+/<state>/<city>/<neighborhood> for each with geopages.MIN_VENUES places, and any city read widely enough gets the topic
+pages of dealfinder/topicpages.py. New York City has
 its own hub (/nyc, its boroughs and neighbourhoods), so it gets no city page; /cities links to /nyc.
 
 Rows: the same rules as the NYC pages (geopages.collect), plus freshness and the menu-price split. A deal is listed
@@ -21,8 +24,10 @@ menu prices. The bar is on the whole week's rows plus a today floor, so a page d
 """
 from __future__ import annotations
 
+import glob
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -32,13 +37,25 @@ from zoneinfo import ZoneInfo
 
 from . import devsite as D
 from . import geopages as G
+from . import receipt as R
+from . import todayten as TT
+from .atlas import conditions as _conditions
+from . import topicpages as T
 
+# The ten cities (2026-12-22, owner: "keep it to 10 big cities for now", chosen by how likely people there are to use AI
+# assistants). THE one list: these pages carry Today's 10 and their own ref tag (city_ref; dealfinder/channels.json).
+# Every other city keeps the pages it has, without the ten. New York's ten are per borough (geopages.picks).
+BIG = ("/ca/san-francisco", "/ca/oakland", "/ca/san-jose", "/nyc", "/ca/los-angeles", "/il/chicago", "/fl/miami",
+       "/ca/san-diego", "/az/phoenix", "/az/tucson")
+# pages with the map. It needs nothing but our rows; site/worker.js lets the same paths run its script (tests compare)
+MAPS = ("/nyc", "/ca/san-francisco", "/ca/san-diego", "/ma/boston")
+OTHER_CITY_PAGES = True  # the switch for every other city's page: False stops building them
 MIN_VENUES = 15          # venues with a listed deal (above the NYC neighbourhood floor, geopages.MIN_VENUES = 10)
 MIN_DEALS = 30           # listed deals, any day of the week
 MIN_TODAY = 10          # of those, on today in the city's own time zone
 FRESH_DAYS = 7           # a row's page read within this many days
-GROUP_CAP = {"happy-hours": 100, "lunch": 40, "dinner": 40, "all-day": 40, "other-days": 40}   # rows a section shows;
-#                        the rest are counted and left to the API (page size: see docs/DECISIONS.md)
+GROUP_CAP = {"lunch": 50, "food": 80, "happy-hours": 60, "drinks": 30, "other-days": 60}   # rows a section shows; the
+#                        rest are counted (page size: see docs/DECISIONS.md)
 FLOOR_CITIES = 5         # fewer cities clearing the bar than this: the store looks wrong; refuse to build
 NYC_KEY = "census:3651000"
 BAR = {"min_venues": MIN_VENUES, "min_deals": MIN_DEALS, "min_today": MIN_TODAY, "fresh_days": FRESH_DAYS}
@@ -53,9 +70,12 @@ STATE_NAMES = {
     "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont",
     "VA": "Virginia", "WA": "Washington", "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
     "PR": "Puerto Rico"}
-_LUNCH = re.compile(r"\blunch(es)?\b", re.I)
-_DINNER = re.compile(r"\b(dinner|supper|late[- ]night|after[- ]?dark)\b", re.I)
 e = D.e
+
+
+def city_ref(path: str) -> str:
+    """The ref tag of a city page's search link: its own for the ten cities (/nyc keeps site-hub)."""
+    return "site-hub" if path == "/nyc" else "site-" + path.rsplit("/", 1)[1] if path in BIG else "site-city"
 
 
 # ---- places ---------------------------------------------------------------------------------------------------------
@@ -103,6 +123,16 @@ def onboarded_areas(con: sqlite3.Connection) -> list[dict]:
     return out
 
 
+def city_areas(key: str) -> list[dict]:
+    """The city's own neighborhood boundaries (data/seed/*_areas.json with this Census place), or []."""
+    for path in sorted(glob.glob(os.path.join(os.path.dirname(G.SEED), "*_areas.json"))):
+        with open(path) as f:
+            doc = json.load(f)
+        if doc.get("place") == key:
+            return [{**a, "boxes": G.boxes(a["rings"])} for a in doc["areas"]]
+    return []
+
+
 # ---- collect --------------------------------------------------------------------------------------------------------
 
 def _tz(lat: float, lon: float) -> ZoneInfo:
@@ -141,9 +171,8 @@ def collect(con: sqlite3.Connection, now: datetime | None = None, areas: list[di
         "FROM deals d JOIN venues v ON v.venue_id = d.venue_id "
         "WHERE d.status = 'active' AND d.scope = 'venue' AND d.last_checked >= ?", (since,))]
     placed = []
-    for r in rows:
-        if (r.get("channel") or "any") in G.OFF_PREMISES or r["lat"] is None:
-            continue
+    for r in G.one_place(con, [r for r in rows if (r.get("channel") or "any") not in G.OFF_PREMISES and
+                               r["lat"] is not None]):
         t = f"{math.floor(r['lat'] / T)}_{math.floor(r['lon'] / T)}"
         hit = [i for i in by_tile.get(t, ()) if areas[i]["area"].covers(r["lat"], r["lon"])]
         if hit:
@@ -159,19 +188,12 @@ def collect(con: sqlite3.Connection, now: datetime | None = None, areas: list[di
                              f"({qs}) AND kind = 'venue_site'", chunk):
             ev[x["deal_id"]].append(dict(x))
     placed = [r for r in placed if any(str(x["url"]).startswith(("https://", "http://")) for x in ev[r["deal_id"]])]
-    ids = [r["deal_id"] for r in placed]
-    if serving is None:
-        from .atlas import objects
-        serving = objects.serving(con, ids)
-    placed = [r for r in placed if (serving.get(r["deal_id"]) or {}).get("served")]
-    if menu_kind is None:
-        from .atlas import menu_prices
-        menu_kind = lambda did: menu_prices.kind_of(con, did)   # noqa: E731
-    placed = [r for r in placed if not menu_kind(r["deal_id"])]
+    placed = G._served(placed, serving, menu_kind)
     if chain_of is None:
         from .atlas import onboard as O
         chain_of = O._national
     ids = [r["deal_id"] for r in placed]
+    who = _conditions.groups_only(con, ids)
     for i in range(0, len(ids), 800):
         chunk = ids[i:i + 800]
         qs = ",".join("?" * len(chunk))
@@ -191,7 +213,7 @@ def collect(con: sqlite3.Connection, now: datetime | None = None, areas: list[di
         cities = r.pop("cities")
         r.update(items=G._json(r.get("items")) or [], days=days if isinstance(days, list) else None,
                  source=srcs[0]["url"], checked=(r.get("last_checked") or "")[:10],
-                 conditions=list(dict.fromkeys(cond.get(r["deal_id"]) or []))[:2], chain=bool(bk and chains[bk]))
+                 conditions=list(dict.fromkeys([*who.get(r["deal_id"], []), *(cond.get(r["deal_id"]) or [])]))[:2], chain=bool(bk and chains[bk]))
         for i in cities:
             per[i].append(r)
     return model(areas, per, now)
@@ -201,135 +223,168 @@ def model(areas: list[dict], per: dict, now: datetime) -> dict:
     """Each city with its rows, its local time and whether it clears the bar."""
     by_path: dict = {}
     for i, a in enumerate(areas):
-        ds = G.dedupe(per.get(i) or [])
+        # copied: a row near a border is in two cities, and each marks it with its own neighborhood (place_areas)
+        ds = [dict(d) for d in G.dedupe(G.listable(per.get(i) or [], now.date()))]
         if not ds:
             continue
         lat = sum(d["lat"] for d in ds) / len(ds)
         lon = sum(d["lon"] for d in ds) / len(ds)
         tz = _tz(lat, lon)
         local = now.astimezone(tz)
-        today = [d for d in ds if G.on_day(d, local.date())]
+        today = G.todays(ds, local.date())
         venues = {d["venue_id"] for d in ds}
-        ok = len(venues) >= MIN_VENUES and len(ds) >= MIN_DEALS and len(today) >= MIN_TODAY
+        path = path_of(a["state"], a["slug"])
+        ok = (len(venues) >= MIN_VENUES and len(ds) >= MIN_DEALS and len(today) >= MIN_TODAY) or (
+            path in BIG and bool(today))         # the ten are the owner's choice: a thin one says how few it has
         c = {"key": a["key"], "name": a["name"], "state": a["state"], "slug": a["slug"],
-             "path": path_of(a["state"], a["slug"]), "deals": ds, "today": today, "venues": len(venues),
+             "path": path, "deals": ds, "today": today, "venues": len(venues),
              "lat": round(lat, 4), "lon": round(lon, 4), "tz": tz, "zone": _zone_label(tz), "now": local, "ok": ok}
+        c["areas"] = place_areas(c) if ok else []
         # two Census places with one everyday name in one state (Louisville, KY: the city and the metro government's
         # balance): one page, the one with more rows
         old = by_path.get(c["path"])
         if old is None or (len(ds), c["key"]) > (len(old["deals"]), old["key"]):
             by_path[c["path"]] = c
     cities = sorted(by_path.values(), key=lambda c: c["path"])
-    return {"now": now, "cities": cities, "pages": [c for c in cities if c["ok"]], "areas": len(areas)}
+    return {"now": now, "cities": cities, "areas": len(areas),
+            "pages": [c for c in cities if c["ok"] and (OTHER_CITY_PAGES or c["path"] in BIG)]}
+
+
+def place_areas(c: dict) -> list[dict]:
+    """Marks each of the city's deals with its neighborhood (place_area: name, page path or None) and returns the
+    neighborhoods with a page: geopages.MIN_VENUES places or more, the NYC floor."""
+    shapes = city_areas(c["key"])
+    by: dict = defaultdict(list)
+    for d in c["deals"]:
+        a = G.area_of(d["lat"], d["lon"], shapes)
+        by[a["name"] if a else None].append(d)
+    out = []
+    for name, ds in sorted(by.items(), key=lambda kv: kv[0] or ""):
+        path = None
+        if name and len({d["venue_id"] for d in ds}) >= G.MIN_VENUES:
+            path = f"{c['path']}/{G.slug(name)}"
+            out.append({"name": name, "path": path, "deals": ds, "lat": sum(d["lat"] for d in ds) / len(ds),
+                        "lon": sum(d["lon"] for d in ds) / len(ds)})
+        for d in ds:
+            d["place_area"] = (name if path else f"Elsewhere in {c['name']}" if shapes else c["name"], path)
+    return out
+
+
+def topic_place(c: dict) -> dict:
+    """The city as topicpages takes a place."""
+    return {"name": c["name"], "path": c["path"], "deals": c["deals"], "listed": len(c["deals"]), "now": c["now"],
+            "zone": c["zone"], "locality": c["name"], "region": c["state"], "trail": _trail(c), "first": c.get("first")}
+
+
+def _trail(c: dict) -> list[tuple[str, str]]:
+    return [("/", "Home"), ("/cities", "Cities"), (c["path"], f"{c['name']}, {c['state']}")]
 
 
 # ---- grouping -------------------------------------------------------------------------------------------------------
 
-GROUPS = (("happy-hours", "Happy hours today"), ("lunch", "Lunch deals today"),
-          ("dinner", "Dinner and late-night deals today"), ("all-day", "All-day and other deals today"))
-
-
-def group_of(d: dict) -> str:
-    """Which of today's sections a deal goes in: its own words first (happy hour, lunch, dinner), then its hours."""
-    words = f"{d.get('title') or ''} {d.get('summary') or ''}"
-    if G.is_happy_hour(d):
-        return "happy-hours"
-    if _LUNCH.search(words):
-        return "lunch"
-    if _DINNER.search(words):
-        return "dinner"
-    s, t = d.get("start_time") or "", d.get("end_time") or ""
-    if s and "10:00" <= s < "15:00" and (not t or t <= "16:30"):
-        return "lunch"
-    if s and (s >= "16:00" or s < "04:00"):
-        return "dinner"
-    return "all-day"
-
-
-def deal_table(ds: list[dict], today) -> str:
-    """geopages.deal_table with a "chain" label on branches of national chains, sorted by start time."""
-    rows = []
-    for d in sorted(ds, key=lambda x: (G._start_key(x), x["venue_name"].lower(), x["title"])):
-        cond = "".join(f"<br><small>{e(c)}</small>" for c in d["conditions"])
-        chain = " <small class=tag>chain</small>" if d.get("chain") else ""
-        until = f"<br><small>until {e(d['valid_to'])}</small>" if d.get("valid_to") else ""
-        rows.append(f"<tr><td><strong>{e(d['venue_name'])}</strong>{chain}"
-                    + (f"<br><small>{e(d['addr'])}</small>" if d.get("addr") else "") + "</td>"
-                    f"<td data-l=Deal>{e(d['title'])}{cond}</td><td data-l=Price>{e(G.price_text(d))}</td>"
-                    f"<td data-l=Hours>{e(G.hours_text(d['start_time'], d['end_time']))}</td>"
-                    f"<td data-l=Days>{e(G.days_text(d['days']))}{until}</td>"
-                    f"<td data-l=\"Last checked\">{e(d['checked'])}</td><td data-l=\"Venue's page\"><a "
-                    f"href=\"{e(d['source'])}\">{e(G._host(d['source']))}</a></td></tr>")
-    head = ("<tr><th>Venue</th><th>Deal</th><th>Price</th><th>Hours</th><th>Days</th><th>Last checked</th>"
-            "<th>Venue's page</th></tr>")
-    return f"<table class=stack><thead>{head}</thead><tbody>{''.join(rows)}</tbody></table>"
+def _by_start(d: dict) -> tuple:
+    return (G._start_key(d), d["venue_name"].lower(), d["title"])
 
 
 # ---- pages ----------------------------------------------------------------------------------------------------------
 
-def page_city(c: dict, others: list[dict]) -> tuple:
-    now, local = c["now"], c["now"]
+def page_city(c: dict, others: list[dict], topics: str = "") -> tuple:
+    """topics: the links to the city's topic pages (topicpages.links_html)."""
+    local = c["now"]
     today = local.date()
     dayname = G.DAY_NAMES[today.weekday()]
     full = f"{c['name']}, {c['state']}"
     ds, on = c["deals"], c["today"]
-    groups: dict = defaultdict(list)
-    for d in on:
-        groups[group_of(d)].append(d)
+    groups = G.by_section(on)
     rest = [d for d in ds if not G.on_day(d, today)]
-    n_hh = len(groups["happy-hours"])
+    rest_by = G.by_section(rest)
     n_chain = sum(1 for d in ds if d.get("chain"))
-    secs, shown_all = [], []
-    for gid, label in GROUPS:
-        g = groups.get(gid) or []
+    secs, shown_all, jump = [], [], []
+    for gid, label in G.SECTIONS:
+        g = groups[gid]
         if not g:
             continue
-        shown = sorted(g, key=lambda x: (G._start_key(x), x["venue_name"].lower()))[:GROUP_CAP[gid]]
+        shown = sorted(g, key=_by_start)[:GROUP_CAP[gid]]
         shown_all += shown
-        more = (f"<p>{len(g) - len(shown)} more not shown here, latest start times last; ask the API for them.</p>"
-                if len(shown) < len(g) else "")
-        secs.append(f"<h2 id={gid}>{e(label)} in {e(c['name'])}</h2>" + deal_table(shown, today) + more)
-        if len(secs) == 1:          # after the happy hours (or, with none on today, after the first section)
-            secs[0] += "\n" + D.agent_block("site-city", c["lat"], c["lon"])
-    rest_shown = sorted(rest, key=lambda x: (x["venue_name"].lower(), G._start_key(x)))[:GROUP_CAP["other-days"]]
-    rest_html = ""
+        jump.append((gid, label, g))
+        more = (f"<p>{G.n_(sorted(g, key=_by_start)[len(shown):])} more, with later start times, are not shown here.</p>" if len(shown) < len(g) else "")
+        secs.append((f"<section {G.shares(g)}><h2 id={gid}>{e(label)} today in {e(c['name'])}</h2>"
+                     + G.deal_table(shown, today, key=_by_start, mark=False) + more + "</section>", len(shown)))
+    rest_shown = [d for k, _ in G.SECTIONS for d in sorted(rest_by[k], key=lambda x: (min(x["days"] or [0]),) + _by_start(x))]
+    rest_shown = rest_shown[:GROUP_CAP["other-days"]]
     if rest:
-        rest_html = (f"<h2 id=other-days>Other days this week in {e(c['name'])}</h2><p>{len(rest)} listed deals do "
-                     f"not run on {dayname}s.</p>" + deal_table(rest_shown, today)
-                     + (f"<p>{len(rest) - len(rest_shown)} more not shown here; ask the API for them.</p>"
-                        if len(rest_shown) < len(rest) else ""))
-    cr, cr_ld = G.crumbs([("/", "Home"), ("/cities", "Cities"), (c["path"], full)])
-    items = [(q, a if not q.startswith("What deals are on in") else
-              f"{len(on)} of the {len(ds)} deals listed here run on {dayname}s, at {len({d['venue_id'] for d in on})} "
-              f"places; they are in the sections above, by start time. Each one links to the venue's "
-              f"own page.") for q, a in G.faq(c["name"], ds, now, c["zone"])]
-    near = sorted((o for o in others if o["path"] != c["path"]),
-                  key=lambda o: (o["lat"] - c["lat"]) ** 2 + ((o["lon"] - c["lon"]) * math.cos(math.radians(c["lat"]))) ** 2)[:8]
+        jump.append(("other-days", "Other days", rest))
+        more = f"<p>{G.n_([d for d in rest if d not in rest_shown])} more are not shown here.</p>" if len(rest_shown) < len(rest) else ""
+        secs.append((f"<h2 id=other-days>Other days this week in {e(c['name'])}</h2><p>{len(rest)} listed deals do "
+                    f"not run on {dayname}s.</p>" + G.deal_table(rest_shown, today, key=lambda x: 0, mark=False) + more, len(rest_shown)))
+    cr, cr_ld = G.crumbs(_trail(c))
+    near = G.nearest([o for o in others if o["path"] != c["path"]], c["lat"], c["lon"])
     chain_line = (f" {n_chain} of the {len(ds)} are at branches of national chains, marked \"chain\"." if n_chain else "")
-    body = f"""{cr}
-<h1>Happy hours and deals in {e(full)} today</h1>
-<p class=lead>{len(on)} deals on today, {dayname}, in {e(c['name'])}: {n_hh} happy hour{'s' if n_hh != 1 else ''}
-and {len(on) - n_hh} other food and drink specials. They come from {len(ds)} deals at {c['venues']} bars and
-restaurants, each read on the venue's own website in the last {FRESH_DAYS} days.{chain_line}</p>
-<p>As of {G.asof_html(local, c['zone'])}. Rebuilt every morning; each row says when we last found it on the venue's
-page. Sorted by start time.</p>
+    hoods = ("<p class=jump><strong>By neighborhood:</strong> " + " ".join(
+        f'<a href="{a["path"]}">{e(a["name"])}</a>' for a in sorted(c["areas"], key=lambda a: -len(a["deals"]))) + "</p>"
+        if c["areas"] else "")
+    what, ref = G.kinds_text(ds), city_ref(c["path"])
+    mapped = c["path"] in MAPS
+    body = f"""<div class=paper>{cr}
+<h1>{e(full)} food deals today</h1>
+<p class=lead>{e(G.today_text(on, today, c['name']))} They come from {len(ds)} deals at
+{c['venues']} restaurants and bars, each read on the place's own website in the last {FRESH_DAYS} days.{chain_line}</p>
+<p class=asof>As of {G.asof_html(local, c['zone'])}. Sorted by start time.</p>
 {D.agent_line("site-city")}
-{"".join(secs)}
-{rest_html}
-{G.faq_html(items)}
+{G.switches(on)}</div>
+{G.map_block(c["path"], c["name"]) if mapped else ""}
+<div class=paper>{G.ten_html(c.get("ten"), on, today, c["name"])}
+{G.search_link(c["name"], full, ref) if c["path"] in BIG else ""}
+{topics}
+{hoods}
+{G.jump_html(jump)}
+{R.key()}</div>
+{R.strips(secs)}
+<div class=paper>{D.agent_block("site-city", c["lat"], c["lon"])}
+{G.faq_html(G.faq(c["name"], ds, local, c["zone"]))}
 <h2>Nearby cities</h2>
-<p>{" · ".join(f'<a href="{o["path"]}">{e(o["name"])}, {e(o["state"])}</a>' for o in near)} ·
+<p class=links>{" · ".join(f'<a href="{o["path"]}">{e(o["name"])}, {e(o["state"])}</a>' for o in near)} ·
 <a href="/cities">All cities</a></p>
-{D.recall_note()}
-{G.FOOT}"""
-    title = f"Happy hours and deals in {full} today ({dayname}): {len(on)} on — Deals API"
-    desc = (f"{len(on)} happy hours and food and drink deals on today in {full}, from {len(ds)} deals at "
-            f"{c['venues']} bars and restaurants, each linked to the venue's own page. Updated "
-            f"{local.strftime('%b %-d, %Y')}.")
+{G.FOOT}</div>"""
+    title = f"{full} food deals today: {what}"
+    desc = (f"{G.count_text(on)} on today in {full}, with prices and hours, each linked to the place's own page. "
+            f"Updated {local.strftime('%b %-d, %Y')}.")
     ld = [G.collection_ld(c["path"], title, desc, local, full,
-                          G.venues_ld(shown_all or rest_shown, c["path"], locality=c["name"], region=c["state"])),
-          cr_ld, G.faq_ld(items)]
-    return c["path"], c["path"].lstrip("/") + ".html", title, desc, body, ld
+                          G.venues_ld(shown_all or rest_shown, c["path"], locality=c["name"], region=c["state"])), cr_ld]
+    return (c["path"], c["path"].lstrip("/") + ".html", title, desc, body, ld,
+            {"body_class": "mapped" if mapped else ""})
+
+
+def map_data(c: dict) -> dict:
+    """/<state>/<city>/deals.json: geopages.map_data's schema for a city with a map. Its areas are the city's own
+    neighborhoods where their boundaries are on file, else one, the city."""
+    groups: dict = {}
+    for d in c["deals"]:
+        name, path = d.get("place_area") or (c["name"], None)
+        d["map_area"] = groups.setdefault(name, (len(groups), [name, 0, (path or "").rsplit("/", 1)[-1]]))[0]
+    return G.map_doc(c["deals"], lambda d: d["map_area"], [a for _, a in groups.values()], [c["name"]], c["now"], c["path"],
+                     c["name"], str(c["tz"]))
+
+
+def picks(m: dict, con, state: dict) -> None:
+    """Today's 10 of each of the ten cities, and the first sentence of the topic pages that have one."""
+    for c in m["pages"]:
+        if c["path"] in T.TEST_CITIES:
+            place = topic_place(c)
+            c["first"] = T.best_today(place, T.live(place), con)
+        if c["path"] in BIG:
+            areas = {(d.get("place_area") or ("",))[0] for d in c["today"]}
+            c["ten"] = G.ten_of(con, c["path"], c["today"], c["now"], state, lambda d: (d.get("place_area") or ("",))[0],
+                                "its neighborhoods" if len(areas) > 1 else "")
+
+
+def page_area(c: dict, a: dict, topics: str = "") -> tuple:
+    near = G.nearest([q for q in c["areas"] if q["path"] != a["path"]], a["lat"], a["lon"])
+    return G.area_page(
+        a["path"], a["name"], c["name"], a["deals"], c["now"], trail=_trail(c), zone=c["zone"], locality=c["name"],
+        region=c["state"], ref="site-neighbourhood", links=topics,
+        near="".join(f'<a href="{q["path"]}">{e(q["name"])}</a> · ' for q in near)
+        + f'<a href="{c["path"]}">All of {e(c["name"])}</a>')
 
 
 def page_index(m: dict) -> tuple:
@@ -342,27 +397,26 @@ def page_index(m: dict) -> tuple:
         links = ", ".join(f'<a href="{c["path"]}">{e(c["name"])}</a> ({len(c["today"])} today)'
                           for c in sorted(by_state[st], key=lambda c: c["name"].lower()))
         if st == "NY":
-            links = '<a href="/nyc">New York City</a> (by neighbourhood), ' + links
+            links = '<a href="/nyc">New York City</a> (by neighborhood), ' + links
         rows.append(f"<li><strong>{e(STATE_NAMES[st])}</strong>: {links}</li>")
     if "NY" not in by_state:
-        rows.append('<li><strong>New York</strong>: <a href="/nyc">New York City</a> (by neighbourhood)</li>')
+        rows.append('<li><strong>New York</strong>: <a href="/nyc">New York City</a> (by neighborhood)</li>')
         rows.sort(key=lambda r: re.sub(r"<[^>]+>", "", r))
     cr, cr_ld = G.crumbs([("/", "Home"), ("/cities", "Cities")])
-    body = f"""{cr}
-<h1>Happy hours and deals by city</h1>
-<p class=lead>{len(m['pages'])} US cities have a page of today's happy hours and deals, plus New York City by
-neighbourhood. Each page lists only deals read on the venue's own website in the last {FRESH_DAYS} days.</p>
+    body = f"""<div class=paper>{cr}
+<h1>Food deals by city</h1>
+<p class=lead>{len(m['pages'])} US cities have a page of today's lunch specials, food specials and happy hours, plus New
+York City by neighborhood. Each page lists only deals read on the venue's own website in the last {FRESH_DAYS} days.</p>
 <p>A city gets a page when it has at least {MIN_VENUES} bars and restaurants with a listed deal, {MIN_DEALS} listed
-deals, and {MIN_TODAY} of them on today. The other cities we have read do not clear that yet; they are on
-<a href="/coverage">coverage</a>, and the API answers there too, saying where its coverage is partial.</p>
+deals, and {MIN_TODAY} of them on today, or when it is one of the {len(BIG)} we lead with. The API answers for the other
+<a href="/coverage">cities we have read</a> too.</p>
 <p>Built {e(now.strftime('%B %-d, %Y'))}.</p>
-{D.agent_line("site-cities")}
-<h2 id=by-state>By state</h2>
-<ul>{''.join(rows)}</ul>
-{D.agent_block("site-cities", 32.7157, -117.1611)}
-{D.recall_note()}"""
-    title = f"Happy hours and deals today in {len(m['pages'])} US cities — Deals API"
-    desc = (f"Today's happy hours and food and drink deals in {len(m['pages'])} US cities, read on the venues' own "
+{D.agent_line("site-cities")}</div>
+<div class=strips><div class=strip><h2 id=by-state>By state</h2>
+<ul class=links>{''.join(rows)}</ul></div></div>
+<div class=paper>{D.agent_block("site-cities", 32.7157, -117.1611)}</div>"""
+    title = f"Food deals today in {len(m['pages'])} US cities: lunch specials and happy hours"
+    desc = (f"Today's lunch specials, food specials and happy hours in {len(m['pages'])} US cities, read on the venues' own "
             f"websites and rebuilt every morning.")
     lst = [{"@type": "ListItem", "position": i + 1, "url": D.SITE + c["path"], "name": f"{c['name']}, {c['state']}"}
            for i, c in enumerate(sorted(m["pages"], key=lambda c: (c["state"], c["name"])))]
@@ -371,20 +425,31 @@ deals, and {MIN_TODAY} of them on today. The other cities we have read do not cl
 
 
 def pages(m: dict) -> list[tuple]:
-    return [page_index(m)] + [page_city(c, m["pages"]) for c in sorted(m["pages"], key=lambda c: c["path"])]
+    out = [page_index(m)]
+    for c in sorted(m["pages"], key=lambda c: c["path"]):
+        place = topic_place(c)
+        on = T.live(place)
+        links = T.links_html(place, on)
+        out.append(page_city(c, m["pages"], links))
+        out += [page_area(c, a, links) for a in c["areas"]] + [T.page(place, t, ds, on) for t, ds in on]
+    return out
 
 
 def llms_section(m: dict) -> str:
-    rows = [f"- [Happy hours and deals by city]({D.SITE}/cities): every city page, by state"]
-    rows += [f"- [Happy hours in {c['name']}, {c['state']} today]({D.SITE}{c['path']}): {len(c['deals'])} deals at "
-             f"{c['venues']} places" for c in sorted(m["pages"], key=lambda c: c["path"])]
-    return ("## US city happy hours (daily pages)\n\nOne page per city that clears the bar on /cities, rebuilt every "
-            "morning from the same store as the API. For another place or time ask the API or MCP above; coverage is still growing.\n\n"
+    rows = [f"- [Food deals by city]({D.SITE}/cities): every city page, by state"]
+    for c in sorted(m["pages"], key=lambda c: c["path"]):
+        rows.append(f"- [Food deals in {c['name']}, {c['state']} today]({D.SITE}{c['path']}): {len(c['deals'])} deals at "
+                    f"{c['venues']} places")
+        rows += [f"- [Food deals in {a['name']}, {c['name']}]({D.SITE}{a['path']}): {len(a['deals'])} deals" for a in c["areas"]]
+        place = topic_place(c)
+        rows += T.llms_lines(place, T.live(place))
+    return ("## US city food deals (daily pages)\n\nOne page per city that clears the bar on /cities, rebuilt every "
+            "morning from the same store as the API. For another place or time ask the API or MCP above.\n\n"
             + "\n".join(rows) + "\n")
 
 
 def links_html(m: dict) -> str:
-    return (f"<p><a href=\"/cities\">Happy hours and deals by city</a>: today's deals in {len(m['pages'])} more US "
+    return (f"<p><a href=\"/cities\">Food deals by city</a>: today's deals in {len(m['pages'])} more US "
             f"cities, rebuilt every morning.</p>")
 
 
@@ -393,7 +458,9 @@ def inputs(m: dict) -> dict:
     if len(m["pages"]) < FLOOR_CITIES:
         raise RuntimeError(f"only {len(m['pages'])} cities clear the bar (floor {FLOOR_CITIES}): the store looks "
                            "wrong; not building")
-    return {"extra_pages": pages(m), "geo_links": links_html(m), "llms_extra": llms_section(m)}
+    files = {c["path"].lstrip("/") + "/deals.json": G.dump(map_data(c)) for c in m["pages"] if c["path"] in MAPS}
+    return {"extra_pages": pages(m), "extra_files": files, "geo_links": links_html(m), "llms_extra": llms_section(m),
+            "geo_places": [(c["path"], c["name"]) for p in BIG for c in m["pages"] if c["path"] == p]}
 
 
 def stats(m: dict) -> dict:

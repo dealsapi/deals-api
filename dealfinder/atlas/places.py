@@ -82,6 +82,37 @@ _ABROAD_CITIES = {
     "buenos aires", "lima", "bogota", "bogotá", "havana", "san juan", "nassau", "reykjavik", "kyoto", "osaka"}
 
 
+TOWN_NEAR_KM = 100           # a town this near is one people name with the city ("San Jose, San Francisco")
+
+
+@lru_cache(maxsize=1)
+def _metros() -> list:
+    """The rings [[lon, lat], ...] of each Census metro area (ops/seeds/build_metros.py), as national.metros reads them."""
+    file = ROOT / "data" / "seed" / "metros.json"
+    return [m["rings"] for m in json.loads(file.read_text())["metros"]]
+
+
+def _inside(rings: list, lat: float, lon: float) -> bool:
+    """Even-odd rule, holes included. Pure."""
+    return sum((y1 > lat) != (y2 > lat) and lon < (x2 - x1) * (lat - y1) / (y2 - y1) + x1
+               for r in rings for (x1, y1), (x2, y2) in zip(r, r[1:] + r[:1])) % 2 == 1
+
+
+@lru_cache(maxsize=512)
+def _metro(lat: float, lon: float) -> list:
+    return next((m for m in _metros() if _inside(m, lat, lon)), [])
+
+
+def metro_town(name: str, p: dict) -> dict | None:
+    """The other town of that name in the city's metro (the Census areas the crawl uses): "Mesa, Phoenix", "Hoboken, New
+    York". The likeliest within TOWN_NEAR_KM, the city's own state first; None when that one lies in another metro:
+    "Mountain View, San Francisco" is not the hamlet of that name across the bay."""
+    got = [t for t in find(bare(name)) if t["kind"] != "a" and (t["name"], t["state"]) != (p["name"], p["state"])
+           and km(p["lat"], p["lon"], t["lat"], t["lon"]) <= TOWN_NEAR_KM]
+    best = min(got, key=lambda t: t["state"] != p["state"], default=None)          # (min keeps find's order)
+    return best if best and _inside(_metro(p["lat"], p["lon"]), best["lat"], best["lon"]) else None
+
+
 def norm(s: str | None) -> str:
     """Lower case, accents folded, punctuation to spaces, "St." -> "saint", "Ft." -> "fort", "Mt." -> "mount". Pure."""
     t = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode().lower()
@@ -99,7 +130,7 @@ def _table() -> dict:
     try:
         data = json.loads(SEED.read_text())["places"]
     except (OSError, ValueError, KeyError, TypeError):
-        return {"by_name": {}, "floor": 0}
+        return {"by_name": {}, "floor": 0, "big": []}
     for st, rows in data.items():
         for r in rows:
             p = {"name": r[0], "state": st, "kind": r[1], "lat": float(r[2]), "lon": float(r[3]),
@@ -109,7 +140,8 @@ def _table() -> dict:
             for n in {norm(r[0]), *(norm(a) for a in (r[6] if len(r) > 6 else []))}:
                 if n:
                     by.setdefault(n, []).append(p)
-    return {"by_name": by, "floor": min(pops) if pops else 0}
+    big = {(p["name"], p["state"]): p for ps in by.values() for p in ps if p["pop"]}
+    return {"by_name": by, "floor": min(pops) if pops else 0, "big": list(big.values())}
 
 
 # (2026-11-30, the owner: "if someone puts Vegas, it should know") Nicknames and short forms people say instead of a
@@ -200,6 +232,19 @@ def label(p: dict) -> str:
     return p.get("label") or f"{p['name']}, {p['state']}"
 
 
+def not_near(fb: dict) -> str:
+    """The first words of an answer for "X, City, ST" whose X was not placed (public._head_in_city's fallback note):
+    it is not near X (or: it is for the neighbourhood X starts with), where it is, and what to send instead. Pure."""
+    x = " ".join(re.sub(r"[<>\x00-\x1f]", " ", str(fb.get("text") or "")).split())[:40]
+    spot = f"the middle of ZIP {fb['zip']}" if fb.get("zip") else f"the centre of {fb.get('city')}"
+    street = "" if x[:1].isdigit() else "street address, "
+    if fb.get("hood"):
+        return (f"This answer is for {fb['hood']}: we could not place '{x}' itself. For the exact spot send its {street}"
+                "lat and lon, or a ZIP.")
+    return (f"This answer is NOT near '{x}': we could not place it, so it is for {spot}. Send its {street}lat and lon, "
+            "a ZIP or a neighbourhood.")
+
+
 def radius_m(p: dict) -> int:
     """The default search radius of a city ask: its equivalent radius, within CITY_RADIUS_MIN_M..MAX_M."""
     return int(min(CITY_RADIUS_MAX_M, max(CITY_RADIUS_MIN_M, p["r_km"] * 1000)))
@@ -232,6 +277,89 @@ def _state_of(part: str) -> str | None:
     if t.replace(" ", "") == "dc":
         return "DC"
     return _STATE_NAMES.get(t)
+
+
+TOWN = 50_000                 # what a town outside the benchmark cities weighs in readings(): the table has no population
+MAP_HOOD, MAP_GUESS = 0.5, 0.1      # a neighbourhood of the map weighs this share of its city: with a Wikidata entry, without
+FAR_BIGGER = 4
+
+
+def readings(text: str) -> list[dict]:
+    """Every place a bare name ("West Village", "Glendale") can mean, from our own tables, likeliest first: benchmark
+    cities, then the rest by weight. One a city; a spot of the map at a town of that name is that town. {"label", "lat", "lon", "kind": "city", "town", "hood" (built in:
+    geo) or "spot" (the map's, spots.py, and the committed gazetteer's), "sure", "weight"}; a neighbourhood weighs its
+    city's population, by how well we know it."""
+    from ..geo import AMBIGUOUS_PLACES, METRO_PLACES
+    from . import spots, venues
+    names = {norm(text)} | {norm(x[0]) for x in venues._ABBREV.get(norm(text), ())}
+    out: list[dict] = []
+
+    def add(name, la, lo, weight, kind, sure=True, city=None, r_km=0.0):
+        if not any(km(la, lo, o["lat"], o["lon"]) <= 8 + (0 if r_km else o["r_km"]) or o["label"] == name or (city and o["in"] == city) for o in out):
+            out.append({"label": name, "lat": la, "lon": lo, "weight": weight, "kind": kind, "sure": sure, "in": city,
+                        "r_km": r_km})
+    towns = [p for n in names for p in find(n)]
+    for p in towns:
+        add(label(p), p["lat"], p["lon"], p["pop"] or TOWN, "city" if p["pop"] else "town", r_km=p["r_km"])
+    on_map = [x for n in names for x in spots.named(n)]
+    on_map = [x for x in on_map if spots.key(x[2]) in {spots.key(n) for n in names}] or on_map     # (else an old name's)
+    # (a common name outside New York is sure only once the map was there to show its namesakes)
+    hoods = [(1, bool(on_map) or m == "nyc" or n not in AMBIGUOUS_PLACES, lab, la, lo)
+             for m, ps in METRO_PLACES.items() for n, la, lo, lab in ps if norm(n) in names]
+    hoods += [(MAP_HOOD if known else MAP_GUESS, known, n, la, lo) for la, lo, n, known in on_map]
+    hoods += [(MAP_GUESS, False, c["label"].split(",")[0], c["lat"], c["lon"]) for n in names for c in venues._known_places(n)]
+    placed = []
+    for share, sure, n, la, lo in hoods:
+        p = min(_table()["big"], key=lambda p: km(la, lo, p["lat"], p["lon"]) / p["r_km"])
+        if share == 1 or km(la, lo, p["lat"], p["lon"]) <= 1.5 * p["r_km"]:
+            placed.append((share * p["pop"], "hood" if share == 1 else "spot", sure, n if share == 1 else f"{n}, {label(p)}", la, lo, label(p)))
+    for w, kind, sure, lab, la, lo, city in sorted(placed, key=lambda x: -x[0]):
+        add(lab, la, lo, w, kind, sure, city)
+    return sorted(out, key=lambda r: (r["kind"] != "city", -r["weight"]))
+
+
+def far_likelier(got: list[dict]) -> dict | None:
+    """The neighbourhood among readings() that is meant without a word more, else None: one we know, FAR_BIGGER than
+    the next reading, and either the only neighbourhood of that name or one in the target market (venues.MARKET, as
+    search.choose_place). Never before a benchmark city of that name (dominant() has judged those), and a spot of the
+    map never before any town: Athens is no neighbourhood of Los Angeles, and we do not know the towns' sizes. Pure."""
+    from .venues import MARKET
+    top = got[0] if got else None
+    if not top or top["kind"] not in ("hood", "spot") or not top["sure"] or any(top["weight"] < FAR_BIGGER * r["weight"] for r in got[1:]):
+        return None
+    others = {r["kind"] for r in got[1:]}
+    if top["kind"] == "spot":
+        return top if not others else None
+    return top if others <= {"town"} or km(*MARKET, top["lat"], top["lon"]) <= 60 else None
+
+
+RIVAL_VENUES = 62             # restaurants and bars around the middle of a neighbourhood people go to eat in
+HAMLET_KM, HAMLET_RIVAL = 0.35, 30      # against a town this small, this many
+RIVAL_CITIES = 5              # a name known spots in this many big cities have ("Central Park") is no one town's
+
+
+def rivals(got: list[dict], town: dict) -> bool:
+    """Does a neighbourhood among readings() rival the only town of the name? A built-in one does; a spot of the map
+    when the map also has a neighbourhood of that name there (Laramie in Chicago is a train station), with many venues
+    in the store around it and more than twice the town's: Buckhead, not Lehi."""
+    from . import spots, venues
+    if sum(r["kind"] == "spot" and r["sure"] for r in got) >= RIVAL_CITIES:
+        return True
+    least = HAMLET_RIVAL if town["r_km"] <= HAMLET_KM else RIVAL_VENUES
+    here = None
+    for r in got:
+        if r["kind"] == "hood":
+            return True
+        if r["kind"] == "spot" and r["sure"]:
+            n = venues.count_near(r["lat"], r["lon"], 800)
+            if n < least:
+                continue
+            here = venues.count_near(town["lat"], town["lon"], max(800, town["r_km"] * 1000)) if here is None else here
+            name = spots.key(r["label"].split(",")[0])
+            if n > 2 * here and any(spots.key(q["name"]) == name and q["kind"] != "gazetteer"
+                                    for q in venues.places_near(r["lat"], r["lon"], 3000)):
+                return True
+    return False
 
 
 def split(text: str | None) -> tuple[list[str], str | None]:
@@ -306,7 +434,8 @@ def read(text: str | None) -> dict | None:
         # are a place inside Washington, DC (placed by public._head_in_city, else its centre, said so)
         dc = find("Washington", "DC")
         if dc:
-            return {"place": dc[0], "head": ", ".join(parts), "candidates": dc, "state": st}
+            head = re.sub(r"(?i)\s+in washington$", "", ", ".join(parts))
+            return {"place": dc[0], "head": head, "candidates": dc, "state": st}
     if not cands:
         return None
     if st:
@@ -320,9 +449,38 @@ def read(text: str | None) -> dict | None:
     return {"place": dominant(cands), "head": head, "candidates": cands, "state": None}
 
 
-_FILLER_HEAD = re.compile(r"(?i)^\s*(?:(?:in|near|around|by|close to|outside(?: of)?|somewhere in)\s+)?"
+_FILLER_HEAD = re.compile(r"(?i)^\s*(?:(?:in|near|around|by|(?:close|next) to|outside(?: of)?|(?:some|any)where in)\s+)?"
                           r"(?:the\s+)?(?:greater\s+)?")
 _FILLER_TAIL = re.compile(r"(?i)\s+(?:metro(?:politan)?(?: area)?|area|region|vicinity)\s*$")
+
+
+# the words people put around a neighbourhood or a spot: "the Castro area", "near Fenway Park"
+AROUND = frozenset("the near in around by area neighborhood neighbourhood district region vicinity".split())
+
+
+# the last word of a spot's name, for words no map has ("Nosuch Plaza"); and words that alone or together name none, whatever
+# the map calls so: a beer garden, a food hall, food trucks, a country club (sandwich)
+_KINDS = ("airport amphitheater amphitheatre area arena avenue beach boulevard bridge building campus center centre district "
+          "field garden gardens hall heights hills hospital mall market marketplace museum neighborhood neighbourhood park pier plaza "
+          "square stadium station street theater theatre university village zoo")
+SPOT_KIND = f"(?:{_KINDS.replace(' ', '|')})"
+_PLAIN = frozenset(f"{_KINDS} the a and of club clubs country truck trucks food beer wine farmers fish music live comedy dance "
+                   "dinner sports art arts golf pool mac tenderloin sex on".split()) - {"heights", "hills"}
+
+
+def plain(words: str) -> bool:
+    """Are these only words that name no one spot (_PLAIN)? Pure."""
+    return set(norm(words).split()) <= _PLAIN
+
+
+def bare(text: str | None) -> str:
+    """norm(text) without the AROUND words at its ends; norm(text) when nothing else is left. Pure."""
+    ws = re.sub(r"^(?:close|next) to ", "", norm(text)).split()
+    while ws and ws[0] in AROUND:
+        ws = ws[1:]
+    while ws and ws[-1] in AROUND - {"district"}:             # (the Theater District is not a theater)
+        ws = ws[:-1]
+    return " ".join(ws) or norm(text)
 
 
 def unfilled(text: str | None) -> str:
@@ -337,13 +495,16 @@ def unfilled(text: str | None) -> str:
 
 
 def read_loose(text: str | None) -> dict | None:
-    """`read`; when the words as typed read as nothing, `read` of them without filler words (`unfilled`)."""
+    """`read`; when the words as typed read as nothing, `read` of them without filler words (`unfilled`); then "X in
+    City[, State]" as "X, City[, State]", when what follows the last "in" is one city ("Hole in the Wall" is not)."""
     got = read(text)
     if got is None:
         u = unfilled(text)
         if u and norm(u) != norm(text):
             got = read(u)
-    return got
+    m = None if got else re.match(r"(?i)(.*\S)\s+in\s+(.+)", str(text or ""))
+    city = read_loose(m[2]) if m else None
+    return {**city, "head": m[1]} if city and city["place"] else got
 
 
 def _osa(a: str, b: str, cap: int) -> int:

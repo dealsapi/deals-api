@@ -21,8 +21,9 @@ The answer side (rank.meal_menu: meal-menu lines withheld from generic deal asks
 from __future__ import annotations
 
 import os
+import json
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 CHECKS = ("window_conflict", "not_here", "venue_closed")     # tier reasons this module adds (other_city: site_contradicts)
 SWITCH = {"window_conflict": "ATLAS_WINDOW_CONFLICT", "not_here": "ATLAS_NOT_HERE", "venue_closed": "ATLAS_VENUE_CLOSED",
@@ -132,30 +133,154 @@ def not_here(text: str | None, quote: str | None) -> str | None:
 # the venue itself closed for a season, a renovation or until further notice; a part of it ("biergarten closed for
 # the season", "lunch temporarily closed", a "carmel, in - temporarily closed" branch label) is not the venue
 _CLOSED = re.compile(r"\b(?:we(?:'re| are| have)(?: currently| now)?|(?:is|are|has been) (?:currently|now|temporarily))\s+"
-                     r"(?:temporarily\s+)?closed\s+(?:for\s+(?:the\s+)?(?:season|winter|renovations?|repairs|remodel(?:ing)?)|"
+                     r"(?:temporarily\s+)?closed\s+(?:for\s+(?:the\s+)?(?:20\d\d\s+)?(?:season|winter(?! (?:break|holidays?))|renovations?|repairs|remodel(?:ing)?)|"
                      r"until\s+(?:further notice|(?:the\s+)?spring|20\d\d))\b|"
-                     r"\bclosed for the (?:season|winter)\b\W{0,4}(?:see you|we'?ll be back|we will be back|back in|"
+                     r"\bclosed for (?:the )?(?:20\d\d )?(?:season|winter)\b\W{0,4}(?:see you|we'?ll be back|we will be back|back in|"
                      r"reopening|reopens|we reopen)")
 # (the part is the subject right before "is closed" / "closed": a venue's name or street often holds such a word,
 # "sun cafe organics is currently closed", "1033 spring garden st juno is closed"; after the fresh blind read: a
 # lounge's "ace café hours closed for the season" is its café's)
-_PART_BEFORE = re.compile(r"\b(?:patio|rooftop|roof deck|deck|biergarten|beer garden|garden|terrace|courtyard|pool|"
-                          r"kitchen|lunch|brunch|breakfast|dinner|dining room|location|cafe|café)s?(?:\s+(?:area|service|menu|hours))?"
+_PART_BEFORE = re.compile(r"\b(?:(?:sister|next door)\b[^.!|]*|(?:patio|rooftop|roof deck|deck|biergarten|beer garden|garden|terrace|courtyard|pool|food truck|"
+                          r"kitchen|lunch|brunch|breakfast|dinner|dining room|location|cafe|café|(?:coffee|tiki|ice cream) bar)s?"
+                          r"(?:\s+(?:area|seating|service|menu|hours))?)"
                           r"(?:\s+(?:is|are))?\s*$")
 
 
-def venue_closed(text: str | None) -> str | None:
-    """The cited page's words saying the venue is closed (module notes), else None. Pure."""
+# (2026-12-22) a notice with no subject of its own ("(closed for winter - reopening may 6)") may end a passage about the patio
+_OUTDOORS = re.compile(r"\b(?:patio|rooftop|deck|biergarten|beer garden|terrace|courtyard|pool)")
+_MONTHS = "janfebmaraprmayjunjulaugsepoctnovdec"
+_BACK = re.compile(r"\b(?:see you|back|re-?open(?:s|ing)?|return(?:s|ing)?|until)\b[a-z ']{0,20}?\b(?:(jan|feb|mar|apr|may|jun|jul|aug|"
+                   r"sep|oct|nov|dec)[a-z]*\b\.?(?: (\d{1,2})(?:st|nd|rd|th)?\b)?|spring)(?:,? (20\d\d))?\b")
+
+
+def _notice(text: str | None) -> tuple[str, re.Match] | None:
     from . import verify
     t = verify._fold(text or "")
     for m in _CLOSED.finditer(t):
         if _PART_BEFORE.search(t[max(0, m.start() - 30):m.start()]):
             continue
+        if "roof" in t[max(0, m.start() - 300):m.start()]:
+            continue                       # (Cantina: "cantina hours ... roof hours closed for the season!")
+        if m.group(0).startswith("closed") and _OUTDOORS.search(t[max(0, m.start() - 130):m.start()]):
+            continue
         y = re.search(r"until\s+(20\d\d)\b", m.group(0))
         if y and int(y.group(1)) < datetime.now().year:
             continue                       # (review of #69) "closed until 2025": a closure that has ended
-        return t[max(0, m.start() - 40):m.end()]
+        return t, m
     return None
+
+
+def venue_closed(text: str | None) -> str | None:
+    """The cited page's words saying the venue is closed (module notes), else None. Pure."""
+    n = _notice(text)
+    return n[0][max(0, n[1].start() - 40):n[1].end()] if n else None
+
+
+def closed_until(text: str | None, today: str) -> tuple[str, str] | None:
+    """(last closed day, the page's words) of a venue its page says is closed now. The day before the return it gives
+    ("see you april 2027"; spring is read as March 1); with no return given, 30 days from today, which the next read
+    of the page renews. None once the return has passed: with no year, one more than 240 days off is last year's. Pure."""
+    n = _notice(text)
+    if not n:
+        return None
+    t, m = n
+    if re.search(r"\b(?:remains?|(?:is|are) still) open\b", t[m.end():m.end() + 250]):
+        return None                        # (Tomukun) its noodle bar is closed, its Korean BBQ next door is not
+    b, now = _BACK.search(t, m.start(), m.end() + 90), date.fromisoformat(today[:10])
+    if not b:
+        return (now + timedelta(days=30)).isoformat(), t[m.start():m.end()]
+    mon, day, year = b.groups()
+    month = _MONTHS.index(mon) // 3 + 1 if mon else 3
+    try:
+        back = date(int(year or now.year), month, int(day or 1))
+        if not year and back <= now:
+            back = back.replace(year=now.year + 1)
+            if (back - now).days > 240:
+                return None
+    except ValueError:
+        return None
+    return ((back - timedelta(days=1)).isoformat(), t[m.start():b.end()]) if back > now else None
+
+
+# (2026-12-23) Pa'ina: "before we're officially closed! our last day of service will be saturday july 11th"
+_GONE = re.compile(r"\b(?:our|the) (?:last|final) day (?:of (?:service|business|operations?)|open)\b|\bpermanently clos(?:ed|ing)\b|"
+                   r"\bhas officially closed\b|\bofficially closed(?= (?:for business|(?:its|our) doors)|\W{1,3}our last day)|"
+                   r"\bclos(?:e|ed|ing) (?:(?:its|our) doors|permanently|for good(?! friday))\b")
+# a pause, a part or a branch of it, its history, a guest's words, hours: not this venue closing
+_NOT_GONE = re.compile(r"\bseasons?\b|\bterm\b|\b(?:for|until|in|next|this|the) (?:spring|summer|winter|fall)\b|\bbreak\b|\bholidays?\b|\bfor (?:mon|tues|wednes|thurs|"
+                       r"fri|satur|sun)day|\brenovat|\bremodel|\bwelcom\w+ (?:you|everyone) back\b|\bsee you (?:in|next|soon|again)\b|\bnow offer|\btakeout\b|"
+                       r"\blocations?\b|\bupstairs\b|\bdeli\b|\bbrunch\b|\b(?:lunch|dinner|buffet|dining room|dine-?in|drive-?thr\w+|food truck|next door|sister|voting|"
+                       r"bar area|store|road|rd|pre-?sale|registration|kitchen|patio)\b[^.!]{0,30}\bclos|\bclos\w+ (?:permanently )?(?:our|the|its) (?!doors|\w* ?(?:shop|restaurant|pub|bar|cafe|business)\b)\w+|"
+                       r"\bre-?(?:open|built|born)|\bback open\b|\buntil\b|\byears (?:later|after)\b|\bused to\b|\bthought\b|\breviews?\b|\bearl(?:y|ier|iest)\b|"
+                       r"\b(?:covid|pandemic|fire|floods?)\b|\bin (?:1[89]\d\d|20[01]\d)\b|\bthey\b|\bgoing to close\b|\b(?:not|isn't) the end\b|"
+                       r"\bmight be\b|\b(?:for|next) (?:renov|repair)|\broundup\b")
+_DAY = re.compile(r"\b(jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)(?:uary|ruary|ch|il|ust|tember|ober|ember)?\.? "
+                  r"(\d{1,2})(?: ?(?:st|nd|rd|th))?\b(?:,? (20\d\d))?")
+
+
+def closed_for_good(text: str | None, today: str) -> str | None:
+    """The page's words saying the venue has closed for good, else None: also while the last day it gives is still
+    ahead (a day with no year is ahead when it comes within 90 days), or when it only says it will. Pure."""
+    from . import verify
+    t, now = verify._fold(text or ""), date.fromisoformat(today[:10])
+    for m in _GONE.finditer(t):
+        if _NOT_GONE.search(t[max(0, m.start() - 120):m.end() + 120]):
+            continue
+        d = _DAY.search(t, max(0, m.start() - 60), m.end() + 90)
+        if d:
+            try:
+                day = date(int(d.group(3) or now.year), _MONTHS.index(d.group(1)[:3]) // 3 + 1, int(d.group(2)))
+            except ValueError:
+                continue
+            if not d.group(3) and day < now and (day.replace(day=min(day.day, 28), year=now.year + 1) - now).days <= 90:
+                continue
+            if day >= now and (d.group(3) or (day - now).days <= 90):
+                continue
+        elif not re.search(r"closed\b", m.group(0)):
+            continue
+        return t[max(0, m.start() - 40):max(m.end(), d.end() if d else 0)]
+    return None
+
+
+def closed_sites(con, today: str) -> dict:
+    """`jobs closed-sites`: the closed list search obeys (meta `closed:`) against the newest stored text of every venue's
+    pages. A venue whose own site says it closed for good goes on it, not on a site of several branches (Verve: "spring
+    street [permanently closed]" on every branch's page) nor from an article. It comes off once the quoted words are no
+    longer on that page (never by the date rule: "april 26" with no year would read as ahead again next February). Rows
+    made by hand stay. No fetch, no model. Commits.
+    (2026-12-23) A closure for a season, repairs or given dates (venues.closure_from_page) goes the same way into meta
+    `closure:` and holds the deals until its end: the site screen stored it, but no refresh of a site with deals did. It never ends early:
+    a notice is often only reworded ("closed now through jan 6")."""
+    from . import discover, lineage, store, venues, verify
+    shut = {}
+
+    def one_place(url):
+        return len(con.execute("SELECT 1 FROM venues WHERE website LIKE ? LIMIT 2", (f"%{verify.host_of(url).removeprefix('www.')}%",)).fetchall()) < 2
+    listed = {r["k"][7:]: json.loads(r["v"]) for r in store.meta_prefix(con, "closed:").fetchall() if r["v"].startswith("{")}
+    pages, add, lift = 0, {}, []             # (written at the end: the store's lock is not held over the scan)
+    for r in con.execute("SELECT url, owner, hash, max(read_at) AS at FROM page_read WHERE owner IS NOT NULL GROUP BY url, owner").fetchall():
+        old, text = listed.get(r["owner"]), lineage.snapshot_text(con, r["hash"])
+        if not text:
+            continue
+        pages += 1
+        c = venues.closure_from_page(text, r["at"][:10]) if "closed" in text.lower() else None   # (30 days from the read, not from today)
+        if c and c[1] >= today and (r["owner"] not in shut or c[1] > shut[r["owner"]][1]) and one_place(r["url"]):
+            shut[r["owner"]] = (*c, r["url"])
+        if old:
+            if old.get("src") == "site" and old.get("url") == r["url"] and old["quote"] not in verify._fold(text):
+                lift.append(r["owner"])     # (and listed again below when the notice was only reworded)
+            else:
+                continue
+        q = None if r["owner"] in add or re.search(r"/(?:articles?|blog|news|press)/", r["url"]) else closed_for_good(text, today)
+        if q and one_place(r["url"]):
+            add[r["owner"]] = {"permanent": True, "quote": q[:200], "src": "site", "url": r["url"], "at": store.now_iso()}
+    con.executemany("DELETE FROM meta WHERE k=?", [("closed:" + v,) for v in lift])
+    con.executemany("INSERT OR IGNORE INTO meta VALUES (?,?)", [("closed:" + v, json.dumps(d)) for v, d in add.items()])
+    held = {v: n for v, c in shut.items() for n in [discover.store_closure(con, v, c, today)] if n}
+    for v in {r["k"][8:] for r in store.meta_prefix(con, "closure:").fetchall()} - shut.keys():
+        discover.apply_closure(con, v, today)       # (one that begins today; one that is over goes)
+    con.commit()
+    return {"pages": pages, "closures": len(shut), "held": held, "added": {v: d["quote"] for v, d in add.items()}, "lifted": lift}
 
 
 # ---- other_city (read by tiers.site_identity / classify)

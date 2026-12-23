@@ -64,6 +64,28 @@ def kinds(ch):
 
 
 # ------------------------------------------------------------------------------------------------ range / from
+def test_2026_12_22_an_amount_off_stored_as_the_items_price_is_no_price():
+    def items(title, its, quote=None):
+        row = {"title": title, "summary": title, "price": its[0][1], "items": [{"name": n, "price": p} for n, p in its]}
+        got = P.changes_of(row, [quote or title], [], [], ("amount_off",))
+        return got and ([(i["name"], i["price"]) for i in got[0]["set"]["items"]], got[0]["set"]["price"])
+    assert items("Late night: $6 schooners, $2 off kettle marga", [("schooners", 6.0), ("kettle marga", 2.0)]) == \
+        ([("schooners", 6.0), ("kettle marga ($2 off)", None)], 6.0)
+    assert items("$3 off large pizzas every Wednesday", [("large pizza", 3.0)]) == ([("large pizza ($3 off)", None)], None)
+    # the same amount stated as a price too, or off something else: left alone
+    assert not items("$2 off wine, $2 tacos", [("tacos", 2.0)])
+    assert not items("$5 off brunch, burger $5", [("burger", 5.0)])
+    assert not items("Burger $5", [("burger", 5.0)])
+    row = {"title": "Das Boot discounts, Thu", "items": [{"name": "pbr das boot 20oz", "price": 5.0}]}
+    for page in ("$5 off 42oz das boot. pbr das boot 20oz $5", "$5 off 42oz das boot. $5 pbr das boot 20oz"):
+        assert not P.changes_of(row, ["$5 off 42oz das boot pbr das boot 20oz"], [page], [], ("amount_off",)), "the page prices it"
+    row = {"title": "Late night $2 off draft beer", "items": [{"name": "draft beer", "price": 2.0}]}
+    assert P.changes_of(row, [], ["weekdays $2 draft beer. late nite $2 off draft beer"], [], ("amount_off",)), "that price is another offer's"
+    assert not items("$3 Off the Tee tacos", [("off the tee taco", 3.0)]), "a name"
+    assert not items("$3 off wine and cocktails", [("shrimp cocktail (each)", 3.0)]), "another item"
+    assert items("$2 off flights", [("beer flights, $2 off", 2.0)]) == ([("beer flights, $2 off", None)], None), "said once"
+
+
 def test_range_stored_as_floor_gets_its_max():
     # P338 shape: "$10-$12 pizza" stored as a flat $10
     row = R("$10-$12 pizza and $5 beer on Sundays", [I("pizza", 10.0), I("beer", 5.0)], 10.0)

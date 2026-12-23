@@ -13,8 +13,8 @@ import json
 
 CHECKED = "2026-12-21"
 API = "https://api.dealsapi.dev"
-ASK_WORDS = "Any happy hours near North Park, San Diego on Thursday at 5?"
-ASK_ARGS = {"near": {"place": "North Park, San Diego"}, "q": "happy hour", "at": "thu 5pm"}   # devsite.EXAMPLE_ASK
+ASK_WORDS = "Any taco deals near North Park, San Diego on Tuesday at 6?"
+ASK_ARGS = {"near": {"place": "North Park, San Diego"}, "q": "tacos", "at": "tue 6pm"}   # devsite.EXAMPLE_ASK
 
 
 def mcp_url(tag: str) -> str:
@@ -191,7 +191,7 @@ GUIDES = [
      "Give your model the Deals API function definitions and call the HTTP API yourself. curl and Python, no key."),
 ]
 
-GETS = ("Your assistant or agent can look up happy hours, daily specials, lunch deals and chain offers near a place "
+GETS = ("Your assistant or agent can look up lunch deals, daily specials, chain offers and happy hours near a place "
         "in the United States. Each deal comes with when it is on, its conditions, a trust label and a link to the "
         "page it was read from; a price is there when that page states one. It is free and needs no Deals API key or "
         "account. It is one of the tools an AI assistant like Claude can use.")
@@ -332,14 +332,20 @@ def _limits(D) -> str:
     return f"""<h2>Limits</h2>
 <ul>
 <li>United States only.</li>
-<li>Coverage is still growing. When <code>coverage.status</code> is <code>partial</code>, an empty or short answer does
-not mean there are no deals.</li>
 <li>Deals change. Every row links to the page it came from.</li>
 <li>Always send where the person is; the API does not guess.</li>
 <li>Rate limits apply per IP address: see <a href="/limits">limits</a>. Use is under the
 <a href="/terms">terms</a>; what is logged is on the <a href="/privacy">privacy page</a>.</li>
 </ul>
-{D.recall_note()}
+<h2>If something goes wrong</h2>
+<ul>
+<li><strong>Place not found:</strong> send a neighbourhood with its city, a street address with its city and state, a ZIP
+code, or latitude and longitude. A restaurant's name is not a place: put it in <code>q</code>.</li>
+<li><strong>Few or no deals:</strong> try a wider <code>radius_mi</code> (up to 25), another time, or fewer filters.</li>
+<li><strong>"rate_limited":</strong> wait the number of seconds in <code>retry_after_s</code>, then ask again.</li>
+<li><strong>A wrong deal, or it will not connect:</strong> write to
+<a href="mailto:{D.SUPPORT}">{D.SUPPORT}</a>.</li>
+</ul>
 """
 
 

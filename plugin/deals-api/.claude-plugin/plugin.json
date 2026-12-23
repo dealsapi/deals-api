@@ -1,0 +1,11 @@
+{
+  "name": "deals-api",
+  "displayName": "Deals API: Restaurant Deals",
+  "version": "0.1.0",
+  "description": "Find food deals near a place in the US: lunch specials, taco Tuesdays, chain offers and happy hours. Free, no key.",
+  "author": {"name": "Creosote LLC", "url": "https://dealsapi.dev"},
+  "homepage": "https://dealsapi.dev",
+  "repository": "https://github.com/dealsapi/deals-api",
+  "privacyPolicyUrl": "https://dealsapi.dev/privacy",
+  "license": "AGPL-3.0-only"
+}

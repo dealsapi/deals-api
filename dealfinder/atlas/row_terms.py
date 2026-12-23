@@ -116,7 +116,9 @@ def holds(con, deal_ids: list[str], today: str | None = None) -> dict[str, tuple
         try:
             from . import holds as _holds
             marks = _holds.many(con, HOLD_KEY, chunk)                   # (plan PR 21) the typed hold table
-        except Exception:  # noqa: BLE001 - a store without the hold table: no such hold
+        except Exception as e:  # noqa: BLE001 - a store without the hold table: no such hold
+            if not store.absent(e):
+                raise                   # (2026-12-22) unread holds are not "no holds": a held row could be served
             return {}
         if not marks:
             continue

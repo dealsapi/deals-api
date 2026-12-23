@@ -77,21 +77,26 @@ def on() -> bool:
     return (os.environ.get("ATLAS_ADJUDICATE") or "1").strip().lower() not in ("0", "off", "false", "no")
 
 
+# (2026-12-22) the owner's rule on a limit the row leaves out. Reader A only reports one: row_check._groups adds a group to the row
+LEFT_OUT = """A limit left out is wrong only when it would stop a customer who goes there from getting the deal: it is kept to a \
+group (teachers, military, students, seniors, members, hotel guests, ticket holders, new customers, a first order). Dine-in only, \
+bar only, no holidays, a limit per person or "in the app" left out is not wrong."""
+
 PROMPT_B = """You edit a guide to restaurant and bar deals. Today is {today}. Decide whether the guide may print the \
 offer below for this venue today. Its readers are ordinary walk-in customers who will act on every word.
 
 VENUE: {venue} ({addr})
 PAGE: {url}
 
-THE OFFER AS THE GUIDE WOULD PRINT IT (no days listed = every day; no hours = all day; no dates = an ongoing offer):
+THE OFFER AS THE GUIDE WOULD PRINT IT (days or hours "not listed" are left out, not wrong; no dates = an ongoing offer):
   {listing}
 
 Use only the venue's page text below. Answer with one verdict:
 - show: the page offers this now, at this venue, to any customer, and every printed term (items, prices or discount, \
 days, hours, dates, channel, conditions) agrees with what the page says for this offer. Printing fewer days or items \
-than the page gives is fine; printing more, or leaving out a limit the page puts on it, is not.
+than the page gives is fine; printing more is not. """ + LEFT_OUT + """
 - wrong_terms: the page has this offer, but a printed term disagrees with it or is wider than it (other prices, more \
-days or hours, a missing "dine-in only", "at the bar", "with an entree", a code, a minimum).
+days or hours), or it leaves out a limit that is wrong to leave out.
 - not_offered: the page does not state this offer.
 - not_current: the page dates it as over, past or only upcoming, or it is for one dated event or one holiday only.
 - not_a_deal: under the guide's rules this is not a deal: an everyday menu item, combo, platter, set menu or drinks \
@@ -409,18 +414,19 @@ def lifts_not_deal(con, marks: dict[str, str]) -> set[str]:
 
 # ------------------------------------------------------------------------------------------------ the readers
 def read_b(venue: dict, url: str, text: str, quote: str | None, listing_text: str, model: str | None = None,
-           asker=None, today: str | None = None) -> dict:
-    """Reader B on one row: {verdict, words, why, words_located, by}. A failed call is verdict none. Reads only."""
+           asker=None, today: str | None = None, cited: str = "") -> dict:
+    """Reader B on one row: {verdict, words, why, words_located, by}. cited: the row's other cited pages. A failed call is
+    verdict none. Reads only."""
     from . import carried_audit
     excerpt = carried_audit.page_excerpt(text, quote, limit=PAGE_CHARS)
     prompt = PROMPT_B.format(today=today or datetime.now(timezone.utc).strftime("%A %Y-%m-%d"),
                              venue=venue.get("name") or "?", addr=venue.get("addr") or "address unknown",
-                             url=url or "?", listing=listing_text, text=excerpt)
+                             url=url or "?", listing=listing_text, text=excerpt + cited)
     ans, meta = (asker or _ask)(prompt, SCHEMA_B, model or MODEL_B)
     if not isinstance(ans, dict) or ans.get("verdict") not in B_VERDICTS:
         return {"verdict": "none", "why": (meta or {}).get("error") or "no answer",
                 "usage_limit": bool((meta or {}).get("usage_limit")), "by": reader_b_id(model)}
-    page = _fold(text)
+    page = _fold(text + cited)
     return {"verdict": ans["verdict"], "words": str(ans.get("words") or "")[:600], "why": str(ans.get("why") or "")[:300],
             "words_located": words_on_page(ans.get("words"), page), "by": reader_b_id(model)}
 
@@ -472,7 +478,8 @@ def adjudicate_row(con, did: str, reason: str | None = None, asker_a=None, asker
     q = con.execute("SELECT quote FROM evidence WHERE deal_id=? AND url=? AND quote IS NOT NULL LIMIT 1",
                     (did, unit["url"])).fetchone()
     b = read_b({"name": d[1], "addr": d[2]}, unit["url"], text, q[0] if q else None,
-               unit_check.listing(listing) if listing else "?", model=model_b, asker=asker_b, today=today)
+               unit_check.listing(listing) if listing else "?", model=model_b, asker=asker_b, today=today,
+               cited=unit_check.cited_text(unit))
     out["b"] = b
     v, why = decide(code, out["a"], b)
     out.update(verdict=v, why=why, reread=v in ("drop", "split") and wants_reread(out["a"], b))

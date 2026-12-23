@@ -12,7 +12,7 @@ malformed answer. This module is both:
   per-/24 slots and refusal ladder (dealfinder.livefetch, atlas/watch.py, atlas/thirdparty.py), unchanged.
 - Guard: stops a job from STARTING more model calls after FAIL_STOP (`ATLAS_MODEL_FAIL_STOP`, 8) failed or malformed
   answers in a row, or at once when the service says the subscription's usage limit is reached (dealfinder.llm raises
-  "usage_limit: ..."). A success resets the count. This replaces every per-run and per-day dollar ceiling as the
+  "usage_limit: ...") or its login has expired. A success resets the count. This replaces every per-run and per-day dollar ceiling as the
   runaway-loop stop.
 - Rate-limit back-off lives in dealfinder.llm.run (shared by every caller): a rate-limited or overloaded answer waits
   and retries with exponential back-off, all threads of the process pausing together.
@@ -22,6 +22,7 @@ Pure apart from what fn does."""
 from __future__ import annotations
 
 import os
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -43,6 +44,11 @@ def workers() -> int:
     return _int_env("ATLAS_MODEL_WORKERS", WORKERS)
 
 
+# (2026-12-22) the `claude` CLI's words when the subscription's login has expired: every call fails until it is renewed
+# ("Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.")
+LOGIN_RX = re.compile(r"Failed to authenticate|API Error: 401|Please run /login")
+
+
 class Guard:
     """Consecutive model failures in one job. `ok()` after an answer that was used, `fail(why)` after an error or a
     malformed answer; `stopped` is None while the job may start another call, else why not."""
@@ -52,6 +58,7 @@ class Guard:
         self.run = 0
         self.failures = 0
         self.stopped: str | None = None
+        self.passing = False       # stopped by a run of failures alone, which may pass; never a usage limit or a login
         self._lock = threading.Lock()
 
     def ok(self) -> None:
@@ -63,9 +70,16 @@ class Guard:
             self.run += 1
             self.failures += 1
             w = str(why or "")
+            hard = None
             if w.startswith("usage_limit") or "usage_limit" in w[:40]:
-                self.stopped = self.stopped or f"model usage limit reached: {w[:160]}"
+                hard = f"model usage limit reached: {w[:160]}"
+            elif LOGIN_RX.search(w):
+                hard = f"model login failed: {w[:160]}"
+            if hard:       # also after a run of failures stopped the job: a call still in flight says why it must stay so
+                if self.passing or not self.stopped:
+                    self.stopped, self.passing = hard, False
             elif self.run >= self.limit and not self.stopped:
+                self.passing = True
                 self.stopped = f"{self.run} model failures in a row (ATLAS_MODEL_FAIL_STOP {self.limit}); last: {w[:160]}"
 
     def room(self) -> str | None:

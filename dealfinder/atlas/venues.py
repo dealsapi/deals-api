@@ -593,11 +593,26 @@ def _list_held(con, vid: str, name: str | None, tile: str | None, now: str, data
         "name=excluded.name, new_id=excluded.new_id, "
         "tile=COALESCE(excluded.tile, tile), checked_at=excluded.checked_at, data_at=excluded.data_at, "
         "deals_active=excluded.deals_active, deals_total=excluded.deals_total, refs=excluded.refs, "
-        # a different reason restarts the hold; the same one keeps its start and the name it had before the rename
-        "first_at=CASE WHEN why=excluded.why THEN first_at ELSE excluded.first_at END, "
-        "old_name=CASE WHEN why=excluded.why THEN COALESCE(old_name, excluded.old_name) ELSE excluded.old_name END, "
+        # a different reason restarts the hold; the same one, or any on a renamed venue, keeps its start. The name
+        # before a rename stays until that name is back (2026-12-22: also while the venue is off the map)
+        "first_at=CASE WHEN why=excluded.why OR old_name IS NOT NULL THEN first_at ELSE excluded.first_at END, "
+        "old_name=COALESCE(old_name, excluded.old_name), "
         "why=excluded.why",
         (vid, name, tile, now, now, data_at or now, d[1], d[0], why, old_name, json.dumps(refs), new_id))
+
+
+def _read_soon(con, vid: str, now: str) -> None:
+    """(2026-12-22) A venue just seen renamed: its pages and those its active deals cite are due now in the refresh
+    queue, so the next read can say whose the deals are (doubt.renamed_page). No page that refused us, and the usual
+    pace per host."""
+    try:
+        con.execute(
+            "UPDATE page_watch SET next_due=? WHERE scope='venue' AND outcome NOT IN ('screened_none', 'refused') AND "
+            "next_due > ? AND EXISTS (SELECT 1 FROM deals WHERE venue_id=? AND status='active') AND url IN "
+            "(SELECT url FROM page_watch WHERE owner=? UNION SELECT e.url FROM evidence e JOIN deals d USING (deal_id) "
+            "WHERE d.venue_id=? AND d.status='active' AND e.kind='venue_site')", (now, now, vid, vid, vid))
+    except sqlite3.OperationalError:          # a store without the page tables
+        pass
 
 
 def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = None, busy_s: float | None = None,
@@ -613,7 +628,10 @@ def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = N
     and listed (venue_map_gone why='gone'); only one nothing hangs on is deleted. A venue the answer has under a
     different business's name (same_business) that anything hangs on is listed why='renamed'. Either listing holds
     the venue's deal rows from serving (atlas/doubt.py). (2026-11-29) A gone venue whose business this answer has
-    under another id within REMAP_M (redrawn) is listed why='remapped' with that new_id instead, and is not held."""
+    under another id within REMAP_M (redrawn) is listed why='remapped' with that new_id instead, and is not held.
+    (2026-12-22) A renamed venue that is then gone keeps its listing's old_name and start, so it is 'renamed' again when
+    it returns; it is never 'remapped', which would serve the old business's deals."""
+    from . import site_finder as _sf
     now = store.now_iso()
     by_tile: dict[str, list[dict]] = {t: [] for t in tiles}
     extra, names = [], {}
@@ -677,12 +695,13 @@ def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = N
             stored.update({r["venue_id"]: r for r in con.execute(
                 f"SELECT venue_id, name, website FROM venues WHERE source='osm' AND venue_id IN "
                 f"({','.join('?' * len(chunk))})", chunk)})
+        pins = _sf.pinned(con, ids)
         with con:
-            # held venues the map has again: no longer gone (a rename is judged next)
+            # held venues the map has again: no longer gone (one renamed before it went, old_name, is judged next)
             back = [x for x in ids if x not in aliased]     # (review of #85) an alias in use is kept
             for i in range(0, len(ids), 500):
                 chunk = ids[i:i + 500]
-                con.execute(f"DELETE FROM venue_map_gone WHERE why='gone' AND venue_id IN "
+                con.execute(f"DELETE FROM venue_map_gone WHERE why='gone' AND old_name IS NULL AND venue_id IN "
                             f"({','.join('?' * len(chunk))})", chunk)
             for i in range(0, len(back), 500):
                 chunk = back[i:i + 500]
@@ -691,20 +710,30 @@ def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = N
             renamed = {}
             for i in range(0, len(ids), 500):
                 chunk = ids[i:i + 500]
-                renamed.update({r["venue_id"]: r["old_name"] for r in con.execute(
-                    f"SELECT venue_id, old_name FROM venue_map_gone WHERE why='renamed' AND venue_id IN "
+                renamed.update({r["venue_id"]: r for r in con.execute(
+                    f"SELECT venue_id, old_name, first_at FROM venue_map_gone WHERE old_name IS NOT NULL AND venue_id IN "
                     f"({','.join('?' * len(chunk))})", chunk)})
             for vid, r in present.items():
                 was = stored.get(vid)
-                before = renamed[vid] if vid in renamed else (was["name"] if was else None)
-                if before is None or same_business(before, r["name"]):
+                before = renamed[vid]["old_name"] if vid in renamed else (was["name"] if was else None)
+                # (2026-12-22) a map still giving the name the finder replaced is no rename. A pin written after the
+                # rename was listed does not undo it: the finder may have read the old business's page
+                pin = pins.get(vid)
+                if pin and "name" in pin and vid in renamed and not (pin["name"][2] or "~") < renamed[vid]["first_at"]:
+                    pin = None
+                name = _sf.pinned_name(pin, r["name"])
+                if before is None or same_business(before, name):
                     if vid in renamed:              # the name before the rename is back
                         con.execute("DELETE FROM venue_map_gone WHERE venue_id=?", (vid,))
                     continue
                 refs = _hold_refs(con, vid, was["website"] if was else None)
                 if refs:
-                    _list_held(con, vid, r["name"], tile_of(r["lat"], r["lon"]), now, data_at, "renamed", refs,
+                    _list_held(con, vid, name, tile_of(r["lat"], r["lon"]), now, data_at, "renamed", refs,
                                old_name=before)
+                    if vid not in renamed:
+                        _read_soon(con, vid, now)
+                elif vid in renamed:            # nothing of the old business is left to hold
+                    con.execute("DELETE FROM venue_map_gone WHERE venue_id=?", (vid,))
             # every gone venue is judged before any tile is written, so a redraw into another tile of this answer
             # is written under the old id too
             claimed: set = set()
@@ -712,7 +741,9 @@ def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = N
                 for v in missing.get(t, ()):
                     refs = _hold_refs(con, v["venue_id"], v["website"])
                     if refs:
-                        to = _remapped_to(con, v, present, stored, claimed)
+                        was_renamed = con.execute("SELECT 1 FROM venue_map_gone WHERE venue_id=? AND old_name IS NOT NULL",
+                                                  (v["venue_id"],)).fetchone()
+                        to = None if was_renamed else _remapped_to(con, v, present, stored, claimed)
                         _list_held(con, v["venue_id"], v["name"], t, now, data_at, "remapped" if to else "gone", refs,
                                    new_id=to)
                         if to:              # (review of #85) the new id's element becomes this venue: no duplicate
@@ -728,7 +759,6 @@ def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = N
                         con.execute("DELETE FROM venues WHERE venue_id=?", (v["venue_id"],))
                         con.execute("DELETE FROM venue_facts WHERE venue_id=?", (v["venue_id"],))
                         con.execute("DELETE FROM meta WHERE k=?", (HOURS_META + v["venue_id"],))
-            from . import site_finder as _sf
             for t in tiles:
                 rows = by_tile[t]
                 _keep_known_websites(con, rows)
@@ -1455,6 +1485,13 @@ def _gazetteer() -> list[tuple[str, float, float]]:
                 if isinstance(p, list) and len(p) >= 3]
     except Exception:
         return []
+
+
+def count_near(lat: float, lon: float, m: float) -> int:
+    """How many venues the store holds in the square reaching m from a point. Never fetches."""
+    d, e = m / 111_000, m / (111_000 * max(0.01, math.cos(math.radians(lat))))
+    return store.connect().execute("SELECT COUNT(*) FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+                                   (lat - d, lat + d, lon - e, lon + e)).fetchone()[0]
 
 
 def places_near(lat: float, lon: float, reach_m: float = 2500) -> list[dict]:
@@ -2731,6 +2768,64 @@ def _leading_name(a: str | None, b: str | None) -> bool:
     return all(_tok_same(x, y) for x, y in zip(short, long_))
 
 
+def _name_words(name: str | None) -> list[str]:
+    """The words of a name with accents, apostrophes, plurals and abbreviations folded ("Phebe's" -> "phebe")."""
+    words = _fold_name(re.sub("['\u2019]", "", name or "")).split()
+    return [w for w in (_stem(_NAME_ABBR.get(w, w)) for w in words) if w]
+
+
+def same_place(con, a: dict, b: dict) -> bool:
+    """(2026-12-22, docs/DECISIONS.md "One place, two map records") Two venue records are one place, for showing it once.
+    Stricter than merge_duplicate_venues, which rewrites rows. All of:
+      - no conflict: not two street addresses, two units at one address, or two pages of one site
+      - a link: the same website host or the same street address. For a chain's branches only the address counts
+      - the same name within TWIN_M; or the same website and one name the other's first words within SAME_SITE_M, where
+        the words left over only say what kind of place it is or where ("Lido" / "Lido Harlem", not "X" / "X Annex")
+    Sister bars with a word of their own each ("Juniper Bar" / "Juniper Cafe") stay apart. Reads only."""
+    from . import chain_offers, fsq, layers
+    d = store.haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
+    wa, wb = _name_words(a["name"]), _name_words(b["name"])
+    short, long_ = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
+    equal = "".join(wa) == "".join(wb)
+    if len("".join(short)) < 3 or d > (TWIN_M if equal else SAME_SITE_M) or not (equal or long_[:len(short)] == short):
+        return False
+    addr = _same_addr(_addr_key(a.get("addr")), _addr_key(b.get("addr")))
+    ua, ub = ((fsq.addr_key(v.get("addr")) or (None, None))[1] for v in (a, b))
+    if addr is False or (ua and ub and ua != ub):
+        return False
+    host = _site_host(a.get("website"))
+    site = bool(host) and host == _site_host(b.get("website"))
+    if not addr:
+        pa, pb = (urllib.parse.urlparse(v.get("website") or "").path.strip("/").lower() for v in (a, b))
+        if not site or (pa and pb and pa != pb) or chain_offers.is_branch(a) or chain_offers.is_branch(b):
+            return False
+    if equal:
+        return True
+    left = {w for w in long_[len(short):] if w not in _DESCRIPTIVE}
+    return site and (not left or left <= layers.place_words(con, (a["lat"], a["lon"], a["lat"], a["lon"])))
+
+
+def one_place(con, venues: list[dict]) -> dict[str, dict]:
+    """{venue_id: the record that stands for it} for the records of `venues` that are another's place (same_place). The
+    map's own entry stands first, then the one with an address, then the lowest id; every other record is compared
+    with that one, never with a third, so near places do not chain together. Reads only."""
+    order = sorted(venues, key=lambda v: (v["venue_id"].split("/")[0] not in ("node", "way", "relation"),
+                                          not v.get("addr"), v["venue_id"]))
+    kept: dict[tuple, list[dict]] = {}
+    out: dict[str, dict] = {}
+    step = TWIN_M / 111_000
+    for v in order:
+        # one name starts the other, so their first letters agree; a longitude step is shorter: twice the reach
+        k, y, x = "".join(_name_words(v["name"]))[:3], int(v["lat"] // step), int(v["lon"] // step)
+        for u in (u for i in (-1, 0, 1) for j in (-2, -1, 0, 1, 2) for u in kept.get((k, y + i, x + j), ())):
+            if same_place(con, u, v):
+                out[v["venue_id"]] = u
+                break
+        else:
+            kept.setdefault((k, y, x), []).append(v)
+    return out
+
+
 def merge_duplicate_venues(dry_run: bool = False, within_m: float = 60.0) -> dict:
     """One business mapped twice (the same normalized name within `within_m`, or within 250 m at the same street
     address, or within 150 m with the same website: an OSM node and its building, an agent-made venue geocoded a
@@ -2886,12 +2981,17 @@ _LDJSON = re.compile(r"<script[^>]+type\s*=\s*[\"']application/ld\+json[\"'][^>]
 _BLOCK_END = re.compile(r"<br\s*/?>|</(?:p|div|li|tr|h[1-6]|dt|dd|section|span|td|th|strong|b|a)\s*>", re.I)
 
 
+_DAY_STOP = re.compile(r"days?\.\s*$", re.I)       # a day written out and a full stop: a sentence's end, no abbreviation
+
+
 def closed_rule(text: str, m) -> bool:
     """(2026-12-01, review of #98) Is this "closed <day>" match a weekday the venue is closed on? Not when the "closed"
     is the value of the day named just before it ("tuesday closed wednesday 3 p.m. - 9 p.m.": Tuesday is closed, not
     Wednesday), and not when the day named after it has hours of its own ("closed tuesday 11:00 am - 3:00 pm"). An
     hours list read one way gave the next day "closed" on 4 of 40 venues in the final review of #98. Pure."""
     before = text[max(0, m.start() - 30):m.start()]
+    if _DAY_STOP.search(before):
+        return True                                      # "9pm on sundays. closed mondays": the next sentence
     if re.search(rf"(?<![a-z]){_HD}\s*[:|\-]?\s*$", before, re.I):
         return False
     after = text[m.end(1):m.end(1) + 16]
@@ -2904,6 +3004,8 @@ def day_closed_rule(text: str, m) -> bool:
     "kitchen 'til 9pm sun-thurs, 10pm fri-sat closed monday" (Table, Donkey and Stick) read Friday and Saturday closed.
     Which day the "closed" belongs to is then unclear: neither is written closed (closed_rule declines "closed monday"
     there too, the day before it being named). Pure."""
+    if _DAY_STOP.search(m.group(1)):
+        return False                                     # "on sundays. closed mondays"
     # the days follow a clock time written with am / pm ("10pm fri-sat"; not a phone number's "0868 tuesday closed")
     if not re.search(r"\d(?::\d\d)?\s?(?:[ap]\.?m\.?|[ap])\s*,?\s*$", text[max(0, m.start(1) - 14):m.start(1)], re.I):
         return True
@@ -3130,6 +3232,7 @@ def _hours_from_ld(raw: str, addr: str | None = None) -> str | None:
     return mine.pop() if len(mine) == 1 else None
 
 
+@lru_cache(maxsize=64)       # (2026-12-21) pure; the hours, the closure and the closed days of one page each ask for it
 def _hours_text(raw: str) -> str:
     t = re.sub(r"<(script|style|noscript|svg)\b[^>]*>.*?</\1\s*>", " ", raw or "", flags=re.S | re.I)
     t = _BLOCK_END.sub(" | ", t)
@@ -3289,7 +3392,8 @@ _CLOSURE = re.compile(rf"\b(?:we (?:will be|are|\'ll be)|will be|we\'re|are|is)?
 def closure_from_page(raw: str, today: str) -> tuple[str, str, str] | None:
     """A temporary closure the venue's own page announces for a span of dates that has not ended ("We will be
     closed from Monday, November 9 through Sunday, November 16") -> (from, to, quote of at most 120 characters).
-    Spans longer than 120 days (a seasonal shutdown we would need to read more carefully) are left alone."""
+    Spans longer than 120 days are left alone. With no such span: a venue the page says is closed now, for the season
+    or for repairs, until the return it gives (offer_checks.closed_until)."""
     from datetime import date
     try:
         t0 = date.fromisoformat(today[:10])
@@ -3307,8 +3411,13 @@ def closure_from_page(raw: str, today: str) -> tuple[str, str, str] | None:
             b = b.replace(year=b.year + 1)
         if b < t0 or (b - a).days > 120 or (a - t0).days > 60:
             continue
+        wd = re.search(r"\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+$", text[max(0, m.start(1) - 12):m.start(1)], re.I)
+        if wd and wd.group(1).lower() != a.strftime("%a").lower():
+            continue                                    # (2026-12-23) "monday, dec 23rd" is a notice of 2024
         return a.isoformat(), b.isoformat(), m.group(0).strip()[:120]
-    return None
+    from . import offer_checks
+    c = offer_checks.closed_until(text, today)              # (2026-12-22) "closed for season! see you april 2027"
+    return (t0.isoformat(), c[0], c[1][:120]) if c else None
 
 
 def closed_days_from_page(raw: str) -> list[int]:
@@ -3326,6 +3435,17 @@ def closed_days_from_page(raw: str) -> list[int]:
             continue                                     # "10pm fri-sat closed monday": whose "closed" is unclear
         out.update(_h_days(m.group(1)))                  # "tuesday | closed", "mon-tues: closed", "monday | -closed-"
     return sorted(out) if 0 < len(out) <= 3 else []
+
+
+def open_days_from_page(raw: str) -> set[int]:
+    """(2026-12-22) Weekdays the page gives opening hours for anywhere, another place's on the same page included; a
+    happy hour's, a kitchen's or another labelled service's (_HLABEL_SKIP) left out."""
+    text, out = _hours_text(raw)[:400_000], set()
+    for m in _HRULE.finditer(text):
+        label = " ".join(text[max(0, m.start() - 60):m.start()].split("|")[-2:])
+        if m.group(2) != "closed" and not _HLABEL_SKIP.search(label) and not _HLABEL_AFTER.match(text[m.end():m.end() + 30]):
+            out.update(_h_days(m.group(1)))
+    return out
 
 
 def _hours_sane(spec: str | None) -> bool:
@@ -3480,7 +3600,7 @@ def set_site_hours(con, venue_id: str, spec: str, url: str, sure: bool | None = 
         # the page and the map say the same: the map's string stays, with a mark that the venue's own page agrees
         mark = {"src": "osm", "agree": "site", "url": url[:300], "at": store.now_iso()}
         if closed:
-            mark["closed"] = sorted({int(d) for d in closed if 0 <= int(d) <= 6})
+            mark.update(closed=sorted({int(d) for d in closed if 0 <= int(d) <= 6}), closed_own=True)
         if had != str(osm):
             con.execute("UPDATE venues SET opening_hours=? WHERE venue_id=?", (str(osm), venue_id))
         con.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?,?)", (HOURS_META + venue_id, json.dumps(mark)))
@@ -3490,7 +3610,7 @@ def set_site_hours(con, venue_id: str, spec: str, url: str, sure: bool | None = 
     elif osm and sure is not True:
         info.update(src="site_doubt", doubt=True, why="differs_from_map")
     if closed:      # weekdays the page SAYS it is closed ("Tuesday: closed"), as opposed to days its block leaves out
-        info["closed"] = sorted({int(d) for d in closed if 0 <= int(d) <= 6})
+        info.update(closed=sorted({int(d) for d in closed if 0 <= int(d) <= 6}), closed_own=True)
     con.execute("UPDATE venues SET opening_hours=? WHERE venue_id=?", (spec, venue_id))
     con.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?,?)", (HOURS_META + venue_id, json.dumps(info)))
     return True

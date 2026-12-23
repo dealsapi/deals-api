@@ -681,6 +681,33 @@ def test_get_object_never_serves_what_the_search_would_not():
         S._GRAPH.clear()
 
 
+def test_the_website_build_decides_the_same_rows_in_workers():
+    """(2026-12-22) geopages.listed: several read-only processes and the plain rules agree; a store that cannot
+    be read fails the build."""
+    from concurrent.futures.process import BrokenProcessPool
+    from dealfinder import geopages as G
+    from dealfinder.atlas import menu_prices
+    plant()
+    con = store.connect()
+    rows = [dict(r) for r in con.execute("SELECT deal_id, venue_id FROM deals WHERE scope = 'venue'")]
+    sv = O.serving(con, [r["deal_id"] for r in rows])
+    want = {d for d, s in sv.items() if s["served"] and not menu_prices.kind_of(con, d)}
+    keep = G.CHUNK, store.DB
+    G.CHUNK = 1
+    try:
+        assert want and G.listed(rows) == want
+        store.DB = TMP / "missing.db"
+        try:
+            G.listed(rows)
+        except BrokenProcessPool:
+            pass
+        else:
+            raise AssertionError("a store that cannot be opened must fail the build")
+        assert not store.DB.exists(), "a worker never makes a store"
+    finally:
+        G.CHUNK, store.DB = keep
+
+
 def test_public_get_object_serves_product_types_only():
     with served_plant() as p:
         did = p["deal"]

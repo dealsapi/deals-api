@@ -123,13 +123,46 @@ def test_prune_drops_old_texts_and_keeps_a_snapshot_something_else_names():
         PS.keep(con, URL + "/b", page("Taco Tuesday $2 tacos"), "refresh", at=old)
         PS.keep(con, URL + "/c", page("Wine Wednesday half off bottles"), "refresh")
     hb = con.execute("SELECT hash FROM page_read WHERE url=?", (URL + "/b",)).fetchone()[0]
+    con.execute("INSERT INTO deals (deal_id, scope, title, trust, status) VALUES ('d1', 'venue', 't', 'confirmed', 'active')")
     con.execute("INSERT INTO deal_field (deal_id, field, how, page_hash) VALUES ('d1', 'price', 'quote', ?)", (hb,))
     assert jobs.housekeep(con, dry_run=True)["page_read_stale"] == 2
     assert PS.prune(con) == 2
     assert [r[0] for r in con.execute("SELECT url FROM page_read")] == [URL + "/c"]
     assert con.execute("SELECT COUNT(*) FROM page_snapshot").fetchone()[0] == 2     # /b's text kept: deal_field names it
+    # (2026-12-22) a venue writer's text (it has a url) that a recent decision rests on stays; one of an old decision goes,
+    # and so does /b's once its deal ends
+    new = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for text, at in (("old decision", old), ("new decision", new)):
+        con.execute("INSERT INTO decision_page (deal_id, at, kind, role, url, hash) VALUES ('d1', ?, 'retired', 'cited', ?, ?)",
+                    (at, URL, lineage.put_snapshot(con, text, URL, old)))
+    PS.prune(con)
+    assert not lineage.snapshot_text(con, lineage.snapshot_hash("old decision"))
+    assert lineage.snapshot_text(con, lineage.snapshot_hash("new decision")) and lineage.snapshot_text(con, hb)
+    con.execute("UPDATE deals SET status='expired'")
+    con.execute("DELETE FROM decision_page")
+    PS.prune(con)
+    assert con.execute("SELECT COUNT(*) FROM page_snapshot").fetchone()[0] == 1 and PS.prune(con) == 0
     rep = PS.report(con)
     assert rep["rows"] == 1 and rep["texts"] == 1 and rep["bytes"] > 0 and rep["bytes_only_here"] == rep["bytes"], rep
+
+
+def test_training_text_is_only_a_copy_first_read_from_the_policy_date():
+    """(2026-12-22) the bot page says so; a re-read of an unchanged old copy does not make it new."""
+    from dealfinder import policy
+    con, old = fresh_db(), policy.TRAINING_TEXT_FROM
+    try:
+        policy.TRAINING_TEXT_FROM = "2026-12-24"
+        with On():
+            PS.keep(con, URL, page(), "refresh", at="2026-12-23T23:59:59+00:00")
+            PS.keep(con, URL, page(), "refresh", at="2026-12-26T00:00:00+00:00")
+            PS.keep(con, URL + "/n", page("Taco Tuesday $2 tacos"), "refresh", at="2026-12-24T00:00:00+00:00")
+        rows = [tuple(r) for r in con.execute("SELECT url, first_read, read_at FROM page_read")]
+        assert PS.training_text(con, URL) is None, rows
+        assert "taco tuesday" in (PS.training_text(con, URL + "/n") or ""), rows
+        policy.TRAINING_TEXT_FROM = ""
+        assert PS.training_text(con, URL + "/n") is None
+    finally:
+        policy.TRAINING_TEXT_FROM = old
 
 
 def test_lineage_keeps_a_page_read_text_and_a_venue_writer_adopts_it():

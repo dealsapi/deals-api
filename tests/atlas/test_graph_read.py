@@ -366,6 +366,43 @@ def _trace_read(flag: str | None) -> dict:
     return got["trace"]["read"], [d["id"] for d in got.get("deals") or []]
 
 
+def test_a_wider_circle_reads_only_what_it_adds():
+    """(2026-12-22) deals_near widens from 3 to 25 miles: a venue or a deal of the inner circle is read once a request, and
+    the wide circle is the one a read of its own gives, with and without the graph build."""
+    con = store.connect()
+    con.execute("UPDATE deals SET status = 'active'")
+    con.execute("DELETE FROM deal_tier")
+    con.commit()
+    asked, real = [], S._tiers.load
+    show = lambda got: json.dumps(got, sort_keys=True, default=str)  # noqa: E731
+    for flag in ("1", "0"):
+        os.environ["ATLAS_GRAPH_READ"] = flag
+        near, wide = show(S._read_graph(*HERE, 200)), show(S._read_graph(*HERE, 2500))
+        S._tiers.load = lambda c, ids, *a, **k: asked.append(list(ids)) or real(c, ids, *a, **k)
+        tok = S.RINGS.set({})
+        try:
+            assert show(S._read_graph(*HERE, 200)) == near and show(S._read_graph(*HERE, 2500)) == wide
+            assert show(S._read_graph(*HERE, 200)) == near, "a smaller circle after it is its own read"
+        finally:
+            S.RINGS.reset(tok)
+            S._tiers.load = real
+            os.environ.pop("ATLAS_GRAPH_READ", None)
+        inner, added = set(asked[0]), set(asked[1])
+        assert inner and added and not inner & added, (inner, added)
+        asked.clear()
+
+
+def test_alternatives_are_looked_for_only_in_the_circle_that_answers():
+    from dealfinder import public as P
+    calls, real = [], S.alternatives
+    S.alternatives = lambda *a, **k: calls.append(1) or real(*a, **k)
+    try:
+        got = P.deals_near_v2(near={"lat": HERE[0], "lon": HERE[1]}, q="prime rib", at=_AT_NOW)
+    finally:
+        S.alternatives = real
+    assert len(got["trace"]["radius"]["tried"]) == len(P.RADIUS_LADDER_MI) and len(calls) == 1, calls
+
+
 def test_the_trace_says_when_and_why_the_graph_read_fell_back():
     """(review of 2026-12-09) deals_near's trace carries `read`: from the graph (its build id), or from the store
     with fell_back and the reason. Every fallback answers exactly as the store read."""
@@ -401,6 +438,11 @@ def test_the_trace_says_when_and_why_the_graph_read_fell_back():
         con.commit()
         r, ids = _trace_read("1")
         assert r["from"] == "store" and "changed since" in r["why"] and ids == ids_off, r
+        asked = []
+        con.set_trace_callback(asked.append)
+        assert "changed since" in S._changed_since(con, S._BUILD_SEQ[next(iter(S._BUILD_SEQ))])[1]
+        con.set_trace_callback(None)
+        assert not [q for q in asked if "JOIN deals" in q], "the same store is not asked twice"
     finally:
         S.CHANGED_MAX = real
     con.execute("DELETE FROM row_mark")                          # emptied (or a restore): behind the build

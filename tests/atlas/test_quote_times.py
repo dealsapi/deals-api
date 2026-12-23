@@ -353,6 +353,23 @@ def test_weekday_ranges_without_a_hyphen_in_the_day_range_job():
     assert discover.days_from_text(discover.range_marks("mon · wed · fri 4:00 pm · 6:00 pm")) == [0, 2, 4]
 
 
+def test_a_tilde_between_two_days_or_times_reads_as_a_hyphen():
+    """"Lunch Special Mon ~ Sat, 11:30AM ~ 3:00PM" was stored Monday and Saturday: the page, the model's copy of it and
+    the quotes all go through verify._fold, which now writes the range as it writes a dash."""
+    from dealfinder.atlas import verify, watch
+    for q, want in (("Lunch Special Mon ~ Sat, 11:30AM ~ 3:00PM", "lunch special mon - sat, 11:30am - 3:00pm"),
+                    ("monday\uff5efriday 11\u301c2:30pm", "monday-friday 11-2:30pm"),
+                    ("Tues. \u2053 Thurs. 4 p.m. ~ close", "tues. - thurs. 4 p.m. - close"),
+                    ("Mon ~ Sat, 3:00PM ~ Closed", "mon - sat, 3:00pm - closed")):
+        assert verify._fold(q) == want, (q, verify._fold(q))
+        assert verify._fold(want) == want
+    assert discover.days_from_text(verify._fold("Lunch Special Mon ~ Sat")) == [0, 1, 2, 3, 4, 5]
+    assert any("mon - sat" in b for b in watch.normalise("<p>Lunch Special Mon ~ Sat, $24.99</p>", verdict=True))
+    # "about", an ornament, a price: no range
+    for q in ("open ~5:30pm", "~ monday ~ $5 tacos", "$5 ~ 12 oz draft", "monday ~ taco night"):
+        assert verify._fold(q) == q, verify._fold(q)
+
+
 def test_venue_facts_from_own_pages():
     """(set C) hours, temporary closures and dated closures parsed from a venue's own stored pages."""
     from datetime import date
@@ -424,15 +441,77 @@ def test_day_range_job_widens_from_the_rows_own_quote_and_undoes():
                 "sushi special 13.00", days=[0, 4], st="11:00", en="15:00", items=[{"name": "sushi", "price": 13}])
     lst = _deal(con, "node/dr1", "$1.75 pupusa, Tue & Thu 3-8pm", "pupusa $1.75 every tuesday & thursday, 3-8pm. || "
                 "tue · thu pupusa $1.75 each 3-8pm", days=[1, 3], st="15:00", en="20:00")
+    dot = _deal(con, "node/dr1", "Happy hour bites, Mon & Thu", "happy hour mon · thurs 530 · 630 bread 10", days=[0, 3])
     con.commit()
     plan = {d["deal_id"]: d for d in F.plan(con, "day-range")}
-    assert plan[did]["action"] == "fill" and plan[did]["patch"] == {"days": [0, 1, 2, 3, 4]}, plan.get(did)
+    assert plan[dot]["patch"] == {"days": [0, 1, 2, 3], "title": "Happy hour bites, Mon-Thu"}, plan[dot]
+    assert plan[did]["action"] == "fill" and plan[did]["patch"] == {
+        "days": [0, 1, 2, 3, 4], "title": "Lunch sushi special $13, Mon-Fri 11am-3pm"}, plan.get(did)
     assert lst not in plan or plan[lst]["action"] != "fill", plan.get(lst)
     log = str(TMP / "dr.jsonl")
     F.run(con, "day-range", "apply", log=log)
     assert json.loads(con.execute("SELECT days FROM deals WHERE deal_id=?", (did,)).fetchone()[0]) == [0, 1, 2, 3, 4]
-    assert F.run(con, "day-range", "undo", log=log)["undone"] == 1
+    assert F.run(con, "day-range", "undo", log=log)["undone"] == 2
     assert json.loads(con.execute("SELECT days FROM deals WHERE deal_id=?", (did,)).fetchone()[0]) == [0, 4]
+
+
+def test_day_range_job_reads_the_tilde_on_the_cited_page():
+    """"Lunch special mon ~ sat ... dinner special mon ~ sat, 3:00pm ~ closed" stored "Mon & Sat", its quote naming no day:
+    days, windows, title and summary are widened; a page that also writes the two days as a list is left alone."""
+    from dealfinder.atlas import page_store, window_fixes as F
+    con = store.connect()
+    say = "Raw 2 roll special $24.99, Mon & Sat from 3pm, Sun all day"
+    ids = {}
+    for v, extra in (("tl1", ""), ("tl2", " taco special mon & sat")):
+        _venue(con, f"node/{v}", f"Tilde {v}")
+        ids[v] = _deal(con, f"node/{v}", say, "dinner special ...$24.99", days=[0, 5, 6], st="15:00")
+        windows._store(con, ids[v], [{**windows.load(con, [ids[v]])[ids[v]][0], "ord": i, "days": d, "start_time": st}
+                                     for i, (d, st) in enumerate((([0, 5], "15:00"), ([6], None)))])
+    con.commit()
+    pages = {f"https://node{v}.example/": f"dinner special mon ~ sat, 3:00pm ~ closed raw roll $24.99{x}"
+             for v, x in (("tl1", ""), ("tl2", " taco special mon & sat"))}
+    real, page_store.newest = page_store.newest, lambda con, url: (pages[url], store.now_iso()) if url in pages else None
+    try:
+        plan = {d["deal_id"]: d for d in F.plan(con, "day-range") if d["action"] == "fill"}
+        log = str(TMP / "tilde.jsonl")
+        before = F._state(con, ids["tl1"])
+        F.run(con, "day-range", "apply", log=log)
+    finally:
+        page_store.newest = real
+    assert ids["tl2"] not in plan and plan[ids["tl1"]]["patch"] == {
+        "days": list(range(7)), "title": "Raw 2 roll special $24.99, Mon-Sat from 3pm, Sun all day"}, plan
+    assert [w["days"] for w in windows.load(con, [ids["tl1"]])[ids["tl1"]]] == [[0, 1, 2, 3, 4, 5], [6]]
+    row = windows._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (ids["tl1"],)).fetchone())])[0]
+    assert {w["sig"] for w in windows.load(con, [ids["tl1"]])[ids["tl1"]]} == {windows.row_sig(row)}, "the windows are the row's"
+    assert F.run(con, "day-range", "undo", log=log)["undone"] >= 1 and F._state(con, ids["tl1"]) == before
+
+
+def test_days_a_deal_leaves_out_are_not_its_days():
+    """"Happy hour 3-6pm (not Tuesdays)" was stored as a Tuesday deal, the one day it is not on."""
+    from dealfinder.atlas import discover, window_fixes as F
+    but = lambda *off: [d for d in range(7) if d not in off]  # noqa: E731
+    for text, want in (("happy hour 3-6pm (not Tuesdays)", but(1)), ("two pizzas $30; not valid Fridays", but(4)),
+                       ("$59 combo. not valid for fridays", but(4)), ("lunch 11am-3pm, not available on Saturdays", but(5)),
+                       ("$7 gyoza, not Friday or Saturday", but(4, 5)), ("mon-fri 3-6pm, not wednesdays", [0, 1, 3, 4]),
+                       ("Wine Not Wednesdays: half off bottles", [2]), ("why not Tuesday? half off wine", [1]),
+                       ("wine-not wednesday", [2]), ("lunch $9 (not Sundays) | lunch $9, not Sundays", but(6)),
+                       ("lunch 11-3 mon-sat, not holidays; not on sundays or holidays", [0, 1, 2, 3, 4, 5]),
+                       ("mon-fri 2:30-5:30pm; not available thursday, december 24th", [0, 1, 2, 3, 4]),
+                       ("3-5pm sunday - friday (not available holiday weekends)", [0, 1, 2, 3, 4, 6]),
+                       ("oysters $2, not available thursday, december 24", None), ("$10 lunch, not valid Fri-Sun", [0, 1, 2, 3]),
+                       ("sunday closed monday - friday 11-3", [0, 1, 2, 3, 4]), ("every day but Monday", but(0))):
+        assert discover.days_from_text(text) == want, (text, discover.days_from_text(text))
+    con = store.connect()
+    _venue(con, "node/lo1", "Left Out Bar")
+    rows = {k: _deal(con, "node/lo1", title, quote, days=days, st="15:00", en="18:00") for k, title, quote, days in (
+        ("wrong", "Happy hour 3-6pm (not Tuesdays): $7 wine", "happy hour (not tuesdays): $7 wine", [1]),
+        ("own_hours", "Bar bites $7", "happy hour 4-7pm daily except saturdays 3pm-6pm bites $7", [5]),
+        ("split", "Burger and a beer $27, Mon-Fri 4-10pm and Sat-Sun from 5pm", "burger and beer $27 mon-fri", [5, 6]),
+        ("right", "Wine Not Wednesdays: $5 wine", "wine not wednesdays $5 wine", [2]))}
+    con.commit()
+    plan = {d["deal_id"]: d for d in F.plan(con, "window-days") if d["action"] == "fill"}
+    assert plan[rows["wrong"]]["patch"] == {"days": but(1)} and not {rows[k] for k in ("own_hours", "split", "right")} & set(plan), plan
+    assert rows["wrong"] not in {d["deal_id"] for d in F.run(con, "window-days", "dry-run", leave_out={rows["wrong"]})["decisions"]}
 
 
 def test_set_e_holiday_lists_and_hours_by_name():

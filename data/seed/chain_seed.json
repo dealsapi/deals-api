@@ -2803,7 +2803,9 @@
   {
    "rank": 89,
    "name": "Charleys Philly Steaks",
-   "aliases": [],
+   "aliases": [
+    "Charleys Cheesesteaks"
+   ],
    "venues": 289,
    "domain": "charleys.com",
    "kind": "fast_food",
@@ -3482,7 +3484,15 @@
     "birthday": "rewards_or_app_gated",
     "promo_code": "public_code_stated",
     "app_only_offers": true
-   }
+   },
+   "pages": [
+    {
+     "url": "https://www.dickeys.com/promos/current-deals",
+     "kind": "deals",
+     "probe": "ok",
+     "probe_at": "2026-12-22"
+    }
+   ]
   },
   {
    "rank": 110,
@@ -4282,7 +4292,8 @@
    "name": "Bruegger's Bagels",
    "aliases": [
     "Bruegger's Bagels Hughes Road",
-    "Bruegger's Bagels Bailey Cove"
+    "Bruegger's Bagels Bailey Cove",
+    "Bruegger's"
    ],
    "venues": 151,
    "domain": "brueggers.com",
@@ -8181,7 +8192,9 @@
   {
    "rank": 269,
    "name": "Van Leeuwen Ice Cream",
-   "aliases": [],
+   "aliases": [
+    "Van Leeuwen"
+   ],
    "venues": 58,
    "domain": "vanleeuwenicecream.com",
    "kind": "ice_cream",
@@ -8999,7 +9012,9 @@
   {
    "rank": 297,
    "name": "Honey Dew Donuts",
-   "aliases": [],
+   "aliases": [
+    "Honey Dew"
+   ],
    "venues": 49,
    "domain": "honeydewdonuts.com",
    "kind": "cafe",
@@ -11303,7 +11318,15 @@
     ],
     "seasonal_lto": true,
     "app_only_offers": true
-   }
+   },
+   "pages": [
+    {
+     "url": "https://texasdebrazil.com/specials/happy-hour/",
+     "kind": "happy_hour",
+     "probe": "ok",
+     "probe_at": "2026-12-22"
+    }
+   ]
   },
   {
    "rank": 377,
@@ -12124,7 +12147,9 @@
   {
    "rank": 407,
    "name": "Golden Krust Caribbean Bakery & Grill",
-   "aliases": [],
+   "aliases": [
+    "Golden Krust"
+   ],
    "venues": 33,
    "domain": "goldenkrust.com",
    "kind": "fast_food",
@@ -18055,7 +18080,9 @@
   {
    "rank": 623,
    "name": "Huey Magoo's Chicken Tenders",
-   "aliases": [],
+   "aliases": [
+    "Huey Magoo's"
+   ],
    "venues": 18,
    "domain": "hueymagoos.com",
    "kind": "fast_food",
@@ -27770,6 +27797,73 @@
     "requests": 6
    },
    "promo": {}
+  },
+  {
+   "rank": 990,
+   "name": "Razzoo's Cajun Cafe",
+   "aliases": [
+    "Razzoo's"
+   ],
+   "venues": 21,
+   "domain": "razzoos.com",
+   "kind": "restaurant",
+   "cuisine": [
+    "cajun"
+   ],
+   "wikidata": null,
+   "brand_key": "razzoo cajun cafe",
+   "in_registry": false,
+   "probe": {
+    "at": "2026-12-22",
+    "robots": "present"
+   },
+   "pages": [
+    {
+     "url": "https://www.razzoos.com/tx-happy-hour/",
+     "kind": "happy_hour",
+     "probe": "ok",
+     "probe_at": "2026-12-22",
+     "regions": [
+      "TX"
+     ]
+    }
+   ],
+   "promo": {
+    "standing_deal": true
+   }
+  },
+  {
+   "rank": 991,
+   "name": "Pollo Campero",
+   "aliases": [
+    "Pollo Campero USA"
+   ],
+   "venues": 45,
+   "domain": "campero.com",
+   "kind": "fast_food",
+   "cuisine": [
+    "chicken"
+   ],
+   "wikidata": null,
+   "brand_key": "pollo campero",
+   "in_registry": false,
+   "probe": {
+    "at": "2026-12-22",
+    "home": "https://us.campero.com/",
+    "home_status": 200,
+    "robots": "present"
+   },
+   "pages": [
+    {
+     "url": "https://us.campero.com/",
+     "kind": "home",
+     "probe": "ok",
+     "probe_at": "2026-12-22"
+    }
+   ],
+   "promo": {
+    "seasonal_lto": true
+   }
   }
  ]
 }

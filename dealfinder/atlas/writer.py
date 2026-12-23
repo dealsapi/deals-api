@@ -20,13 +20,13 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from . import lineage, store
 
 TERMS = ("title", "items", "days", "start_time", "end_time", "deal_type", "price", "regular_price", "valid_from",
          "valid_to", "code", "channel", "trust", "status")
 STATUSES = ("active", "expired", "rejected")
-_HM = re.compile(r"^(?:[01]\d|2[0-4]):[0-5]\d$")
 
 
 class InvalidDeal(ValueError):
@@ -74,11 +74,8 @@ def validate(row: dict, tags: dict | None, evidence: list[dict] | None) -> Local
     if row.get("deal_type") is not None and row.get("deal_type") not in store.DEAL_TYPES:
         bad.append(f"deal_type {row.get('deal_type')!r}")
     days = _json(row.get("days"))
-    if days is not None and not (isinstance(days, list) and all(isinstance(d, int) and 0 <= d <= 6 for d in days)):
-        bad.append(f"days {row.get('days')!r}")
-    for k in ("start_time", "end_time"):
-        if row.get(k) is not None and not _HM.match(str(row[k])):
-            bad.append(f"{k} {row.get(k)!r}")
+    from . import windows
+    bad += windows.faults(days, row.get("start_time"), row.get("end_time"))
     items = _json(row.get("items"))
     if items is not None and not (isinstance(items, list) and all(isinstance(i, dict) for i in items)):
         bad.append("items not a list of objects")
@@ -425,7 +422,7 @@ def write_local(con, row: dict, tags: dict, evidence: list[dict], *, source: str
             if not row.get("deal_id") and row.get("scope") == "venue" and row.get("venue_id"):
                 row["deal_id"] = store.id_of(row, tags)     # (the id is the row's as read: a filled term moves no id)
             got = offer_terms.fill(row, [e.get("quote") for e in evidence or [] if e.get("quote")],
-                                   page_text if page_url else None, page_url, fetched_at or store.now_iso())
+                                   page_text if page_url else None, page_url, fetched_at or store.now_iso(), con)
             # (review of terms2) days / dates `jobs offer-terms` set from another stored page of the site (a week
             # calendar) are kept when this read states none: the page in hand cannot rebuild them
             if row.get("deal_id"):
@@ -501,9 +498,14 @@ def write_local(con, row: dict, tags: dict, evidence: list[dict], *, source: str
     except Exception as ex:  # noqa: BLE001 - a refinement of the record, never a condition of the write
         LOCATE_ERRORS["n"] += 1
         LOCATE_ERRORS["last"] = f"{did}: one_day {type(ex).__name__}: {str(ex)[:160]}"
+    from . import holiday_end
+    holiday_end.at_write(con, row, fetched_at)     # (2026-12-22) a holiday's offer ends that day
     if keep_urls:
         con.execute("DELETE FROM evidence WHERE deal_id=? AND url NOT IN (%s)" % ",".join("?" * len(keep_urls)),
                     [did] + list(keep_urls))
+    if before is not None and row.get("scope") == "venue":
+        from . import conditions         # (2026-12-22) the group a deal is for survives a new read that leaves it out
+        conditions.keep_groups(con, did, row, [e.get("quote") for e in evidence or [] if e.get("quote")], page_text)
     store.upsert_deal(con, dict(row, deal_id=did), tags, evidence)
     after = terms_of(con, did)
     ext = extractor_of(source, extractor)
@@ -516,66 +518,93 @@ def write_local(con, row: dict, tags: dict, evidence: list[dict], *, source: str
     if flag and status == "rewritten":
         # (op59) written, but a moved term is not found on the page for this offer: flagged for a human read
         log_change(con, did, "unverified", source, before, after, page_url, reason=flag[:400], page_hash=h, extractor=ext)
-    from . import not_deal
-    if not_deal.on():
-        # (2026-12-06, atlas/not_deal.py) a row of a non-deal class (a sign-up / first-order / birthday reward, a
-        # points pitch, a party or catering package, a ticket or class, a plain-price holiday menu, a gift card) is
-        # stored with its reason and held from serving (doubt.py `not_a_deal`); a rewrite that is none of them
-        # loses the mark
-        try:
-            not_deal.mark_at_write(con, did, row, tags, [e.get("quote") for e in evidence or [] if e.get("quote")])
-        except Exception as ex:  # noqa: BLE001 - the class is a record, never a condition of the write
-            LOCATE_ERRORS["n"] += 1
-            LOCATE_ERRORS["last"] = f"{did}: not_deal {type(ex).__name__}: {str(ex)[:160]}"
-    if status == "created" or (status == "rewritten" and LOCAL_MARK in ext):
-        # (2026-12-09, atlas/row_check.py; default on 2026-12-10) a NEW row on any path is held until the independent
-        # checker passes it as stored (ATLAS_ROW_CHECK=0: not staged). (2026-12-21) So is a row the local fallback
-        # model rewrote (extractor '...:local:<model>', dealfinder/llm.py): its terms are a new read, like a new row's
-        from . import row_check
-        if row_check.staging() or row_check.on():
-            try:
-                row_check.stage(con, did)
-            except Exception as ex:  # noqa: BLE001 - never a condition of the write
-                LOCATE_ERRORS["n"] += 1
-                LOCATE_ERRORS["last"] = f"{did}: row_check {type(ex).__name__}: {str(ex)[:160]}"
-    if not parser and page_text and page_url:
-        # (2026-11-30, atlas/row_terms.py) a model-written row whose days disagree with the weekday words beside its
-        # quote, whose start date the page does not name, or whose channel / code is not the page's: held from serving
-        # (doubt.py terms_doubt), its terms kept; a later write of terms the page states lifts it
-        from . import row_terms
-        try:
-            q = next((e.get("quote") for e in evidence or [] if e.get("url") == page_url), None)
-            held = row_terms.after_write(con, did, q, page_text, (fetched_at or store.now_iso())[:10],
-                                         quotes=[e.get("quote") for e in evidence or [] if e.get("quote")])
-            if held:
-                TERMS_HELD["n"] += 1
-                TERMS_HELD["last"] = f"{did}: {held}"
-        except Exception as ex:  # noqa: BLE001 - the check is a record, never a condition of the write
-            LOCATE_ERRORS["n"] += 1
-            LOCATE_ERRORS["last"] = f"{did}: row_terms {type(ex).__name__}: {str(ex)[:160]}"
-    if page_text and page_url:
-        # (2026-12-07, atlas/other_location.py) the page or PDF the row cites is another location's or outlet's and
-        # prints none of this venue's identity: held from serving (doubt.py other_location) while it cites that page
-        from . import other_location
-        try:
-            other_location.after_write(con, did, lineage.visible(page_text), page_url,
-                                       next((e.get("quote") for e in evidence or [] if e.get("url") == page_url), None))
-        except Exception as ex:  # noqa: BLE001 - the check is a record, never a condition of the write
-            LOCATE_ERRORS["n"] += 1
-            LOCATE_ERRORS["last"] = f"{did}: other_location {type(ex).__name__}: {str(ex)[:160]}"
+    quotes = [e.get("quote") for e in evidence or [] if e.get("quote")]
+    w = SimpleNamespace(row=row, tags=tags, before=before, after=after, status=status, ext=ext, parser=parser, quotes=quotes,
+                        quote=next((e.get("quote") for e in evidence or [] if e.get("url") == page_url), None),
+                        page=page_text if page_url else None, url=page_url, at=fetched_at or store.now_iso())
+    _check_stored(con, did, w, source)
     return did
 
 
-TERMS_HELD = {"n": 0, "last": None}     # (2026-11-30) rows the write-time term checks held (atlas/row_terms.py)
+# ---------------------------------------------------------------- the checks of a stored row, in order (write_local's loop)
+CRASHED = "check_crashed"       # deal_change status; reason "<rule>: <error>" (counted by `jobs refresh-status`)
+
+
+def _not_deal(con, did, w):
+    """(2026-12-06) A row of a non-deal class (a sign-up reward, a points pitch, a catering package ...) is held with its
+    reason; a rewrite that is none of them loses the mark."""
+    from . import holds, not_deal
+    had = holds.get(con, not_deal.HOLD_KEY, did)
+    not_deal.mark_at_write(con, did, w.row, w.tags, w.quotes)
+    w.lifted = had is not None and holds.get(con, not_deal.HOLD_KEY, did) is None
+
+
+def _row_check(con, did, w):
+    """Held until the independent checker passes it as stored: a new row (2026-12-09), one the local model rewrote
+    (2026-12-21), and one that passed and whose terms moved since (2026-12-22). After _not_deal: a classed row needs none,
+    until the class is lifted: a row never judged is then as good as new."""
+    from . import row_check
+    if w.status == "created" or getattr(w, "lifted", False) and not con.execute(
+            "SELECT 1 FROM meta WHERE k=?", (f"row_check:{did}",)).fetchone():
+        row_check.stage(con, did)
+    elif w.status == "rewritten" and (LOCAL_MARK in w.ext or terms_moved(w.before, w.after, w.tags) and row_check.again(con, did)):
+        row_check.stage(con, did, row_check.MOVED)
+
+
+def _terms(con, did, w):
+    """(2026-11-30) A model-written row whose days disagree with the weekday words beside its quote, whose start date the
+    page does not name, or whose channel / code is not the page's; a later write of terms the page states lifts it."""
+    from . import row_terms
+    if w.page and not w.parser:
+        row_terms.after_write(con, did, w.quote, w.page, w.at[:10], quotes=w.quotes)
+
+
+def _branch(con, did, w):
+    """(2026-12-07) The page the row cites is another location's and prints none of this venue's identity."""
+    from . import other_location
+    if w.page:
+        other_location.after_write(con, did, lineage.visible(w.page), w.url, w.quote)
+
+
+RULES = (("not_deal", _not_deal), ("row_check", _row_check), ("terms", _terms), ("branch", _branch))
+
+
+def _check_stored(con, did, w, source):
+    """Every write of a row ends here (write_local, fold_into)."""
+    for rule, check in RULES:
+        con.execute("SAVEPOINT write_rule")
+        try:
+            check(con, did, w)
+        except Exception as ex:  # noqa: BLE001 - (2026-12-22) a check that did not run is no pass: the row waits for its check
+            from . import row_check
+            con.execute("ROLLBACK TO SAVEPOINT write_rule")
+            why = f"{rule}: {type(ex).__name__}: {str(ex)[:120]}"
+            log_change(con, did, CRASHED, source, None, None, w.url, reason=why, extractor=w.ext)
+            row_check.crashed(con, did, f"write check crashed: {why}")
+        con.execute("RELEASE SAVEPOINT write_rule")
+
+
+def terms_moved(before: dict, after: dict, tags: dict | None) -> bool:
+    """Whether a rewrite changed what the deal gives or when (prices, days, hours, dates, code, the discount its title
+    states), not only its wording. The next date of a special its page lists by date (one_day) is no change. Pure."""
+    from . import conditions, one_day
+
+    def saving(t):
+        return {x[:2] for x in conditions._discounts(str(t.get("title") or "").lower())}
+    moves = set(rewrite_moves(before, after))
+    if one_day.LISTED in ((tags or {}).get("basis") or []):
+        moves.discard("dates")
+    return bool(moves) or (before.get("code") or None) != (after.get("code") or None) or saving(before) != saving(after)
 
 
 def fold_into(con, did: str, d: dict, ev: list[dict], trust: str, source: str | None = None) -> None:
     """Fold a second row for the same slot into the stored deal: extra items, tags and evidence; trust only rises.
     When the stored row has no prices and this one does, this one's title, items and prices replace it. (ingest's
     merge, moved here unchanged; now logged.)"""
-    old = con.execute("SELECT items, trust, title FROM deals WHERE deal_id=?", (did,)).fetchone()
+    old = con.execute("SELECT items, trust FROM deals WHERE deal_id=?", (did,)).fetchone()
     if not old:
         return
+    from . import windows
     before = terms_of(con, did)
     try:
         items = json.loads(old["items"] or "[]")
@@ -585,16 +614,15 @@ def fold_into(con, did: str, d: dict, ev: list[dict], trust: str, source: str | 
     priced_old = sum(1 for i in items if i.get("price") is not None)
     priced_new = sum(1 for i in d["items"] if i.get("price") is not None)
     if priced_new and not priced_old:
-        # the title that replaces the stored one brings its schedule with it (a "Monday night ..." title used to
-        # land on the stored row's NULL days). (2026-11-27) A title with no days never erases the stored days
-        con.execute("UPDATE deals SET title=?, summary=?, items=?, price=?, regular_price=?, savings_abs=?, savings_pct=?, "
-                    "days=COALESCE(?, days), start_time=COALESCE(?, start_time), end_time=COALESCE(?, end_time) "
-                    "WHERE deal_id=?", (d["title"], d.get("summary"), json.dumps(d["items"][:12]), d.get("price"),
-                                        d.get("regular_price"), d.get("savings_abs"), d.get("savings_pct"),
-                                        json.dumps(d["days"]) if d.get("days") else None, d.get("start_time"),
-                                        d.get("end_time"), did))
-        if d.get("days"):
-            con.execute("DELETE FROM tags WHERE deal_id=? AND dim='basis' AND value='days_unstated'", (did,))
+        # the title that replaces the stored one brings its whole schedule with it (2026-12-22: "4-5-6 every day" kept an
+        # early bird's Mon-Fri, a Dec 28 night another offer's days); one that states none keeps the stored one
+        when = {k: d.get(k) or None for k in ("days", "start_time", "end_time", "valid_from", "valid_to")}
+        nodays = "days_unstated" in d.get("_markers", ["days_unstated"]) and not when["days"]
+        says = any(when.values()) or not nodays
+        windows.set_row(con, did, {
+            "title": d["title"], "summary": d.get("summary"), "items": d["items"][:12],
+            **{k: d.get(k) for k in ("price", "regular_price", "savings_abs", "savings_pct")}, **(when if says else {})},
+            basis={"days_unstated": nodays, "hours_unstated": "hours_unstated" in d.get("_markers", ())} if says else None)
     else:
         names = {i.get("name") for i in items}
         items += [i for i in d["items"] if i["name"] not in names]
@@ -618,6 +646,13 @@ def fold_into(con, did: str, d: dict, ev: list[dict], trust: str, source: str | 
     if after != before:
         log_change(con, did, "merged", source, before, after, (ev[0]["url"] if ev else None),
                    reason="a second row for the same slot folded in", extractor=extractor_of(source, d.get("_extractor")))
+        row = dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())
+        if row["scope"] == "venue":
+            # (2026-12-22) the row as it stands now. No page: the page rules judged the first row, and keep what they found
+            from . import not_deal
+            _check_stored(con, did, SimpleNamespace(
+                row=row, tags=not_deal._tags_of(con, did), quotes=not_deal._quotes_of(con, did), before=before, after=after,
+                status="rewritten", page=None, url=None, ext=extractor_of(source, d.get("_extractor"))), source)
 
 
 def set_status(con, did: str, status: str, *, source: str, reason: str | None = None, url: str | None = None,

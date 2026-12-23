@@ -46,6 +46,7 @@ import json
 import os
 from ..switches import switch as _switch
 import re
+import sqlite3
 from datetime import datetime, timezone
 
 SOURCE = "not-deals"
@@ -487,17 +488,22 @@ def holds(con, deal_ids: list[str]) -> dict[str, tuple[str, str]]:
     are now: a rewrite that is no longer one of the classes lifts the hold by itself. {} when off. Reads only."""
     if not on() or not deal_ids:
         return {}
+    from . import store
     out: dict[str, tuple[str, str]] = {}
     for i in range(0, len(deal_ids), 500):
         chunk = deal_ids[i:i + 500]
         try:
             from . import holds as _holds
             marks = _holds.many(con, HOLD_KEY, chunk)                    # (plan PR 21) the typed hold table
-        except Exception:  # noqa: BLE001 - a store without the hold table: no such hold
+        except Exception as e:  # noqa: BLE001 - a store without the hold table: no such hold
+            if not store.absent(e):
+                raise                   # (2026-12-22) unread holds are not "no holds": a held row could be served
             return {}
         for did, v in marks.items():
             try:
                 c = classify_stored(con, did)
+            except sqlite3.Error:
+                raise                   # the store could not be read: not "the rules no longer class it"
             except Exception:  # noqa: BLE001 - (review) the search path fails open: no hold on a row that cannot be read
                 c = None
             if c is None:

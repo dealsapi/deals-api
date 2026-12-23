@@ -36,14 +36,13 @@ import json
 import os
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import layers as L, scope as _scope, store, thirdparty as _tp, venues as V
-from .. import brands as _brands
+from .. import brands as _brands, keychain
 
 LAYER = "fsq"
 FSQ_DIR = Path(os.environ.get("ATLAS_FSQ_DIR") or
@@ -103,10 +102,9 @@ def token() -> str:
     if t:
         return t
     try:
-        return subprocess.run(["security", "find-generic-password", "-a", "deals-api", "-s", "hf-token", "-w"],
-                              capture_output=True, text=True, timeout=20, check=True).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        raise RuntimeError("no Hugging Face token (HF_TOKEN or Keychain item deals-api/hf-token)") from None
+        return keychain.read("hf-token")
+    except (OSError, RuntimeError) as e:
+        raise RuntimeError(f"no Hugging Face token (HF_TOKEN or Keychain item deals-api/hf-token): {e}") from None
 
 
 def _auth() -> dict:
@@ -815,8 +813,8 @@ def cli(a) -> int:
 
 
 def backup_named(day: str | None = None) -> str:
-    """The store copied to data/backups/atlas-pre-fsq-<day>.db before the layer writes: a name jobs.backup_db's
-    rotation never matches, so it is kept until removed by hand. One a day: a later run that day keeps the first."""
+    """The store copied to data/backups/atlas-pre-fsq-<day>.db before the layer writes: jobs.backup_db's
+    rotation removes it like any other copy, within 7 days (2026-12-22). One a day: a later run that day keeps the first."""
     d = store.DB.parent / "backups"
     d.mkdir(exist_ok=True)
     dest = d / f"atlas-pre-fsq-{day or datetime.now(timezone.utc).strftime('%Y-%m-%d')}.db"

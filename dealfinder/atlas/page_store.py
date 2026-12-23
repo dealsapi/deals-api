@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import os
 from ..switches import switch as _switch
-import zlib
 from datetime import datetime, timedelta, timezone
 
 from . import store, watch
@@ -141,7 +140,7 @@ def keep_fetched(con, got: dict | None, job: str, owners: dict | None = None, wa
     n, at = 0, store.now_iso()
     for u, g in got.items():
         try:
-            if not g or g.get("skipped") or g.get("refused") or g.get("throttled"):
+            if not g or g.get("skipped") or g.get("refused") or g.get("throttled") or g.get("capped"):
                 continue
             st = int(g.get("status") or 0)
             if st == 200 and g.get("text"):
@@ -166,6 +165,12 @@ def prune(con, now: datetime | None = None, retain_d: int | None = None) -> int:
         con.execute("DELETE FROM page_read WHERE url=? AND hash=?", (u, h))
     for h in {h for _u, h in gone}:
         lineage.drop_orphan(con, h)
+    # (2026-12-22) a page's text also goes once only ended deals or decisions older than the limit name it; the short
+    # quotes stay (deal_field)
+    con.execute("DELETE FROM page_snapshot WHERE at < ? AND hash NOT IN (SELECT hash FROM page_read) AND hash NOT IN "
+                "(SELECT hash FROM chain_page) AND NOT EXISTS (SELECT 1 FROM decision_page p WHERE p.hash=page_snapshot.hash "
+                "AND p.at >= ?) AND NOT EXISTS (SELECT 1 FROM deal_field f JOIN deals d USING(deal_id) WHERE "
+                "f.page_hash=page_snapshot.hash AND d.status='active')", (cut, cut))
     try:        # (2026-12-08) evidence units go with their page text (their bounds are this store's bounds)
         from . import evidence_units
         evidence_units.prune(con)
@@ -230,6 +235,18 @@ def stored_text(con, url: str) -> tuple[str | None, str | None]:
     return t, where
 
 
+def training_text(con, url: str) -> str | None:
+    """The only text a training set may use (the bot page promises it): the page's newest stored text, when that copy was
+    first read on or after policy.TRAINING_TEXT_FROM. None otherwise, and always None while that date is empty."""
+    from .. import policy
+    from . import lineage
+    if not policy.TRAINING_TEXT_FROM or not _has_table(con):
+        return None
+    r = con.execute("SELECT hash, first_read FROM page_read WHERE url=? ORDER BY read_at DESC, rowid DESC LIMIT 1",
+                    (url,)).fetchone()
+    return lineage.snapshot_text(con, r[0]) if r and str(r[1] or "") >= policy.TRAINING_TEXT_FROM else None
+
+
 def report(con) -> dict:
     """The store's size: rows, urls, distinct texts, compressed bytes (all, and of the texts only this store names),
     characters, oldest / newest read, rows by job."""
@@ -248,8 +265,3 @@ def report(con) -> dict:
                mb=round(s[0] / 1e6, 1), mb_only_here=round(s[2] / 1e6, 1))
     out["by_job"] = {j or "": n for j, n in con.execute("SELECT job, COUNT(*) FROM page_read GROUP BY job")}
     return out
-
-
-def zlib_size(text: str) -> int:
-    """Compressed bytes of a text as page_snapshot stores it. Pure."""
-    return len(zlib.compress((text or "").encode("utf-8"), 9))

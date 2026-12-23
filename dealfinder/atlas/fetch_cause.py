@@ -20,13 +20,17 @@ the next due reads happen. `jobs refusal-causes` prints the breakdown by cause a
 from __future__ import annotations
 
 import json
+import re
 import time
+from datetime import datetime
 
 from . import store
 
+DEAD_AFTER = 3        # the no-answers in a row after which a site is `dead` (screen.py, unreached.py, search._read_index)
+
 # screened_none reasons that are a fetch failure (screen.py module doc); the others (no_offers, parked, closed,
 # not_own_site, unreadable deal pages) are a page that was read
-FETCH_REASONS = ("refused", "failed", "robots", "dead", "script_only")
+FETCH_REASONS = ("refused", "failed", "robots", "unreached", "dead", "script_only")
 CAUSE_MAX_AGE_S = 6 * 3600.0       # a note older than this is not this verdict's fetch
 HOST_MAX_AGE_S = 3600.0            # (the last note on the host: only when recent)
 # (review of #106) stages that speak for the whole host: only these may stand in for an address this process did not
@@ -43,10 +47,11 @@ def _lf():
 
 
 def record(con, url: str, source: str, verdict: str, owner: str | None = None, cause: dict | None = None,
-           at: str | None = None) -> str | None:
+           at: str | None = None, why: str | None = None) -> str | None:
     """Store the cause of `verdict` on `url` (one row per url and source, the latest wins). `cause`: the fetch's
     note; default livefetch.cause_of(url) (the exact address, else the host's last recent note), else the row another
-    source stored for the same address (basis 'reused:<source>': a verdict reused without a fetch), else basis 'none'.
+    source stored for the same address (basis 'reused:<source>': a verdict reused without a fetch), else basis 'none'
+    with `why`, the read's own error text (2026-12-22: no verdict without its reason).
     Returns the basis, or None when nothing could be written. Never raises."""
     try:
         basis = "fetch"
@@ -60,7 +65,7 @@ def record(con, url: str, source: str, verdict: str, owner: str | None = None, c
             if row is not None:
                 cause, basis = dict(zip(COLS, tuple(row)[1:])), f"reused:{row[0]}"
             else:
-                cause, basis = {}, "none"
+                cause, basis = {"error": why or "no fetch seen by this process"}, "none"
         vals = []
         for k in COLS:
             v = cause.get(k)
@@ -98,6 +103,109 @@ def _usable(lf, url: str, verdict: str) -> dict | None:
     return None
 
 
+# (2026-12-22, owner decisions) what a refusing host's own record says; the first that applies. Do not ask: opt_out, held
+# (terms or our own list), robots, told (its words, a 451, a third refusal). Waiting for a yes: wall (livefetch.wall_kind).
+# Asked again after 30 days: blocked (once or twice). Asked once, then by what it says: no_reason.
+GROUPS = ("opt_out", "held", "robots", "told", "wall", "blocked", "no_reason")
+NEVER = GROUPS[:5]
+
+
+def _refusal(status: int, err: str, challenge=None, edge=None, body=None) -> tuple[str, str | None] | None:
+    """(its group, the wall's kind)."""
+    lf = _lf()
+    if lf.STAY_AWAY_WHY in err or status == 451 or "HTTP 451" in err:
+        return "told", None
+    if lf.WALL_WHY in err:
+        return "wall", next((w for w in lf.WALLS if w in err), "unclear")
+    if lf.SG_CHALLENGE_WHY in err:
+        return "wall", "sg-captcha"
+    if w := lf.wall_kind(status, challenge, edge, body):
+        return "wall", w
+    if "bot wall" in err:
+        return "wall", "unclear"
+    if lf.said(status, err) != "stop":
+        return None
+    if re.search(r"robots\.txt disallows|disallowed by robots\.txt", err):
+        return "robots", None
+    if err.startswith("blocked"):
+        return "held", None
+    return "blocked", None
+
+
+def refusals(con, held_only: bool = False, walls: dict | None = None) -> dict[str, str]:
+    """{rest key (livefetch._rest_keys: the host, a path on a shared platform): its group} of every host with a refusal on
+    record, from any reader, whatever its label says now: the stored causes, the refusal ladder, the verdicts 'refused',
+    'robots' or 'fail:blocked' with no cause. held_only: only hosts that hold such a verdict now. walls: filled with
+    {rest key: the kind of its wall} for the group wall. A wall met before the host's last good read, or before it was
+    opened, is over; a person's clearing (level 0) ends every refusal before it."""
+    lf = _lf()
+    from . import watch
+    out: dict[str, str] = {}
+    kinds: dict[str, str] = {}
+
+    def key(url):
+        h, path = lf._rest_keys(url)
+        return path or h
+
+    def add(k, g):
+        g, w = g if isinstance(g, tuple) else (g, None)
+        if w and (k not in kinds or lf.WALLS.index(w) < lf.WALLS.index(kinds[k])):
+            kinds[k] = w
+        if g and (k not in out or GROUPS.index(g) < GROUPS.index(out[k])):
+            out[k] = g
+    def when(iso):
+        try:
+            return datetime.fromisoformat(iso).timestamp()
+        except (TypeError, ValueError):
+            return 0.0
+    states = {k[len(watch.LADDER_META):]: lf._ladder_state(json.loads(v)) for k, v in
+              store.meta_prefix(con, watch.LADDER_META) if v and v.startswith("{")}
+    for k, s in lf.ladder_all().items():
+        if lf._stamp(s) >= lf._stamp(states.get(k)):
+            states[k] = s
+    states = {k: s for k, s in states.items() if s}
+    over = {k: float(s.get("cleared") or 0) for k, s in states.items()}      # (its walls before this are over)
+    for url, at in con.execute("SELECT url, MAX(checked_at) FROM page_watch WHERE status=200 AND outcome NOT IN ('refused', 'failed', "
+                               f"'skipped') AND COALESCE(error, '') NOT IN ({','.join('?' * len(FETCH_REASONS))}) GROUP BY url", FETCH_REASONS):
+        over[key(url)] = max(over.get(key(url), 0), when(at))
+
+    def past(k, at, g):
+        s = states.get(k) or {}
+        return 0 < at <= (over.get(k, 0) if g == "wall" else 0 if s.get("level") else float(s.get("cleared") or 0))
+    known = set()
+    for url, stage, status, err, at, *seen in con.execute("SELECT url, stage, status, error, at, challenge, edge, body FROM fetch_cause"):
+        g = _refusal(int(status or 0), err or "", *seen)
+        if g and not past(key(url), when(at), g[0]):
+            add(key(url), g)
+        if stage:
+            known.add(url)
+    for k, s in states.items():
+        if s.get("level") or s.get("kind") == "wall" and float(s.get("until") or 0) >= lf.FOREVER:
+            why, kind = str(s.get("why") or ""), s.get("kind")
+            g = "robots" if kind == "robots" else "told" if int(s["level"]) >= len(lf.LADDER_S) and kind != "wall" else \
+                "no_reason" if "backfilled" in why and "HTTP" not in why else _refusal(int(s.get("status") or 0), why)
+            add(k, "blocked" if g and g[0] == "wall" and kind != "wall" and past(k, float(s.get("at") or 0), "wall") else g)
+    held = set()
+    for url, verdict, at in con.execute("SELECT url, error, checked_at FROM page_watch WHERE outcome='refused' OR (outcome='screened_none' AND error IN "
+                            "('refused', 'robots')) UNION SELECT release, '', at FROM venue_facts WHERE field='site_check' AND "
+                            "value='fail:blocked'"):
+        if url:
+            k = key(url)
+            held.add(k)
+            if url not in known and not past(k, when(at), ""):
+                add(k, "robots" if verdict == "robots" else "no_reason")      # (that label is the reason)
+    for k, v in store.meta_prefix(con, "brandblock:"):          # a brand page's own count of refusals
+        st = json.loads(v) if v and v.startswith("{") else {}
+        if st and st.get("status") != 429:
+            add(key(k[len("brandblock:"):]), "blocked")
+    for k in out:
+        if lf.crawl_rules.opted_out(k.split("/")[0]):
+            out[k] = "opt_out"
+    if walls is not None:
+        walls.update({k: kinds.get(k, "unclear") for k, g in out.items() if g == "wall"})
+    return {k: g for k, g in out.items() if k in held} if held_only else out
+
+
 def on_watch_save(con, url: str, owner: str | None, outcome: str, state: dict) -> None:
     """watch.save's hook: a refused / failed page (the refresh) or a screened_none site whose reason is a fetch
     failure (the screen, the rescreen). Never raises."""
@@ -105,7 +213,7 @@ def on_watch_save(con, url: str, owner: str | None, outcome: str, state: dict) -
         if outcome in ("refused", "failed"):
             record(con, url, "refresh", outcome, owner, at=state.get("checked_at"))
         elif outcome == "screened_none" and (state.get("error") or "") in FETCH_REASONS:
-            record(con, url, "screen", str(state.get("error")), owner, at=state.get("checked_at"))
+            record(con, url, "screen", str(state.get("error")), owner, at=state.get("checked_at"), why=state.get("why"))
     except Exception:  # noqa: BLE001
         pass
 
@@ -119,8 +227,8 @@ def label(r: dict) -> str:
         return "unknown (no fetch seen)"
     if net:
         return f"network: {net}" + (" (at robots.txt)" if stage == "robots" else "")
-    if ch:
-        return f"challenge: {ch}" + (f" (HTTP {st})" if st else "")
+    if w := _lf().wall_kind(st, ch, edge, body):
+        return f"wall: {w}" + (f" ({ch}, HTTP {st})" if st else f" ({ch})")
     if stage == "robots":
         return {"disallowed": "robots.txt disallows", "disallowed_cap": "robots.txt over the size / rule cap",
                 "busy": "our queue for its shared host (robots.txt not asked)",

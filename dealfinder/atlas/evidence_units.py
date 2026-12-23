@@ -54,7 +54,6 @@ GAP = 180                      # anchors closer than this belong to one block
 TAIL = 600                     # a block runs at most this far past its last offer word or weekday (a menu's prices)
 PAD_L, PAD_R = 120, 160        # context kept before the first and after the last anchor
 HEAD_REACH = 400               # a price run this close below an offer word is a block under that heading
-PAGE_TYPES = ("happy_hour", "specials", "menu", "events", "pdf", "image", "home", "other")
 
 DDL = """
 CREATE TABLE IF NOT EXISTS evidence_unit (
@@ -272,14 +271,14 @@ def _word_right(t: str, pos: int) -> int:
     return pos
 
 
-def title_of(t: str) -> str:
+def title_of(t: str, n: int = 70) -> str:
     """The page's title words: a flat text starts with its <title> ("happy hour | crisp heights - italian
-    restaurant skip to main content ..."). Cut at the first boilerplate words, at most 90 characters. Pure."""
+    restaurant skip to main content ..."). Cut at the first boilerplate words, at most n characters. Pure."""
     head = t[:160]
     m = _BOILER.search(head)
     if m:
         head = head[:m.start()]
-    return head[:70].strip(" |-")
+    return head[:n].strip(" |-")
 
 
 def hours_near(t: str, start: int, end: int, before: int = 260) -> str | None:

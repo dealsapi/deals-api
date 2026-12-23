@@ -61,10 +61,6 @@ def _views(db: str) -> list[str]:
     return out
 
 
-BOUNDED = frozenset({"venue", "offer_at", "location", "location_adj", "brand_cell", "brand", "area_cell", "area",
-                     *OFFER_TABLES})
-
-
 def run_bounded(cur, job: dict) -> list:
     """In a worker (or a test): load the bound, shadow the located tables, run the checked SQL, first MAX_ROWS rows."""
     cur.execute("CREATE OR REPLACE TEMP TABLE near_venue AS SELECT unnest(?::VARCHAR[]) AS venue_id, "

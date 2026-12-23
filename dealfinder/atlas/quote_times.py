@@ -542,14 +542,6 @@ def _state(con, did: str) -> dict:
             "windows": wins} if r else {}
 
 
-def _restore_windows(con, did: str, wins: list[dict]) -> None:
-    from . import windows as W
-    con.execute("DELETE FROM time_window WHERE deal_id=?", (did,))
-    for w in wins:
-        con.execute(f"INSERT INTO time_window ({','.join(W.COLS)}) VALUES ({','.join('?' * len(W.COLS))})",
-                    [w.get(c) for c in W.COLS])
-
-
 def backfill(con, mode: str, log: str | None = None, run_id: str | None = None, headings: bool = False,
              only_headings: bool = False) -> dict:
     """mode 'dry-run' (counts and a sample; writes nothing), 'apply' (fills, logs each row before and after to `log`,
@@ -572,14 +564,12 @@ def backfill(con, mode: str, log: str | None = None, run_id: str | None = None, 
                 done["changed_since"] += 1
                 continue
             b = e["before"]
-            con.execute("UPDATE deals SET days=?, start_time=?, end_time=? WHERE deal_id=?",
-                        (b["days"], b["start_time"], b["end_time"], did))
             for m in ("days_unstated", "hours_unstated"):
                 if m in b["markers"]:
                     con.execute("INSERT OR IGNORE INTO tags VALUES (?,?,?)", (did, "basis", m))
                 else:
                     con.execute("DELETE FROM tags WHERE deal_id=? AND dim='basis' AND value=?", (did, m))
-            _restore_windows(con, did, b["windows"])
+            W.set_row(con, did, {k: b[k] for k in ("days", "start_time", "end_time")}, wins=b["windows"])
             writer.log_change(con, did, STATUS, SOURCE + " --undo", {k: a[k] for k in ("days", "start_time", "end_time")},
                               {k: b[k] for k in ("days", "start_time", "end_time")}, reason="undo of a quote-times fill")
             done["undone"] += 1
@@ -611,21 +601,9 @@ def backfill(con, mode: str, log: str | None = None, run_id: str | None = None, 
         for d in fills:
             did, p = d["deal_id"], d["patch"]
             before = _state(con, did)
-            sets, args = [], []
-            if "days" in p:
-                sets.append("days=?")
-                args.append(json.dumps(p["days"]))
-            for k in ("start_time", "end_time"):
-                if k in p:
-                    sets.append(f"{k}=?")
-                    args.append(p[k])
-            if sets:
-                con.execute(f"UPDATE deals SET {', '.join(sets)} WHERE deal_id=?", args + [did])
-            if "days" in p or p.get("daily"):
-                con.execute("DELETE FROM tags WHERE deal_id=? AND dim='basis' AND value='days_unstated'", (did,))
-            if "start_time" in p or "end_time" in p:
-                con.execute("DELETE FROM tags WHERE deal_id=? AND dim='basis' AND value='hours_unstated'", (did,))
-            W.write_windows(con, did, False)
+            W.set_row(con, did, {k: p.get(k, before[k]) for k in ("days", "start_time", "end_time")}, basis={
+                m: False for m, on in (("days_unstated", "days" in p or p.get("daily")),
+                                       ("hours_unstated", "start_time" in p or "end_time" in p)) if on})
             after = _state(con, did)
             writer.log_change(con, did, STATUS, SOURCE, {k: before[k] for k in ("days", "start_time", "end_time")},
                               {k: after[k] for k in ("days", "start_time", "end_time")},

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -500,8 +501,7 @@ def test_no_contact_unless_the_variable_is_set():
     finally:
         os.environ.pop("ATLAS_CONTACT", None)
     uas = {s[3]["User-Agent"] for s in SENT}
-    assert uas == {"dealfinder-atlas/0.1 (food-deal discovery research prototype; low volume; contact: "
-                   "ops@example.invalid X-Evil: 1)"}, uas
+    assert uas == {tp.APP_UA[:-1] + "; contact: ops@example.invalid X-Evil: 1)"}, uas
     assert V.UA == tp.APP_UA
 
 
@@ -530,31 +530,43 @@ def test_store_only_refuses_before_anything():
 
 def test_locked_or_missing_pace_file_does_not_stall():
     """A pace file another process holds locked costs a bounded wait (a few short SQLite timeouts), then this process
-    paces alone; an ask-time call with max_wait_s waits no longer than that; a file that cannot be made is no file."""
+    paces alone; an ask-time call with max_wait_s waits no longer than that; a file that cannot be made is no file.
+    Checked by the waits SQLite was given (`waits`), not by the clock: it counts its own naps, and at a low priority a
+    wait of 0.33 s took 2.4 s."""
     fresh()
     tp._connect().close()
+    waits, real = [], tp.sqlite3                          # the wait given to each statement that found the file locked
+
+    class Con(sqlite3.Connection):
+        def __init__(self, *a, timeout, **k):
+            super().__init__(*a, timeout=timeout, **k)
+            self.wait_s = timeout
+
+        def execute(self, *a):
+            try:
+                return super().execute(*a)
+            except sqlite3.OperationalError as e:
+                if "locked" in str(e):
+                    waits.append(self.wait_s)
+                raise
+    tp.sqlite3 = types.SimpleNamespace(**{**vars(real), "connect": Con})
     holder = sqlite3.connect(os.environ["ATLAS_THIRD_PARTY_DB"], isolation_level=None)
     holder.execute("BEGIN EXCLUSIVE")
     try:
-        t0 = time.monotonic()
         tp.request(NOM, TYPED, max_wait_s=1.0)            # an ask-time call first: its wait is a third of max_wait_s
-        ask_s = time.monotonic() - t0
+        ask, waits[:] = list(waits), []
         tp._DB_DOWN["until"] = 0                          # (as if DB_DOWN_S had passed)
-        t0 = time.monotonic()
         tp.request("https://data.ny.gov/resource/x.json", "socrata:sla")
-        batch_s = time.monotonic() - t0
-        t0 = time.monotonic()
+        batch, waits[:] = list(waits), []
         tp.request("https://data.ny.gov/resource/y.json", "socrata:sla")
-        next_s = time.monotonic() - t0
     finally:
+        tp.sqlite3 = real
         holder.execute("ROLLBACK")
         holder.close()
-    assert ask_s < 1.0 / 3 + 0.3, ask_s
-    # one bounded wait (robots.txt's turn), then the file is left alone; the call itself waits its pace after robots.txt
-    assert batch_s < tp.DB_TIMEOUT_S + tp._gap("data.ny.gov") + 0.5, batch_s
-    assert next_s < tp._gap("data.ny.gov") + 0.3, next_s  # ... and the next call only waits its own pace
+    assert ask == [1.0 / 3], ask
+    # one bounded wait (robots.txt's turn), then the file is left alone, by the next call too
+    assert batch == [tp.DB_TIMEOUT_S] and waits == [], (batch, waits)
     assert len(api_calls()) == 3
-    print(f"   locked pace file: ask-time call {ask_s:.2f}s, first batch call {batch_s:.2f}s, next {next_s:.2f}s")
     tp._DB_DOWN["until"] = 0
     fresh()
     os.environ["ATLAS_THIRD_PARTY_DB"] = "/dev/null/no/such/dir/third_party.db"

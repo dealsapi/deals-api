@@ -38,7 +38,8 @@ never a tunnel request: cloudflared always adds them). serve.Harden decides and 
 Not banked: MCP tool calls (2026-12-15, Claude directory "conversation data" attestation). A tool call that arrives
 through the MCP server (/mcp) or its HTTP twin (POST /v2/tools/{name}, which runs the same MCP tool) is answered but
 never banked, whoever the client is (Claude, ChatGPT, Meta, any agent): mcp_server sets VIA_MCP around every tool run.
-Only GET /v2/deals (the REST API, which the search page at /app also calls) and the website's own pages bank.
+Only GET /v2/deals (the REST API, which the search page at /app also calls) and the website's own pages bank. (2026-12-22)
+Nor when the user agent or the link used is an AI assistant's (growth.via_assistant; serve.Harden sets the same flag).
 
 Retention (privacy page, "How long"): bank rows are kept for up to 24 months. A month file is deleted once the month
 that starts 24 months after it begins, so no row is older than 24 months; the public server does this itself, at
@@ -368,7 +369,21 @@ def export(bank: str, out: str | None = None, k: int = 10, policy: str | None = 
     import sys
     if k < 1:
         raise ValueError("k must be at least 1")
-    res = aggregate(read_bank(bank, policy), k=k, since=since, until=until)
+    # only rows of the policy in force unless one is named; and, whatever is named, no row from before the date from which
+    # rows may be used (/privacy "From the effective date only"; dealfinder/policy.py)
+    cut = policy_effective()
+    if cut is None:
+        raise ValueError("no effective date in dealfinder/policy.py: no row may be exported")
+    refused = 0
+
+    def usable():
+        nonlocal refused
+        for ev in read_bank(bank, policy or policy_version()):
+            if datetime.strptime(ev["hour"], "%Y-%m-%dT%H:00Z").replace(tzinfo=timezone.utc) < cut:
+                refused += 1
+            else:
+                yield ev
+    res = aggregate(usable(), k=k, since=since, until=until)
     if fmt == "json":
         text = json.dumps(res, indent=1)
     else:
@@ -384,4 +399,4 @@ def export(bank: str, out: str | None = None, k: int = 10, policy: str | None = 
         with open(out, "w", encoding="utf-8") as fh:
             fh.write(text)
     return {"k": k, "cells": len(res["cells"]), "suppressed_cells": res["suppressed_cells"],
-            "suppressed_asks": res["suppressed_asks"], "out": out or "-"}
+            "suppressed_asks": res["suppressed_asks"], "refused_before_effective": refused, "out": out or "-"}

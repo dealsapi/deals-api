@@ -65,15 +65,9 @@ export ATLAS_RESCREEN="${ATLAS_RESCREEN:-1}"
 # (2026-11-27, owner's decision on Nominatim) a scheduled job never asks Nominatim: typed places in asks only
 # (thirdparty.POLICY already refuses every batch purpose; this makes the cap 0 for the whole run)
 export ATLAS_NOMINATIM_RUN_CAP=0
-# (2026-12-14, docs/VERIFIED-BOT.md) Web Bot Auth signing on: every fetch is signed with our Ed25519 key and the
-# User-Agent links https://dealsapi.dev/bot; the key directory is live at https://dealsapi.dev. Export
-# ATLAS_WEB_BOT_AUTH=0 before the run to send unsigned. Without the key file, signing is turned off for this run and
-# the log says so (with the switch on and no key, every fetch would raise).
-# (2026-12-15, docs/DECISIONS.md "Signing off until our bot is verified") OFF by default until Cloudflare verifies our
-# signed agent: unverified signed agents get challenged. Of 190 venue hosts that had answered our unsigned fetch with
-# 200 hours before, 8 refused the signed fetch with 403 (7 of the 51 on Cloudflare); the unsigned morning refresh
-# had 15 refusals over 12,091 hosts. Export ATLAS_WEB_BOT_AUTH=1 to sign; flip this default back to 1 once verified
-export ATLAS_WEB_BOT_AUTH="${ATLAS_WEB_BOT_AUTH:-0}"
+# (2026-12-22, docs/DECISIONS.md "Signing on, with a stop") signed, until sites refuse more often than ATLAS_WBA_USUAL
+export ATLAS_WEB_BOT_AUTH="${ATLAS_WEB_BOT_AUTH:-1}" ATLAS_WBA_USUAL=0.01
+export ATLAS_WBA_GUARD="${TMPDIR:-/tmp}/atlas-signing-off.$$"; rm -f "$ATLAS_WBA_GUARD"
 export ATLAS_WBA_AGENT="${ATLAS_WBA_AGENT:-https://dealsapi.dev}"
 WBA_KEY="${ATLAS_WBA_KEY:-$HOME/Library/Application Support/deals-api-data/web-bot-auth/ed25519.pem}"
 if [[ "$ATLAS_WEB_BOT_AUTH" == 1 && ! -r "${~WBA_KEY}" ]]; then
@@ -110,7 +104,9 @@ while ! mkdir "$LOCK" 2>/dev/null; do
 done
 rm -f "$LOCK.want"
 print -r -- $$ > "$LOCK/pid"
-trap 'rm -rf "$LOCK"' EXIT INT TERM
+# INT and TERM end the script, once the step that is running has ended (2026-12-22: they removed the lock and went on)
+trap 'rm -rf "$LOCK"' EXIT
+trap 'exit 130' INT; trap 'exit 143' TERM
 
 failed=0
 last_rc=0
@@ -146,7 +142,16 @@ if [[ "${ATLAS_CHAIN_EMAIL:-1}" != "0" ]]; then
   say "end chain-email (exit $rc)"
   (( rc != 0 )) && failed=1
 fi
+# (2026-12-23, offer_checks.closed_sites) venues whose own stored pages say they closed for good leave the answers; one
+# whose page no longer says so comes back. About a minute; no fetch, no LLM; non-fatal
+step closed-sites closed-sites
 step chain-review chain-review "${REVIEW_ARGS[@]}"
+# (2026-12-22, atlas/chain_lists.py) three of the chains' own branch lists a day (each about monthly), then every venue of
+# those chains against them: one that is not on its chain's list gets no chain offers. No LLM; non-fatal
+step chain-lists chain-lists
+# (2026-12-23, atlas/menu_items.py) stored menu prices against the pages the refresh just read: gone lines and closed or
+# moved venues go. No LLM, no fetch; nothing to do while no item is stored; non-fatal
+step menu-items menu-items --recheck
 # (2026-12-16, docs/DECISIONS.md "Event-trigger sponsor deals") after the chain steps, before serving is rebuilt:
 # yesterday's finals (each team's own time zone) from the scores provider (Keychain balldontlie-api-key; none: logged
 # and skipped), the sponsor rules evaluated, one dated deal per rule that fired, past windows expired. Idempotent,
@@ -171,6 +176,10 @@ trap - EXIT INT TERM
 step chain-repair chain-repair --apply --log "$REPO/data/logs/chain-repair-$STAMP.jsonl"
 step not-deals not-deals --apply --log "$REPO/data/logs/not-deals-$STAMP.jsonl"
 step hold-unpriced hold-unpriced --apply --log "$REPO/data/logs/hold-unpriced-$STAMP.jsonl"
+# (2026-12-22) sites that gave no answer and are due another try: name lookups only; those that resolve go to the national loop
+step unreached unreached --apply --no-backup --log "$REPO/data/logs/unreached-$STAMP.jsonl"
+# (2026-12-22) Sundays: 200 random labelled sites asked once, for the share we mark falsely (in the coverage report below)
+[[ "$(date +%u)" == 7 ]] && step falsely-marked unreached --sample 200
 # (2026-12-07, unpriced-fix) the held happy hours whose stored page prints a price near "happy hour": the page-set
 # reader (claude -p, no fetch) over those stored pages, each row filled from its priced happy hour and released
 # (a page read before from the same text is not read again; a usage limit stops it with nothing applied).

@@ -1,0 +1,12 @@
+{
+  "name": "deals-api",
+  "owner": {"name": "Creosote LLC"},
+  "description": "Restaurant and bar deals for AI assistants.",
+  "plugins": [
+    {
+      "name": "deals-api",
+      "source": "./plugin/deals-api",
+      "description": "Lunch specials, taco Tuesdays, chain offers and happy hours near a place in the US. Free, no key."
+    }
+  ]
+}

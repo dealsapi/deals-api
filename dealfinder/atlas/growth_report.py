@@ -25,7 +25,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -33,12 +32,14 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from .. import feedback, growth
+from .. import feedback, growth, keychain
 
 CF_API = "https://api.cloudflare.com/client/v4"
 CF_ZONE = "dealsapi.dev"
 CF_KEYCHAIN = "cloudflare-analytics-token"
 CF_PERMISSION = "Zone > Analytics > Read, zone dealsapi.dev"
+VISITORS = ("browser", "search", "ai", "other")
+ASSISTANTS = frozenset({"claude", "chatgpt", "perplexity"})      # fetches an assistant makes for a person
 DEAL_TOOLS = ("deals_near", "deals_near_me", "query_deals")
 
 
@@ -186,15 +187,81 @@ def day_from_bank(day: str, bdir: Path) -> dict | None:
             "asks_by_ref": {}, "clients_by_ref": {}, "mcp_clients": {}, "top_places": dict(places.most_common(10))}
 
 
+# ------------------------------------------------------------------------------------------------ the work list
+def _stored_near(con, lat: float, lon: float) -> int:
+    """Active venue deals stored in the box around a point that the search's first circle fits in."""
+    import math
+    from ..public import MILE_M, RADIUS_LADDER_MI
+    d = RADIUS_LADDER_MI[0] * MILE_M / 111_320
+    e = d / max(0.1, math.cos(math.radians(lat)))
+    return con.execute("SELECT count(*) FROM deals d JOIN venues v ON v.venue_id=d.venue_id WHERE d.status='active' AND "
+                       "v.lat BETWEEN ? AND ? AND v.lon BETWEEN ? AND ?", (lat - d, lat + d, lon - e, lon + e)).fetchone()[0]
+
+
+def work_areas(con, days: list[str], hdir: Path, bdir: Path) -> dict:
+    """(2026-12-22) Where people ask and we have little, by 0.1 degree, most asked first. Two lists that are never joined
+    (dealfinder/growth.py): `empty`, HTTP asks that returned no deal (market bank); `thin`, places asked through any
+    surface, MCP included, with fewer stored deals near than a first page wants (public.RADIUS_MIN_OPTIONS)."""
+    from ..public import RADIUS_MIN_OPTIONS
+    from . import store
+    span, asks, none, thin, stored = set(days), Counter(), Counter(), Counter(), {}
+
+    def near(lat, lon) -> str:
+        k = f"{lat:.1f},{lon:.1f}"
+        n = _stored_near(con, lat, lon)
+        stored[k] = min(n, stored.get(k, n))
+        return k
+
+    for month in sorted({d[:7] for d in days}):
+        for ev in _lines(bdir / f"bank-{month}.jsonl"):
+            if str(ev.get("hour") or "")[:10] not in span or ev.get("coverage") in ("no_venues", "out_of_scope"):
+                continue
+            try:
+                lat, lon, n = float(ev["lat"]) + 0.01, float(ev["lon"]) + 0.01, int(ev["n_deals"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            asks[f"{lat:.1f},{lon:.1f}"] += 1
+            if not n:
+                none[near(lat, lon)] += 1
+    for d in days:
+        try:
+            counts = json.loads((hdir / f"asks-{d}.json").read_text())
+        except (OSError, ValueError):
+            continue
+        for key, k in counts.items():
+            cell, _, internal = (key.split("|") + ["", ""])[:3]
+            if internal != "0":
+                continue
+            try:
+                lat, lon = store.cell_center(cell)
+            except Exception:  # noqa: BLE001 - a key that is not a cell
+                continue
+            if _stored_near(con, lat, lon) < RADIUS_MIN_OPTIONS:
+                thin[near(lat, lon)] += int(k)
+    return {"empty": [{"near": k, "empty": n, "asks": asks[k], "stored_now": stored[k]} for k, n in none.most_common(10)],
+            "thin": [{"near": k, "asks": n, "stored_now": stored[k]} for k, n in thin.most_common(10)]}
+
+
+def work(days: list[str], hdir: Path, bdir: Path) -> dict:
+    """The areas, and the deals reported wrong. Reads the store read-only; {} when there is none."""
+    from . import objects
+    try:
+        con = objects.connect_ro()
+    except Exception as e:  # noqa: BLE001 - the report runs without a store
+        print(f"growth: no work list ({type(e).__name__})", file=sys.stderr)
+        return {}
+    try:
+        return {**work_areas(con, days, hdir, bdir), "deals": feedback.reported(con, hdir, days)}
+    finally:
+        con.close()
+
+
 # ------------------------------------------------------------------------------------------------ Cloudflare
 def _keychain(service: str) -> str | None:
     try:
-        r = subprocess.run(["security", "find-generic-password", "-a", "deals-api", "-s", service, "-w"],
-                           capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
+        return keychain.read(service)
+    except (OSError, RuntimeError):
         return None
-    v = r.stdout.strip()
-    return v if r.returncode == 0 and v else None
 
 
 def _cf(token: str, path: str, body: dict | None = None) -> dict:
@@ -252,6 +319,34 @@ def summarize_cf(day: str, zones: list) -> dict:
             "note": "page view = HTML answer with status 200; crawler = the user agent it claims (not verified)"}
 
 
+def city_pages() -> dict[str, list[str]]:
+    """{city page: the pages counted with it}: the ten cities (citypages.BIG), New York with its boroughs."""
+    from .. import citypages as C, geopages as G
+    return {p: [p] + ([f"/nyc/{G.slug(b)}" for b in G.BOROUGHS] if p == "/nyc" else []) for p in C.BIG}
+
+
+def city_query() -> str:
+    paths = json.dumps([x for ps in city_pages().values() for x in ps])
+    return re.sub(r" views: .*", f""" cities: httpRequestsAdaptiveGroups(limit: 2000, filter: {{datetime_geq: $since, datetime_lt: $until,
+   edgeResponseContentTypeName: "html", edgeResponseStatus: 200, clientRequestHttpHost: "{CF_ZONE}", clientRequestPath_in: {paths}}},
+   orderBy: [count_DESC]) {{ count dimensions {{ clientRequestPath userAgent }} }}
+}} }} }}""", CF_QUERY, flags=re.S)
+
+
+def city_views(zones: list) -> dict:
+    """{city page: {kind of visitor: page views}} from city_query's groups; no user agent is kept."""
+    of = {x: p for p, ps in city_pages().items() for x in ps}
+    out: dict = defaultdict(Counter)
+    for g in (zones[0] if zones else {}).get("cities") or []:
+        d = g.get("dimensions") or {}
+        fam = growth.ua_family(d.get("userAgent"))
+        kind = ("ai" if fam in growth.AI_CRAWLERS or fam in ASSISTANTS else "search" if fam in growth.CRAWLERS and fam != "bot-other"
+                else "browser" if fam == "browser" else "other")
+        if d.get("clientRequestPath") in of:
+            out[of[d["clientRequestPath"]]][kind] += int(g.get("count") or 0)
+    return {p: dict(c) for p, c in out.items()}
+
+
 def cf_pull(day: str, odir: Path) -> dict:
     """{ok, ...} for one UTC day; caches the summary in cf/<day>.json. A missing scope is reported, not raised."""
     cache = odir / "cf" / f"{day}.json"
@@ -299,6 +394,11 @@ def cf_pull(day: str, odir: Path) -> dict:
     s = summarize_cf(day, ((r.get("data") or {}).get("viewer") or {}).get("zones") or [])
     if no_refs:
         s["note"] += "; referrers are not on this Cloudflare plan"
+    c = _cf(token, "/graphql", {"query": city_query(), "variables": vars_})      # apart: a refusal costs only this table
+    if c.get("errors"):
+        s["cities_why"] = "; ".join(str(e.get("message"))[:200] for e in c["errors"] if isinstance(e, dict))
+    else:
+        s["city_views"] = city_views(((c.get("data") or {}).get("viewer") or {}).get("zones") or [])
     if day < datetime.now(timezone.utc).date().isoformat():          # only a finished day is cached
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(s, indent=1))
@@ -383,6 +483,7 @@ def report(days: int = 7, today: date | None = None, cf: bool = True, hdir: Path
         "ai_crawler_hits": _merge(cfc, "crawler_hits"), "referrers": dict(list(_merge(cfc, "referrers").items())[:15]),
         "cloudflare": "ok" if cfc else (cf_why or "not pulled"),
         "sources": dict(Counter(d["source"] for d in cur)), "feedback": _merge(cur, "feedback"),
+        "cities": cities(cur),
     }
     doc = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "days": days, "window":
            [cur[0]["day"], cur[-1]["day"]], "summary": summary, "per_day": cur,
@@ -393,6 +494,13 @@ def report(days: int = 7, today: date | None = None, cf: bool = True, hdir: Path
                      "top places count searches: one ask that widens its radius can count more than once",
                      "many people using one assistant can share its servers' address and agent, so they count as one client",
                      "days marked market-bank predate attribution: REST asks only, no client counts, no MCP"]}
+    try:
+        todo = work([d["day"] for d in cur], hdir, bdir)
+    except Exception as e:  # noqa: BLE001 - the counts above are the report; the work list is an extra
+        print(f"growth: no work list ({type(e).__name__})", file=sys.stderr)
+        todo = {}
+    deals = todo.pop("deals", [])            # deal ids are never written down here: feedback.reported
+    summary["work"] = {**todo, "reported_deals": len(deals), "not_queued": sum(d["page"] == "not queued" for d in deals)}
     odir.mkdir(parents=True, exist_ok=True)
     tmp = odir / "today.json.tmp"
     tmp.write_text(json.dumps(doc, indent=1))
@@ -400,6 +508,7 @@ def report(days: int = 7, today: date | None = None, cf: bool = True, hdir: Path
     iso = today.isocalendar()
     md = odir / f"weekly-{iso[0]}-W{iso[1]:02d}.md"
     md.write_text(markdown(doc))
+    doc["reported"] = deals
     doc["paths"] = {"today": str(odir / "today.json"), "weekly": str(md)}
     return doc
 
@@ -414,6 +523,41 @@ def _f(v) -> str:
 
 def _kv(d: dict, n: int = 8) -> str:
     return ", ".join(f"{k} {v}" for k, v in list(d.items())[:n]) or "none"
+
+
+def _work_md(w: dict) -> list[str]:
+    empty = "; ".join(f"{a['near']}: {a['empty']} of {a['asks']} empty, {a['stored_now']} deals stored near now"
+                      for a in w.get("empty") or [])
+    thin = "; ".join(f"{a['near']}: {a['asks']} searches, {a['stored_now']} deals stored near" for a in w.get("thin") or [])
+    return [f"- Work, areas where HTTP asks came back empty: {empty or 'none'}",
+            f"- Work, areas asked (MCP included) with few deals stored: {thin or 'none'}",
+            f"- Work, deals reported wrong: {w.get('reported_deals', 0)}, page not queued for a re-read: "
+            f"{w.get('not_queued', 0)} (which: `jobs growth --work`)"]
+
+
+def cities(cur: list[dict]) -> dict:
+    """The ten cities, one row each: page views by kind of visitor, and API / MCP calls that carry the page's own tag."""
+    from .. import citypages as C
+    cf = [d["cf"] for d in cur if "city_views" in (d.get("cf") or {})]
+    calls, asks = _merge(cur, "requests_by_ref"), _merge(cur, "asks_by_ref")
+    rows = {}
+    for p in C.BIG:
+        tags = [C.city_ref(p)] + (["site-borough"] if p == "/nyc" else [])
+        rows[p] = {**{k: sum((x["city_views"].get(p) or {}).get(k, 0) for x in cf) if cf else None for k in VISITORS},
+                   "calls": sum(calls.get(t, 0) for t in tags), "asks": sum(asks.get(t, 0) for t in tags)}
+    return {"days_with_views": len(cf), "rows": rows, "why": next((d["cf"]["cities_why"] for d in cur if (d.get("cf") or {}).get("cities_why")), "")}
+
+
+def _cities_md(c: dict) -> list[str]:
+    return ["## The ten cities", "", f"Page views from Cloudflare for {c['days_with_views']} finished days"
+            + (f" (refused: {c['why']})" if c["why"] else "") + "; /nyc is with its five borough pages.", "",
+            "| City page | Views, browsers | Search crawlers | AI crawlers and assistants | Other programs | API and MCP calls with its tag | of them searches |",
+            "|---|---|---|---|---|---|---|",
+            *[f"| {p} | " + " | ".join(_f(r[k]) for k in (*VISITORS, "calls", "asks")) + " |" for p, r in c["rows"].items()], "",
+            "What this cannot show: how many different people (views are not visitors); a program that calls itself a browser "
+            "counts as one; the crawler names are as claimed; Cloudflare samples, so small numbers are rough; an assistant that "
+            "answers from its own copy of a page, or a person who later types the address, leaves nothing here; a call counts "
+            "for a city only while it carries that page's link tag.", ""]
 
 
 def markdown(doc: dict) -> str:
@@ -435,6 +579,7 @@ def markdown(doc: dict) -> str:
            f"- AI / search crawler hits (Cloudflare, claimed user agent): {_kv(s['ai_crawler_hits'], 12)}",
            f"- Referrers (empty when the Cloudflare plan lacks the field): {_kv(s['referrers'], 10)}",
            f"- Feedback reports (send_feedback), by kind: {_kv(s.get('feedback') or {})}",
+           *_work_md(s.get("work") or {}),
            f"- Cloudflare: {s['cloudflare']}", f"- Day sources: {_kv(s['sources'])}", "",
            "| Day | Source | Clients | New | Returning | Asks | MCP requests | Site views |", "|---|---|---|---|---|---|---|---|"]
     for d in doc["per_day"]:
@@ -442,7 +587,7 @@ def markdown(doc: dict) -> str:
         out.append(f"| {d['day']} | {d['source'].split(' ')[0]} | {_f(d.get('clients'))} | {_f(d.get('new_clients'))} | "
                    f"{_f(d.get('returning_clients'))} | {_f(d.get('asks'))} | {_kv(d.get('mcp_requests') or {}, 4)} | "
                    f"{cf.get('page_views_site') if cf.get('ok') else '-'} |")
-    out += ["", *[f"- {n}" for n in doc["notes"]], ""]
+    out += ["", *_cities_md(s["cities"]), *[f"- {n}" for n in doc["notes"]], ""]
     return "\n".join(out)
 
 
@@ -459,11 +604,16 @@ def add_parser(sub) -> None:
                                       "channels, places, site views and crawler hits; writes deals-api-data/growth")
     x.add_argument("--days", type=int, default=7, help="window length; compared with the window before it")
     x.add_argument("--no-cf", action="store_true", help="skip the Cloudflare pull")
+    x.add_argument("--work", action="store_true", help="also print the deals reported wrong (never saved to a file)")
     x.add_argument("--json", action="store_true", help="print the whole report as JSON")
 
 
 def cli(a) -> int:
     doc = report(days=max(1, a.days), cf=not a.no_cf)
+    deals = doc.pop("reported")
+    if a.work:
+        for d in deals:
+            print(f"{d['deal_id']}  {_kv(d['kinds'])}  {d['title']} @ {d['at']}  [{d['status']}]  page: {d['page']}")
     if a.json:
         print(json.dumps(doc, indent=1))
     else:

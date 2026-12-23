@@ -103,6 +103,46 @@ def test_third_party_only_rows_are_held_and_others_are_not():
     assert own_source.affected(con) == ["edit", "hall", "notier", "unread"]
 
 
+def test_a_customers_remark_and_a_generated_page_are_not_the_venues_word():
+    """(2026-12-22) both came in as `confirmed`: the facts are on the page, but the venue did not say them."""
+    con = fresh_db()
+    own = ("https://ginmill.test/", "venue_site", 1)
+    for did, vid, src, summary in (
+            ("diner", "node/3", own, "$1 tacos every Tuesday, per a customer review quoted on the page"),
+            ("old", "node/3", own, "Customer reviews on the page mention $1.50 wings after 9pm; the reviews are 3-4 years old"),
+            ("mirror", "node/1", ("http://sumo-dog.cafes-city.com/", "venue_site", 1), "Dogs from $3"),
+            ("asks", "node/3", own, "10% off when you leave a Google review"),
+            ("preview", "node/3", own, "Preview menu: two tacos and a drink for $9"),
+            ("plain", "node/3", own, "$5 drafts")):
+        add(con, did, vid, "confirmed", [src])
+        con.execute("UPDATE deals SET summary=? WHERE deal_id=?", (summary, did))
+    con.commit()
+    ids = ["diner", "old", "mirror", "asks", "preview", "plain"]
+    assert served(con, ids) == {"asks", "preview", "plain"}, served(con, ids)
+    # the venue's own page beside the copy: served
+    con.execute("INSERT INTO evidence (deal_id, url, host, kind, quote, page_confirmed, checked_at) VALUES "
+                "('mirror', 'https://sumodog.test/', 'sumodog.test', 'venue_site', ?, 1, ?)", (QUOTE, ago(hours=1)))
+    con.commit()
+    assert served(con, ["mirror"]) == {"mirror"}
+
+
+def test_a_deal_directory_the_map_gives_as_a_bars_website_is_never_its_word_and_never_read():
+    """2026-12-22: the map names a New York bar directory as the bar Drink's website: 265 other bars' deals were its own."""
+    from dealfinder import livefetch
+    from dealfinder.atlas import layers
+    con = fresh_db()
+    web = "https://nyc.thedrinknation.com"
+    con.execute("UPDATE venues SET name='Drink', website=? WHERE venue_id='node/1'", (web,))
+    add(con, "listed", "node/1", "confirmed", [(web + "/specials/Monday", "venue_site", 1)])
+    add(con, "bare", "node/1", "confirmed", [("https://thedrinknation.com/specials", "venue_site", 1)])
+    add(con, "own", "node/3", "confirmed", [("https://ginmill.test/specials", "venue_site", 1), (web + "/x", "other", 1)])
+    add(con, "near", "node/2", "confirmed", [("https://drinknation.test/hh", "venue_site", 1)])
+    assert served(con, ["listed", "bare", "own", "near"]) == {"own", "near"}
+    assert not layers._own_site(web), "the map's website is replaced when a real one is found"
+    assert livefetch.blocked(web + "/specials/") and livefetch.blocked("https://www.gotime.com/x"), "the refresh reads it no more"
+    assert livefetch.blocked("https://ginmill.test/specials") is None
+
+
 def test_an_own_source_serves_it_again_by_itself():
     con = fresh_db()
     add(con, "kroft", "node/2", "reported", [(HALL, "venue_site", 1)])

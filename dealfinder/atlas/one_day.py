@@ -309,18 +309,7 @@ def _state(con, did: str) -> dict:
 def _set(con, did: str, new: dict) -> None:
     """Write these columns and the tag; the typed windows and conditions follow (a page-set read's windows are kept)."""
     from . import conditions, windows
-
-    def row():
-        return windows._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())])[0]
-    kept = windows.page_set_kept(con, row())
-    con.execute(f"UPDATE deals SET {','.join(c + '=?' for c in new)} WHERE deal_id=?", [*new.values(), did])
-    if new["valid_to"]:
-        con.execute("INSERT OR IGNORE INTO tags VALUES (?,'basis',?)", (did, LISTED))
-    else:
-        con.execute("DELETE FROM tags WHERE deal_id=? AND dim='basis' AND value=?", (did, LISTED))
-    if kept:
-        con.execute("UPDATE time_window SET sig=? WHERE deal_id=?", (windows.row_sig(row()), did))
-    windows.write_windows(con, did, False)
+    windows.set_row(con, did, new, basis={LISTED: bool(new["valid_to"])})
     conditions.write_conditions(con, did)
 
 

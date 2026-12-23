@@ -185,6 +185,11 @@ CREATE TABLE IF NOT EXISTS time_window (
   crosses_midnight INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL CHECK (source IN ('row','text')), source_text TEXT, sig TEXT NOT NULL,
   PRIMARY KEY (deal_id, ord));
+-- a change of the row's days or hours, by any writer, drops its windows (windows.set_row writes the new ones)
+CREATE TRIGGER IF NOT EXISTS schedule_moved AFTER UPDATE OF days, start_time, end_time ON deals
+WHEN OLD.days IS NOT NEW.days OR OLD.start_time IS NOT NEW.start_time OR OLD.end_time IS NOT NEW.end_time BEGIN
+  DELETE FROM time_window WHERE deal_id = NEW.deal_id;
+END;
 
 -- what a deal is for: its title / items linked to Dish objects (ontology.json item facet + branded; atlas/dishes.py:
 -- the columns, provenance, the explicit unlinked state). Derived at upsert and by `python -m dealfinder.atlas.jobs dishes`.
@@ -500,6 +505,10 @@ CREATE TABLE IF NOT EXISTS venue_closed_days (
 -- (plan PR 20) the venue closed for good (permanent: 1), with the words and page that say so
 CREATE TABLE IF NOT EXISTS venue_closed (
   venue_id TEXT PRIMARY KEY, permanent INTEGER, quote TEXT, src TEXT, url TEXT, at TEXT, detail TEXT);
+-- (2026-12-22, no bump) a chain's own list of its branches (atlas/chain_lists.py; entries: JSON [state, town, number, street])
+CREATE TABLE IF NOT EXISTS chain_list (
+  brand_key TEXT PRIMARY KEY, n INTEGER NOT NULL, held INTEGER DEFAULT 0, entries TEXT NOT NULL,
+  read_at TEXT NOT NULL, tried_at TEXT NOT NULL);
 """
 
 
@@ -875,6 +884,12 @@ BUSY_S = 15.0        # how long a statement waits for another writer; onboard.ru
 ISOLATION = ""
 
 
+def absent(ex: BaseException) -> bool:
+    """The error says that this store has no such table or column: an older store, or a test's. Any other error means
+    that the data could not be read, never that there is none."""
+    return isinstance(ex, sqlite3.OperationalError) and str(ex).startswith(("no such table", "no such column"))
+
+
 def lock_error(ex) -> bool:
     """The store was busy with another writer: nothing about the area, the site or the row being written."""
     return "database is locked" in str(ex)
@@ -1165,6 +1180,10 @@ def upsert_deal(con: sqlite3.Connection, d: dict, tags: dict[str, list[str]], ev
         from . import scope
         if d["status"] == "active" and scope.venue_out(con, d.get("venue_id")):
             d["status"] = "expired"
+    from . import rank, windows
+    bad = windows.faults(rank._jlist(d.get("days")), d.get("start_time"), d.get("end_time"))
+    if bad:
+        raise ValueError(f"{did}: {'; '.join(bad)}")
     d["last_checked"] = now
     d["first_seen"] = old["first_seen"] if old else now
     if old and not force and TRUST.index(old["trust"]) < TRUST.index(d["trust"]):
@@ -1186,7 +1205,6 @@ def upsert_deal(con: sqlite3.Connection, d: dict, tags: dict[str, list[str]], ev
         con.execute("INSERT OR REPLACE INTO evidence VALUES (?,?,?,?,?,?,?,?)",
                     (did, e["url"], e.get("host"), e.get("kind") or "other", (e.get("quote") or "")[:160],
                      e.get("source_date"), int(bool(e.get("page_confirmed"))), e.get("checked_at") or now))
-    from . import windows
     windows.write_windows(con, did)
     from . import dishes
     dishes.write_links(con, did)

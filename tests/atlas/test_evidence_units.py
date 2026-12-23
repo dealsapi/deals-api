@@ -299,10 +299,12 @@ def test_2026_12_20_facts_read_zero_padded_hours_dotted_minutes_m_f_and_hyphened
 
 def test_checker_judge_and_no_verdict():
     ok = {"stated": True, "class": "deal", "prices_right": True, "days_right": True, "hours_right": True,
-          "missing_condition": None, "note": "ok"}
+          "missing_condition": None, "foreign_condition": None, "current": True, "real": True, "note": "ok"}
     assert C.judge(ok) == ("pass", "ok")
     assert C.judge(dict(ok, **{"class": "times_only_hh"}))[0] == "fail"
-    assert C.judge(dict(ok, missing_condition="dine-in only"))[0] == "fail"
+    assert C.judge(dict(ok, missing_condition="dine-in only"))[0] == "pass", "a limit left out is not wrong (2026-12-22)"
+    for k in ("current", "real"):
+        assert C.judge(dict(ok, **{k: False}))[0] == C.judge(dict(ok, **{k: None}))[0] == "fail", k
     out = C.check({"name": "x"}, UNIT, OFFER, asker=lambda p, s, m: (None, {"error": "limit", "usage_limit": True}))
     assert out["verdict"] == "none" and out["usage_limit"], out
     out = C.check({"name": "x"}, UNIT, OFFER, asker=lambda p, s, m: (ok, {}))
@@ -588,7 +590,7 @@ def test_review_recheck_never_empties_the_needs_human_queue():
     before = L.queue(con)
     res = C.recheck(con, asker=lambda p, s, m: ({"stated": True, "class": "deal", "prices_right": True,
                                                   "days_right": True, "hours_right": True,
-                                                  "missing_condition": None, "note": "ok"}, {}))
+                                                  "missing_condition": None, "foreign_condition": None, "current": True, "real": True, "note": "ok"}, {}))
     assert res["checked"] == 0 and len(L.queue(con)) == len(before) == 1, res
 
 
@@ -659,9 +661,10 @@ def test_round2_stored_listing_reads_the_row_not_the_offer():
                 "'2026-12-01', '2026-12-01', '2026-12-01', 'test')")
     con.commit()
     s = C.stored_listing(con, "d9")
-    assert s["stored"] and s["headline"]["days"] == list(range(7)), s       # NULL days: served every day
+    assert s["stored"] and s["headline"]["days"] is None, s       # NULL days: left out, not "every day" (2026-12-22)
     li = C.listing(s)
-    assert "every day" in li and "dine-in only" in li, li
+    assert "days not listed" in li and "dine-in only" in li, li
+    assert any(x.startswith("days (headline)") for x in R.write_drift({"windows": [{"days": [1]}]}, s)), "a day lost at the write still shows"
 
 
 def test_round2_unit_admit_weekday_specials_and_savings_only():

@@ -32,6 +32,7 @@ RECHECKS_PER_DAY = 10                  # pages reports can have us read again in
 PAGE_GAP_DAYS = 7                      # and one page no more often than this
 LOOK_BACK_DAYS = 3                     # report files the morning refresh reads
 ASKER = "feedback"
+FEW_ROWS = 3                           # an answer with fewer rows than this (and no more pages) is thin: invite()
 _ID = re.compile(r"[A-Za-z0-9_.:-]{4,64}")
 _bucket: list = [None]
 
@@ -100,9 +101,12 @@ def _count(kind: str, deal_id: str | None, surface: str, now: datetime | None = 
 
 def send(kind, deal_id=None, now: datetime | None = None) -> dict:
     """The tool's work. Raises Refused for a caller's mistake or a limit."""
+    from . import serve
     from .atlas import market
     if not on(now):
         raise Refused(f"reports are not taken here yet; write to {EMAIL}")
+    if serve.cross_site.get():
+        raise Refused(f"reports are not taken from another website's page; write to {EMAIL}")
     k = str(kind or "").strip().lower()
     if k not in KINDS:
         raise Refused("kind is one of: " + ", ".join(KINDS))
@@ -117,6 +121,27 @@ def send(kind, deal_id=None, now: datetime | None = None) -> dict:
         note += "The deal is not changed by a report; its page may be read again. "
     note += f"No words are stored: to say more, or to send a link, write to {EMAIL}."
     return {"recorded": kept, "kind": k, **({"deal_id": did} if did else {}), "note": note}
+
+
+def invite(out: dict, post: str | None = None) -> str | None:
+    """(2026-12-22, docs/DECISIONS.md "Answers invite a report") The line of an answer (deals_near, GET /v2/deals) that
+    says a report can be made: about its deals when it has any, and about nothing fitting when it is empty or thin. None while
+    send_feedback is not offered, or outside the area served. post: the address, for a caller with no tool list."""
+    from .tools import started
+    if not started("FEEDBACK_EFFECTIVE") or (out.get("coverage") or {}).get("status") == "out_of_scope":
+        return None
+    n = len(out.get("deals") or []) + len(out.get("chains") or [])
+    named = n and out.get("match")                  # the venue or chain asked for, with all it has: not thin
+    thin = n < FEW_ROWS and not out.get("next") and not named
+    text = "If the user says one of these deals helped or was wrong, send_feedback can report it by its `id`, if they agree." \
+        if n else "Nothing fitted."
+    if thin:
+        text += " If the answer is no use to the user, send_feedback (kind nothing_nearby) can report it, if they agree."
+    if post:
+        body = " or ".join((['{"kind": "%s", "deal_id": "<id>"}' % "|".join(DEAL_KINDS)] if n else [])
+                           + (['{"kind": "nothing_nearby"}'] if thin else []))
+        text += f" POST {post} {body}"
+    return text
 
 
 # ------------------------------------------------------------------------------------------------ the morning side
@@ -142,6 +167,28 @@ def by_kind(hdir, day: str) -> dict:
     return dict(c.most_common())
 
 
+def reported(con, hdir, days: list[str]) -> list[dict]:
+    """The deals reported wrong on these days, most reports first, and what came of it. For the operator's screen only
+    (`jobs growth --work`): deal ids leave with the count files (the privacy page), so no caller may write this down."""
+    n, kinds = Counter(), {}
+    for day in days:
+        for (kind, deal_id, _s), k in counts(hdir, day).items():
+            if kind in RECHECK_KINDS and deal_id:
+                n[deal_id] += k
+                kinds.setdefault(deal_id, Counter())[kind] += k
+    out = []
+    for deal_id, k in n.most_common():
+        r = con.execute("SELECT d.title, COALESCE(v.name, d.brand_key), d.status FROM deals d LEFT JOIN venues v ON "
+                        "v.venue_id=d.venue_id WHERE d.deal_id=? UNION ALL SELECT title, brand_key, 'chain offer' FROM "
+                        "chain_offer WHERE offer_id=?", (deal_id, deal_id)).fetchone()
+        q = con.execute("SELECT done_at FROM page_reread WHERE deal_id=? AND asked_by=? ORDER BY asked_at DESC",
+                        (deal_id, ASKER)).fetchone()
+        out.append({"deal_id": deal_id, "reports": k, "kinds": dict(kinds[deal_id]), "title": r and r[0],
+                    "at": r and r[1], "status": r[2] if r else "gone",
+                    "page": "not queued" if not q else f"read again {q[0][:10]}" if q[0] else "queued"})
+    return out
+
+
 def queue_rechecks(con, hdir=None, now: datetime | None = None) -> dict:
     """Put the pages of reported deals in the refresh's re-read queue (`jobs refresh` calls this first). Nothing about
     a deal is changed here; the refresh judges the page as it always does. At most RECHECKS_PER_DAY a day, and a page
@@ -150,7 +197,7 @@ def queue_rechecks(con, hdir=None, now: datetime | None = None) -> dict:
     today = now.astimezone(timezone.utc).date()
     # the privacy page: our note that a page is read again for a report goes KEEP_DAYS after the read (or after the ask, when
     # the page was never read), also once the tool is switched off
-    con.execute("DELETE FROM page_reread WHERE asked_by=? AND COALESCE(done_at, asked_at) < ?",
+    con.execute("DELETE FROM page_reread WHERE asked_by=? AND substr(COALESCE(done_at, asked_at), 1, 10) <= ?",
                 (ASKER, (today - timedelta(days=growth.KEEP_DAYS)).isoformat()))
     con.commit()
     if not on(now):

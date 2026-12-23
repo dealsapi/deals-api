@@ -9,12 +9,12 @@ and the crawl log). Tests: `tests/atlas/test_crawl_rules.py`.
 
 ## The rules
 
-1. **Identity.** Every request carries our real User-Agent (`livefetch.UA`, product token `dealfinder-live`). With
-   Web Bot Auth on, the request is signed and the User-Agent links to our bot page (`docs/bot/`, VERIFIED-BOT.md).
+1. **Identity.** Every request carries our real User-Agent (`livefetch.UA`, product token `dealfinder-live`), which
+   links to our bot page (`docs/bot/`). With Web Bot Auth on, the request is also signed (VERIFIED-BOT.md).
    We never pose as a browser, another crawler or a person.
 2. **No access controls defeated.** No logins and no accounts. No CAPTCHA or challenge solving, no bot-wall
    workarounds, no proxies or IP rotation to get past a block or rate limit, and no vendor that does any of this.
-   **No archive copy instead of a refusal (2026-12-15).** A page whose site refused us (a 401, 403 or 451, a
+   **No archive copy instead of a refusal (2026-12-15).** A page whose site refused us (a 401, 403, 406 or 451, a
    challenge, a robots.txt rule, a registry `archive` mark) is never read from the Wayback Machine or any other
    archive: `verify.archive_refused` blocks the capture in `verify._get` before anything is sent. An archive copy may
    stand in only for a page that is gone (the name does not resolve, the connection is refused, or a page we read
@@ -23,9 +23,11 @@ and the crawl log). Tests: `tests/atlas/test_crawl_rules.py`.
    morning refresh (`discover.withdraw_archive_after_refusal`, reason `archive_after_refusal`); a row that also
    cites another source stays on that source.
 3. **Stop means stop. Automated, permanent, no person in the loop.**
-   - A 401, 403 or 451, or a challenge page, rests the host on the refusal ladder: 72 h, then 30 days, then do not
-     ask (`livefetch.LADDER_S`). A 429, or a 503 with Retry-After, pauses the host for the time asked
-     (`livefetch.throttle`). Unchanged.
+   - A 401, 403 or 406 rests the host on the refusal ladder: 72 h, then 30 days, then do not ask
+     (`livefetch.LADDER_S`), as `/bot` promises. (2026-12-22) A step is never forgotten. A 451 or a refusal whose words
+     tell bots or us to stay away is do not ask from the first (`livefetch.hold_of`). An "are you human" page or a
+     firewall's page: no job asks again until the site or its builder says yes ("waiting: wall", `jobs walls`). A 429, or a 503 with Retry-After, pauses the host for the time asked
+     (`livefetch.throttle`).
    - **Opt-out list**, checked before every fetch on every path (`livefetch.blocked` on the first URL, on each
      redirect hop and on robots.txt; `thirdparty._gate`). A parent domain covers its subdomains. It lives in two
      places: `data/seed/opt_out_hosts.txt` (committed, one host per line) and the crawl log's `opt_out` table
@@ -80,8 +82,8 @@ and the crawl log). Tests: `tests/atlas/test_crawl_rules.py`.
      (https://operations.osmfoundation.org/policies/nominatim/, read 2026-12-15). We meet every requirement of it:
      - "an absolute maximum of 1 request per second": `GAP_S` 1.1 s across all our processes (floor 1.0 s), plus
        at most 10 a minute and 50 a day (`CEILING`), 50 per run (`RUN_CAP_DEFAULT`), one thread.
-     - "a valid HTTP Referer or User-Agent identifying the application": `dealfinder-atlas/0.1 (food-deal discovery
-       research prototype; low volume)`, never a library default.
+     - "a valid HTTP Referer or User-Agent identifying the application": `dealfinder-atlas/0.1 (Deals API; looks up
+       public map and place data; +https://dealsapi.dev/bot)`, never a library default.
      - "Results must be cached on your side": every typed place's answer, misses included, is kept for good
        (`venues._search_places`, meta `geo5:`), so a place costs one request ever.
      - no bulk or systematic geocoding, no periodic requests: only a place a person typed in an ask is sent

@@ -100,7 +100,7 @@ def hold_failed(con, did, why="days do not match the text (one dated entry)"):
 def answer(ok=True):
     def ask(*a, **k):
         return ({"stated": True, "class": "deal", "prices_right": True, "days_right": ok, "hours_right": True,
-                 "missing_condition": None, "note": "ok" if ok else "one date"}, {"cost_usd": 0})
+                 "missing_condition": None, "foreign_condition": None, "current": True, "real": True, "note": "ok" if ok else "one date"}, {"cost_usd": 0})
     return ask
 
 

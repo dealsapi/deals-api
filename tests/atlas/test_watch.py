@@ -360,6 +360,9 @@ def test_chains_unread_for_a_week_are_due_a_brand_job():
     watch.REREAD_PER_PASS = 1
     try:
         assert watch.reread_due(con, ["fresh", "week", "month"], now) == ["month"]
+        # (2026-12-22) more chains than that many a day can reach in the period: the pass takes its share of them
+        many = [f"never{i}" for i in range(70)]
+        assert len(watch.reread_due(con, many, now)) == 10, "70 chains in 7 days"
     finally:
         watch.REREAD_PER_PASS = real
 
@@ -556,6 +559,18 @@ def test_run_threads_reread_into_the_pass():
     assert "reread" in inspect.signature(watch._run).parameters
     src = inspect.getsource(watch.run)
     assert "max_run_s, reread)" in src, src
+
+
+def test_fold_ascii_path_equals_the_full_one():
+    """(2026-12-21) verify._fold takes ASCII text the short way: the same answer as the full folding, for every ASCII
+    character (the separators \\x1c-\\x1f count as spaces in both) and beside a character that is not ASCII."""
+    import re
+    import unicodedata
+    from dealfinder.atlas import verify
+    every = "".join(map(chr, range(128)))
+    for s in ("", "  Happy\tHour \n $5 ", every, every + " a" + every, "Caf\u00e9 \u00bd OFF\u00a0 now", "\x1c a\x1fb\x85"):
+        want = unicodedata.normalize("NFKC", s).lower().translate({0xe9: "\u00e9", 0x2044: "/"})
+        assert verify._fold(s) == re.sub(r"\s+", " ", want).strip(), repr(s)
 
 
 if __name__ == "__main__":

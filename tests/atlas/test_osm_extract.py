@@ -603,10 +603,11 @@ def test_a_local_pbf_is_checked_against_its_published_md5():
 
 
 def test_the_build_module_needs_only_the_standard_library_and_osmium():
-    src = (ROOT / "dealfinder" / "atlas" / "osm_build.py").read_text()
-    imports = {ln.split()[1].split(".")[0] for ln in src.splitlines() if ln.startswith(("import ", "from "))}
-    assert imports <= {"__future__", "argparse", "json", "math", "os", "sqlite3", "sys", "time", "datetime",
-                       "pathlib"}, imports
+    for m in ("osm_build", "spots", "places", "zcta"):             # what it imports from here is held to the same
+        lines = (ROOT / "dealfinder" / "atlas" / f"{m}.py").read_text().splitlines()
+        got = {ln.split()[1].split(".")[0] for ln in lines if ln.startswith(("import ", "from "))}
+        assert got - {""} <= sys.stdlib_module_names, (m, got)
+        assert {ln for ln in lines if ln.startswith("from .")} <= {"from . import spots", "from . import places, zcta"}, m
     assert V.write_extract is __import__("dealfinder.atlas.osm_build", fromlist=["x"]).write_extract
 
 
@@ -685,6 +686,260 @@ def test_a_rename_to_another_business_holds_its_deals_and_a_spelling_change_does
     # (2026-11-29) accents: the 2026-11-26 data renamed Roti to "Rōti Modern Mediterranean" (the same chain)
     assert V.same_business("Roti", "Rōti Modern Mediterranean") and V.same_business("Café Bloom", "Cafe Bloom")
     assert not V.same_business("Hekate Café & Elixir Lounge", "Macario")
+
+
+def _renamed_world(old="Kestrel Rooftop Lounge", new="Kestrel Terrace", did="d31"):
+    """Tile T with node/31 stored as `old`, its deal quoted from its own site, and the map now calling it `new`:
+    (con, read, reload). read(text, days, path): a refresh read of one page `days` after the rename was first seen."""
+    from dealfinder.atlas import page_store
+    con = fresh_db()
+    la, lo = IN(0.5)
+    site = "https://venue.example"
+    venue(con, "node/31", old, la, lo, website=site + "/")
+    deal(con, did, "node/31")
+    con.execute("INSERT INTO evidence (deal_id, url, host, kind, quote) VALUES (?,?,'venue.example','venue_site',?)",
+                (did, site + "/specials", "$9 martinis every tuesday"))
+    for p in ("/", "/specials"):
+        con.execute("INSERT INTO page_watch (url, scope, owner, outcome, status, checked_at, next_due) VALUES "
+                    "(?,'venue','node/31','unchanged_hash',200,'2020-01-01T00:00:00+00:00','2999-01-01T00:00:00+00:00')",
+                    (site + p,))
+    tile_row(con, T, "2029-12-01T00:00:00+00:00", n=1)
+    con.commit()
+    months = iter(range(1, 12))
+
+    def reload(name, node=31):
+        """The map gives node/31 this name (None: it lacks the venue; node: under another id). A neighbour stays."""
+        extract([("node", 32, la + 0.001, lo, {"amenity": "bar", "name": "Harbor Grill"})] +
+                ([("node", node, la, lo, {"amenity": "bar", "name": name})] if name else []),
+                osm_date=f"2030-{next(months):02d}-15T21:00:00Z")
+        V.reload_from_extract([T], due_only=False)
+
+    def read(text, days=1, path="/specials"):
+        first = con.execute("SELECT first_at FROM venue_map_gone WHERE venue_id='node/31'").fetchone()[0]
+        at = (datetime.fromisoformat(first) + timedelta(days=days)).isoformat(timespec="seconds")
+        assert page_store.keep(con, site + path, text + " " + "good food and good company by the water " * 12, "refresh",
+                               at=at, force=True)
+        con.commit()
+    reload(new)
+    assert V.map_gone(con)[0]["why"] == "renamed"
+    return con, read, reload
+
+
+OFFER = " join us, $9 martinis every tuesday "
+
+
+def _held(con, did="d31"):
+    from dealfinder.atlas import doubt
+    return doubt.doubts(con, [did]).get(did)
+
+
+def test_a_rename_is_served_once_its_own_page_gives_the_new_name_and_the_deal():
+    from dealfinder.atlas import tiers
+    con, read, reload = _renamed_world()
+    assert _held(con) == "map_renamed", "no page read yet"
+    due = {r[0] for r in con.execute("SELECT next_due FROM page_watch WHERE owner='node/31'")}
+    assert due == {V.map_gone(con)[0]["first_at"]}, "its pages are due at the next refresh"
+    read("kestrel terrace | official site" + OFFER, days=-tiers.STALE_DAYS - 1)
+    assert _held(con) == "map_renamed", "read too long before the rename was seen"
+    read("kestrel rooftop lounge | official site" + OFFER, days=-3)
+    assert _held(con) == "map_renamed", "read shortly before it, under the old name"
+    read("kestrel terrace | official site" + OFFER, days=-2)
+    assert _held(con) is None, "the site had the new name before the map did"
+    read("kestrel terrace | official site" + OFFER + "small plates and more " * 14 + "the kestrel rooftop lounge deck")
+    assert _held(con) is None, "the two names share the business's own word"
+    for text in ("kestrel terrace | formerly kestrel rooftop lounge, now closed" + "small plates and more " * 14 + OFFER,
+                 "kestrel terrace, our restaurants" + " small plates and more" * 14 + " at kestrel rooftop lounge:" + OFFER):
+        read(text)
+        assert _held(con) == "map_renamed", f"the old name in the opening or by the deal: {text[:50]}"
+    read("kestrel terrace | official site" + OFFER)
+    assert _held(con) is None
+    read("kestrel terrace has permanently closed", path="/")
+    assert _held(con) == "map_renamed", "its home page says it closed"
+    read("kestrel terrace | official site", days=2, path="/")
+    assert _held(con) is None
+    con.execute("UPDATE page_watch SET next_due='2999-01-01T00:00:00+00:00'")
+    con.commit()
+    reload("Kestrel Terrace")
+    assert _held(con) is None and con.execute("SELECT MIN(next_due) FROM page_watch").fetchone()[0] > "2998", "asked once"
+    read("kestrel terrace | official site, now with brunch", days=2)
+    assert _held(con) == "map_renamed", "the newest text no longer states the deal"
+    read("kestrel terrace | official site" + OFFER, days=3)
+    con.execute("UPDATE page_watch SET outcome='failed', status=404, checked_at='2998-01-01T00:00:00+00:00' "
+                "WHERE url LIKE '%/specials'")
+    con.commit()
+    assert _held(con) == "map_renamed", "the page is dead now"
+    reload("Kestrel Rooftop Lounge")
+    assert V.map_gone(con) == [] and _held(con) is None, "the name is back"
+
+
+def test_a_replacement_stays_held_unless_the_page_is_the_new_business_s_own():
+    con, read, _ = _renamed_world("Shabuto", "Velvet Heron")
+    for i, (text, why) in enumerate((
+            ("shabuto | hot pot" + OFFER, "only the old name: a site outlives its restaurant"),
+            ("shabuto is now velvet heron!" + OFFER, "news of a takeover"),
+            ("velvet heron and shabuto, two places" + OFFER, "a group's page with both"),
+            ("pier 9 food hall, a hall by the water with many kitchens, long tables, live music and a view of the bay "
+             "all year" + OFFER + "tenants: velvet heron", "a landlord's list"),
+            ("velvet herons nest here" + OFFER, "part of another word")), 1):
+        read(text, days=i)
+        assert _held(con) == "map_renamed", why
+    read("velvet heron | wine bar" + OFFER, days=9)
+    assert _held(con) is None, "the new business's own deal"
+    # the page names it only at the foot, as its home page does at the top
+    read("menus" + " small plates and more" * 6 + OFFER + "velvet heron", days=10)
+    assert _held(con) == "map_renamed"
+    read("velvet heron | wine bar", days=10, path="/")
+    assert _held(con) is None
+
+
+def test_a_new_name_with_no_word_of_its_own_never_releases():
+    for name in ("The Kitchen Bar", "Chicago Pizza", "Kai", "The Waterfront", "Quillmere"):
+        con, read, _ = _renamed_world("Shabuto", name)
+        con.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", (f"places:{T}", json.dumps([["Quillmere", *IN(0.5)]])))
+        read(name.lower() + " | official site" + OFFER)
+        assert _held(con) == "map_renamed", name
+
+
+def _map_row(con):
+    return next((dict(h) for h in V.map_gone(con) if h["venue_id"] == "node/31"), None)
+
+
+def test_a_rename_survives_the_venue_leaving_the_map_and_coming_back():
+    con, read, reload = _renamed_world("Shabuto", "Velvet Heron")
+    began = _map_row(con)["first_at"]
+    for _ in range(2):                       # (a second reload without it changes nothing)
+        reload(None)
+        h = _map_row(con)
+        assert (h["why"], h["old_name"], h["first_at"]) == ("gone", "Shabuto", began) and _held(con) == "map_gone"
+    read("velvet heron | wine bar" + OFFER)
+    assert _held(con) == "map_gone", "a page never clears a venue the map lacks"
+    read("shabuto | hot pot" + OFFER, days=2)
+    reload("Velvet Heron")
+    h = _map_row(con)
+    assert (h["why"], h["old_name"], h["name"], h["first_at"]) == ("renamed", "Shabuto", "Velvet Heron", began)
+    assert _held(con) == "map_renamed", "still the old business's deal"
+    read("velvet heron | wine bar" + OFFER, days=3)
+    assert _held(con) is None, "the new business's own deal"
+
+
+def test_after_a_gone_spell_the_old_name_clears_a_rename_and_a_third_name_does_not():
+    con, _, reload = _renamed_world("Shabuto", "Velvet Heron")
+    reload(None)
+    reload("Blue Marlin")
+    assert (_map_row(con)["why"], _map_row(con)["old_name"]) == ("renamed", "Shabuto") and _held(con) == "map_renamed"
+    reload(None)
+    reload("Shabuto")
+    assert _map_row(con) is None and _held(con) is None
+    reload(None)
+    assert (_map_row(con)["why"], _map_row(con)["old_name"]) == ("gone", None)
+    reload("Shabuto")
+    assert _map_row(con) is None and _held(con) is None, "a venue never renamed comes back as before"
+
+
+def test_a_renamed_venue_the_map_moved_to_another_id_keeps_its_hold():
+    """'remapped' holds nothing, so the old business's deal would be served under the new id."""
+    con, _, reload = _renamed_world("Shabuto", "Velvet Heron")
+    reload("Velvet Heron", node=41)
+    assert (_map_row(con)["why"], _map_row(con)["old_name"]) == ("gone", "Shabuto") and _held(con) == "map_gone"
+
+
+def test_a_renamed_venue_that_returns_with_nothing_of_the_old_business_is_not_listed():
+    con, _, reload = _renamed_world("Shabuto", "Velvet Heron")
+    reload(None)
+    for t, c in (("deals", "venue_id"), ("page_watch", "owner")):
+        con.execute(f"DELETE FROM {t} WHERE {c}='node/31'")
+    con.execute("UPDATE venues SET website=NULL WHERE venue_id='node/31'")
+    con.commit()
+    reload("Velvet Heron")
+    assert _map_row(con) is None, "a deal found later is the new business's own"
+
+
+def _pin(con, name, was, at):
+    from dealfinder.atlas import site_finder as F
+    con.execute("INSERT OR REPLACE INTO venue_facts (venue_id, field, value, layer, release, at) VALUES "
+                "('node/31','name',?,?,?,?)", (name, F.LAYER, was, at))
+    con.commit()
+
+
+def test_the_finder_s_own_rename_is_not_a_rename_on_the_map():
+    """The finder renamed the venue, then a reload took the map's old name for a rename (Tokyo ToGo, listed 2026-12-19,
+    pinned 12-16): the next reload clears it."""
+    con, _, reload = _renamed_world("Velvet Heron", "Shabuto")
+    _pin(con, "Velvet Heron", "Shabuto", "2020-01-01T00:00:00+00:00")
+    reload("Shabuto")
+    assert V.map_gone(con) == [] and _held(con) is None
+    assert con.execute("SELECT name FROM venues WHERE venue_id='node/31'").fetchone()[0] == "Velvet Heron"
+    reload("Blue Marlin")
+    assert V.map_gone(con)[0]["name"] == "Blue Marlin", "a third name on the map is a rename"
+
+
+def test_a_pin_written_after_the_rename_was_listed_does_not_clear_it():
+    con, _, reload = _renamed_world("Shabuto", "Velvet Heron")
+    _pin(con, "Shabuto", "Velvet Heron", "2998-01-01T00:00:00+00:00")
+    reload("Velvet Heron")
+    assert V.map_gone(con)[0]["name"] == "Velvet Heron" and _held(con) == "map_renamed"
+
+
+def _places(con, *names):
+    con.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", (f"places:{T}", json.dumps([[n, *IN(0.5)] for n in names])))
+    con.commit()
+
+
+def test_a_place_the_two_names_share_does_not_make_them_one_business():
+    con, read, _ = _renamed_world("Quillmere Oyster Room", "Quillmere Thai Noodles")
+    _places(con, "Quillmere")
+    for text in ("quillmere thai noodles | formerly quillmere oyster room, now closed" + OFFER,
+                 "quillmere thai noodles | official site" + OFFER):
+        read(text)
+        assert _held(con) == "map_renamed", text
+    con, read, _ = _renamed_world("Chicago Oyster Room", "Chicago Velvet Heron")       # a place of the fixed list
+    read("chicago velvet heron | official site" + OFFER)
+    assert _held(con) == "map_renamed"
+
+
+def test_the_old_name_by_its_own_word_keeps_the_hold():
+    old = "Shabuto Japanese Hot Pot"
+    far = " small plates and seasonal cooking" * 40
+    for text, held in (
+            ("velvet heron | wine bar" + far + " at shabuto:" + OFFER + far, True),          # beside the deal
+            ("velvet heron | wine bar" + far + OFFER + "only at shabuto" + far, True),
+            ("velvet heron | wine bar, the new shabuto" + far + OFFER, True),                # in the opening
+            ("velvet heron | wine bar" + far + OFFER + far + " once shabuto japanese hot pot", True),   # whole, anywhere
+            ("velvet heron | wine bar" + far + OFFER + far + " shabuto salad $9", False)):   # a dish elsewhere
+        con, read, _ = _renamed_world(old, "Velvet Heron")
+        read(text)
+        assert _held(con) == ("map_renamed" if held else None), text[:60]
+
+
+def test_an_old_name_with_no_word_of_its_own_cannot_be_ruled_out():
+    for old in ("Kai Sushi", "The Corner Bar", "Chicago Pizza"):
+        con, read, _ = _renamed_world(old, "Velvet Heron")
+        read("velvet heron | wine bar" + OFFER)
+        assert _held(con) == "map_renamed", old
+
+
+def test_a_new_name_of_only_place_words_never_releases():
+    con, read, _ = _renamed_world("Shabuto", "Quillmere Yards")
+    _places(con, "Quillmere Yards")
+    read("quillmere yards | official site" + OFFER)
+    assert _held(con) == "map_renamed"
+    con, read, _ = _renamed_world("Shabuto", "Quillmere Ramen")
+    _places(con, "Quillmere Yards")
+    read("quillmere ramen | official site" + OFFER)
+    assert _held(con) is None, "a place and what it serves is a name"
+
+
+def test_a_page_that_refused_or_says_it_closed_is_no_confirmation():
+    con, read, _ = _renamed_world("Shabuto", "Velvet Heron")
+    read("velvet heron | wine bar" + OFFER)
+    assert _held(con) is None
+    for outcome in ("refused", "skipped", "failed", "thin"):
+        con.execute("UPDATE page_watch SET outcome=?, checked_at='2998-01-01T00:00:00+00:00'", (outcome,))
+        con.commit()
+        assert _held(con) == "map_renamed", outcome
+    con, read, _ = _renamed_world()
+    read("kestrel terrace | official site" + OFFER + "kestrel rooftop lounge has permanently closed")
+    assert _held(con) == "map_renamed"
 
 
 def test_a_gone_venue_s_deals_stay_held_whatever_its_own_site_says_until_the_map_or_the_owner():

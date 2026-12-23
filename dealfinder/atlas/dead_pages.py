@@ -26,7 +26,6 @@ ATLAS_REPOINT_DEAD=0 turns the refresh step off."""
 from __future__ import annotations
 
 import json
-import os
 from ..switches import switch as _switch
 import re
 from datetime import date, datetime, timezone

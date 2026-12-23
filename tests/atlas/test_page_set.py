@@ -1004,6 +1004,418 @@ def test_review_page_set_cap_carries_pages_over_without_holding_rows():
         lines[-1]
 
 
+def test_a_day_without_hours_never_takes_the_other_days_hours():
+    """(2026-12-23, 10 of 40 rows read) "Mon-Fri 3-6pm, all day Sunday" was answered "Sun 3-6pm": the window had no hours,
+    and our title's were the other days'. The page's "all day" beside those hours is stored; else "hours not listed"."""
+    from dealfinder.atlas import rank as R, window_fixes as F
+    con, week = fresh(), [0, 1, 2, 3, 4]
+    wins = [{"days": week, "start": "15:00", "end": "18:00"}, {"days": [6], "start": None, "end": None}]
+    pages = {"said": ("happy hour monday - friday 3pm - 6pm, all day sunday. queso bacon fries $5", "Mon-Fri 3-6pm; Sun all day"),
+             "night": ("happy hour monday - friday 3pm - 6pm, sunday all night. queso bacon fries $5", "Mon-Fri 3-6pm; Sun, hours not listed"),
+             "other": ("brunch buffet all day sunday. " + "our cocktails are made by hand. " * 9 +
+                       "happy hour monday - friday 3pm - 6pm queso bacon fries $5", "Mon-Fri 3-6pm; Sun, hours not listed"),
+             "silent": ("happy hour monday - friday 3pm - 6pm queso bacon fries $5", "Mon-Fri 3-6pm; Sun, hours not listed")}
+    for did, (page, want) in pages.items():
+        con.execute("DELETE FROM page_snapshot")
+        con.execute("INSERT INTO page_snapshot (url, hash, at, text) VALUES (?, 'h', '2026-03-01', ?)", (URL, page.encode()))
+        add_deal(con, did, "Happy hour bites $4-$8, Mon-Fri 3-6pm, Sun", [("fries", 5)], [*week, 6], "15:00", "18:00", "queso bacon fries $5")
+        P.write_schedule(con, did, {"windows": wins, "quotes": ["queso bacon fries $5"]})
+
+        def says():
+            d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())])[0]
+            W.attach([d], W.load(con, [did]))
+            return R.schedule_text(d)
+        assert says() == want, (did, says())
+        con.execute("UPDATE time_window SET hours_basis='unstated' WHERE deal_id=? AND ord=1", (did,))      # as stored before the rule
+        con.commit()
+        before, log = F._state(con, did), str(TMP / f"hourless-{did}.jsonl")
+        assert F.run(con, "window-hours", "dry-run")["fill"] == (did == "said") and F._state(con, did) == before
+        F.run(con, "window-hours", "apply", log=log)
+        assert says() == want
+        if did == "said":
+            assert F.run(con, "window-hours", "undo", log=log)["undone"] == 1
+        assert F._state(con, did) == before
+        con.execute("UPDATE deals SET status='expired'")
+        con.commit()
+    # a window with neither days nor hours never hides the one that has them
+    add_deal(con, "undated", "Free pool with purchase, Fri & Sat until 7pm", [("pool", 0)], [4, 5], None, "19:00", "queso bacon fries $5")
+    P.write_schedule(con, "undated", {"windows": [{"days": None, "start": None, "end": None}, {"days": [4, 5], "start": None, "end": "19:00"}],
+                                      "quotes": ["queso bacon fries $5"]})
+    d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id='undated'").fetchone())])[0]
+    W.attach([d], W.load(con, ["undated"]))
+    assert len(d["windows"]) == 2
+    view = R.open_at(d, None, datetime.fromisoformat("2026-03-14T16:30:00"))[3]        # a Saturday
+    assert (view["days"], view["end_time"]) == ([4, 5], "19:00"), view
+
+
+def test_a_page_read_without_days_never_makes_a_one_day_deal_run_every_day():
+    """(2026-12-22, 160 served rows) the page read gave no days on a row that stores some, and the answer said "every
+    day". The row's own words decide; without them the answer is "days not listed"."""
+    from dealfinder.atlas import rank as R, window_fixes as F
+    now = datetime.fromisoformat("2026-03-11T13:00:00")            # a Wednesday
+    rows = {"wed": ("$8 cheeseburger on Wednesdays", [2], [2], "Wed, hours not listed"),
+            "not_fri": ("Shot and slice for $8, every day except Friday", [0, 1, 2, 3, 5, 6], [0, 1, 2, 3, 5, 6],
+                        "Sat-Thu, hours not listed"),
+            "both": ("$12 spritz, Mon-Fri 4-8pm and weekends 12-8pm", [0, 1, 2, 3, 4], None, "days and hours not listed"),     # two schedules: not for code
+            "any": ("3 tacos and a pitcher for $25, any night", [1, 6], None, "every day"),
+            "weeknight": ("Weeknight happy hour, $6 drinks", [0, 1, 2, 3, 4], None, "Mon-Fri, hours not listed"),
+            "online": ("10% off when you order online", [0, 1, 2, 3, 4], None, "days and hours not listed"),
+            "from": ("$15 chicken sandwich, starting Monday 11/23", [0], None, "days and hours not listed")}
+    con = fresh()
+
+    def says(did):
+        d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())])[0]
+        W.attach([d], W.load(con, [did]))
+        return d["windows"][0]["days"], R.time_status(d, None, now)["text"]
+
+    for did, (title, days, want, text) in rows.items():
+        add_deal(con, did, title, [("deal", 8)], days, None, None, title)
+        P.write_schedule(con, did, {"windows": [{"days": None, "start": None, "end": None, "all_day": False}],
+                                    "quotes": [title]})
+        got = says(did)
+        assert got[0] == want and text in got[1], (did, got)
+    # the repair: windows stored before the rule, then the undo
+    con.execute("DELETE FROM tags WHERE value='days_unstated'")
+    for did, (title, days, _, _) in rows.items():
+        wins = W.load(con, [did])[did]
+        con.execute("UPDATE deals SET days=? WHERE deal_id=?", (json.dumps(days), did))
+        W._store(con, did, wins)
+    for did in rows:
+        d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())])[0]
+        con.execute("UPDATE time_window SET days=NULL, days_basis='unstated', sig=? WHERE deal_id=?", (W.row_sig(d), did))
+    con.commit()
+
+    def stored():
+        return [[tuple(r) for r in con.execute(f"SELECT * FROM {t} ORDER BY 1, 2, 3")] for t in ("time_window", "deals", "tags")]
+
+    before = stored()
+    assert "every day" not in says("online")[1], "the read side alone never says every day"
+    log = str(TMP / "window_days.log")
+    assert not F.run(con, "window-hours", "dry-run")["decisions"], "every change here is of days"
+    out = F.run(con, "window-days", "apply", log=log)
+    assert out["fill"] == 3 and out["cleared"] == 2, out
+    assert all(says(k)[0] == v[2] and v[3] in says(k)[1] for k, v in rows.items())
+    # a day the words do not bear out is cleared from the row too: an edit, or windows derived again, cannot bring it back
+    con.execute("UPDATE deals SET summary='Order on our site' WHERE deal_id='online'")
+    d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id='online'").fetchone())])[0]
+    assert "days and hours not listed" in R.time_status(d, None, now)["text"]
+    W.write_windows(con, "online")
+    assert says("online") == (None, R.time_status(d, None, now)["text"])
+    con.execute("UPDATE deals SET summary=NULL WHERE deal_id='online'")
+    F.run(con, "window-days", "undo", log=log)
+    assert F.run(con, "window-days", "dry-run")["fill"] == 3 and stored() == before
+
+
+def test_days_the_page_reading_does_not_find_are_not_cleared():
+    """(2026-12-23) "Not found" was taken for "the page does not say": five rows whose own words name their days, and whose
+    page says them in a heading further up, in Spanish, before an address or after the quote, lost them. Cleared are days
+    the page speaks against, or that no words of ours name."""
+    con, real = fresh(), P.stored_text
+    menu = "take-out menu. seasonal cocktails and sides. " * 9
+    cases = (   # title, days, page (the quote between | |), the row's days after
+        ("$45 pitchers on Wednesdays", [2], "tequila tuesdays 50% off all tequila pitcher mié |miércoles $45 pitchers all day| thirsty thursdays", [2]),
+        ("Tuesdays: $2 tacos and $2 tequila shots", [1], "weekly specials tuesdays hookahs and margaritas get 1 hookah + 1 margarita for $20 |$2 tacos + $2 tequilla shots| get 2 snowcrabs", [1]),
+        ("Tuesdays: 2 snow crab clusters for $15", [1], "weekly specials tuesdays hookahs and margaritas for $20 $2 tacos + $2 tequilla shots |get 2 snowcrabs clusters $15| get hookah", [1]),
+        ("Lunch boxes $11, weekdays", [0, 1, 2, 3, 4], "monday - friday 11 am to 3 pm (lunch) saturday and sunday 12pm-5pm (lunch) henry st vegetarian lunch box |served with rice, salad, and naan $11|", [0, 1, 2, 3, 4]),
+        ("Half-price slices, Mon-Fri", [0, 1, 2, 3, 4], "hphr 30 nov |daily happy hour half-price slices.| the best deal on the trading floor. 3:00 pm - 6:00 pm mon-fri $ wine", [0, 1, 2, 3, 4]),
+        ("$25 bottomless mimosas, listed under brunch specials", [5, 6], "brunch specials $60 carafe |$25 bottomless mimosas| $10 bloody mary", [5, 6]),
+        ("Bottomless brunch $25 per person", [5, 6], "|bottomless boozie brunch $25.00/pp weekend wake up| aegean dream", [5, 6]),
+        ("Sunday Supper family meals $13", [6], "bring home |a sunday supper any day of the week, $13| for the family", None),
+        ("$26 any two pizzas", [1, 2], menu + "|any two pizzas $26| party rooms", None))
+    try:
+        for i, (title, days, page, want) in enumerate(cases):
+            before, quote, after = page.split("|")
+            add_deal(con, f"n{i}", title, [("deal", 8)], days, None, None, quote)
+            P.stored_text = lambda c, u, _t=before + quote + after: (_t, None)
+            d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (f"n{i}",)).fetchone())])[0]
+            W.put(con, d, [W.window(None, None, None) | {"deal_id": f"n{i}", "ord": 0, "source": "text", "source_text": W.PAGE_SET_MARK + " x"}])
+            got = con.execute("SELECT days FROM deals WHERE deal_id=?", (f"n{i}",)).fetchone()[0]
+            assert (json.loads(got) if got else None) == want, (title, got)
+    finally:
+        P.stored_text = real
+
+
+def test_code_fills_or_clears_hours_only_where_nothing_else_could_own_them():
+    """(2026-12-23, three blind reads) "$25 steak frites on Mondays, 4:30-6pm": 4:30-6 was the happy hour's, and our title
+    confirmed itself. One offer, one day set, one range in the quote; else the row keeps its hours, "not listed"."""
+    con, a, b = fresh(), "16:30", "18:00"
+    cases = (("Mondays 4:30-6pm: $25 steak frites", "mondays 4:30 pm - 6 pm $25 steak frites", a, a),
+             ("Steak frites, Mondays 4:30-6pm", "steak frites $25", a, None),                    # our title alone
+             ("Steak frites", "steak frites $25 mondays 5 pm - 9 pm", None, None),               # the page says otherwise
+             ("Steak frites", "steak frites $25", a, None),                                      # the page is silent
+             # another offer, another price, an event, a second range or time, other days: whose hours?
+             ("Half off wine and wings, 4:30-6pm", "monday 1/2 off all bottled wine + 1/2 off wings happy hour specials 4:30pm-6pm", a, None),
+             ("$20 burger & a beer 4:30-6pm", "monday $20 burger & a beer happy hour specials 4:30pm-6pm", a, None),
+             ("$2 off whiskey", "$2 off all whiskey all night long, plus happy hour from 4:30-6pm with $2 off beer", a, None),
+             ("Brunch with free sparkling", "free every monday, live jazz 4:30-6pm, then brunch after, with sparkling on any entree", a, None),
+             ("$4 thirsty mondays 4:30-6pm", "4:30 pm $4 thirsty mondays 6:00 pm", a, None),
+             ("$35 pizza & bottle", "food special monday monday - friday (4:30pm - 6pm) $35 pizza & bottle", a, None),
+             ("$1 off whiskey", "monday $1 off all whiskey. free pool 4:30pm - 6pm.", a, None),
+             ("Half off all wine", "half off all wine", a, None))                                # the page has them behind the quote
+    for i, (title, quote, row, window) in enumerate(cases):
+        add_deal(con, f"u{i}", title, [("x", 25)], [0], a, b, quote)
+        P.write_schedule(con, f"u{i}", {"windows": [{"days": [0], "start": None, "end": None, "all_day": False}], "quotes": [quote]})
+        got = [con.execute(f"SELECT start_time FROM {t} WHERE deal_id=?", (f"u{i}",)).fetchone()[0] for t in ("deals", "time_window")]
+        assert got == [row, window], (title, quote, got)
+    # "2-4-1" is no time
+    add_deal(con, "bogo", "2-4-1 burgers", [("x", 10)], [0], "14:00", "16:00", "2-4-1 burgers mondays $10")
+    assert W._lone(con, dict(con.execute("SELECT * FROM deals WHERE deal_id='bogo'").fetchone())) == ({0}, None)
+
+
+def test_one_schedule_value():
+    """(2026-12-22) days are weekdays, times HH:MM; every day, some days and not stated are three things."""
+    assert [W.window(d, None, None)["days_basis"] for d in ([2], range(7), None, [])] == \
+        ["stated", "daily", "unstated", "unstated"]
+    assert [W.window(None, a, b)["crosses_midnight"] for a, b in (("16:00", "18:00"), ("22:00", "02:00"), ("22:00", "00:00"))] \
+        == [0, 1, 0]
+    for bad in (([7], None, None), (["mon"], None, None), ([1, 1], None, None), ([1], "4pm", None), (None, None, "25:00")):
+        try:
+            W.window(*bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
+def test_the_row_and_its_windows_agree_after_every_write():
+    con = fresh()
+    add_deal(con, "said", "Monday happy hour: $5 burger, 3-6pm", [("burger", 5)], [0], "15:00", "18:00", "$5 burger")
+    add_deal(con, "other", "Half-price wings", [("wings", 5)], [1], "10:00", "15:00", "half-price wings")
+    add_deal(con, "moved", "$6 tacos", [("tacos", 6)], [0, 1], None, None, "$6 tacos")
+
+    def get(did):
+        d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())])[0]
+        w = W.load(con, [did])[did]
+        assert w[0]["sig"] == W.row_sig(d), did
+        return d["days"], d["start_time"], [(x["days"], x["start_time"]) for x in w]
+
+    def read(did, days, st=None, en=None):
+        P.write_schedule(con, did, {"windows": [{"days": days, "start": st, "end": en, "all_day": False}], "quotes": ["q"]})
+        return get(did)
+    # the page read states no hours: the row's stay, not listed
+    assert read("said", [0]) == ("[0]", "15:00", [([0], None)])
+    assert read("other", [1]) == ("[1]", "10:00", [([1], None)])
+    # the page read moved the days: the row's too
+    assert read("moved", [3]) == ("[3]", None, [([3], None)])
+    # a change of words keeps the page's windows; a change of days makes them again
+    W.set_row(con, "moved", {"summary": "Dine in only."})
+    assert W.load(con, ["moved"])["moved"][0]["source_text"].startswith(W.PAGE_SET_MARK) and get("moved")[2] == [([3], None)]
+    W.set_row(con, "moved", {"days": [4, 5]})
+    assert get("moved") == ("[4, 5]", None, [([4, 5], None)])
+    for bad in ({"days": [9]}, {"start_time": "4pm"}):
+        try:
+            W.set_row(con, "moved", bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
+def test_the_words_that_fill_a_window():
+    """(review of #416) the summary counts on a row without days; "daily specials" is a name; the page itself must say
+    every day; several windows get each their own hours."""
+    con = fresh()
+
+    def filled(title, summary=None, days=None, st=None, en=None, wins=((None, None),), quote="q"):
+        did = f"r{con.execute('SELECT count(*) FROM deals').fetchone()[0]}"
+        add_deal(con, did, title, [("x", 5)], days, st, en, quote)
+        con.execute("UPDATE deals SET summary=? WHERE deal_id=?", (summary, did))
+        P.write_schedule(con, did, {"windows": [{"days": w[0], "start": None, "end": None, "all_day": False} for w in wins],
+                                    "quotes": [quote]})
+        return [(w["days"], w["days_basis"], w["start_time"], w["end_time"]) for w in W.load(con, [did])[did]]
+    every = [(None, "daily", None, None)]
+    no = [(None, "unstated", None, None)]
+    assert filled("2 cheese pizzas for $34.95", "Any day: two pizzas.", quote="double deal any time any day") == every
+    assert filled("$25 prix-fixe lunch", "Served daily.", quote="ope n - 4 pm d a i ly $ 25") == every
+    # with the page stored: the whole quote counts, and the line above it, not the lines below
+    page = "Burgers. Double duo deal any time any day (dine-in, pick-up) 2 cheese pizzas. Lunch $20. Open daily."
+    con.execute("INSERT INTO page_snapshot (url, hash, at, text) VALUES (?, 'h', '2026-03-01', ?)", (URL, page.encode()))
+    assert filled("2 pizzas", "Any day.", quote="double duo deal any time any day (dine-in, pick-up) 2 cheese pizzas") == every
+    con.execute("UPDATE page_snapshot SET text=?", (b"Burgers. Lunch $20 until the kitchen closes. Open daily.",))
+    assert filled("$20 lunch", "Every day.", quote="lunch $20 until the kitchen closes") == no
+    con.execute("DELETE FROM page_snapshot")
+    assert filled("Half-price pizzas on daily food and drink specials", quote="our daily food and drink specials") == no
+    assert filled("$1 off beer", "Every day.", quote="monday tuesday wednesday thursday friday saturday sunday $1 off beer") == no
+    assert filled("$1 off beer", "Every day.", quote="$1 off beer, sunday - saturday") == every
+    assert filled("15% off daily specials", quote="15% off daily specials") == no
+    assert filled("$20 lunch specials daily", quote="our lunch specials | $20") == no, "the page does not say daily"
+    two = (None, [0, 1, 2, 3, 4], "17:00", "21:00", (([0, 1, 2, 3],), ([4],)))
+    for title in ("$6 beers, Mon-Thu 5-9pm, Fri 5-8pm", "$6 beers, Mon-Thu 5-9pm, Fri all day"):
+        assert filled(title, *two, "$6 beers mon-thu 5-9pm, fri 5-8pm") == [([0, 1, 2, 3], "stated", None, None), ([4], "stated", None, None)], "two ranges"
+
+
+def test_the_page_outranks_our_own_title():
+    """(2026-12-22, two dinners) the page said "every day except saturday"; the model once read Friday, title_of wrote
+    ", Fri" behind the title, and the repair took that title for proof."""
+    con = fresh()
+
+    def days(page, quote, title, stored, summary=None):
+        did = f"p{con.execute('SELECT count(*) FROM deals').fetchone()[0]}"
+        add_deal(con, did, title, [("dinner", 30)], stored, None, None, quote)
+        con.execute("UPDATE deals SET summary=? WHERE deal_id=?", (summary, did))
+        con.execute("DELETE FROM page_snapshot")
+        con.execute("INSERT INTO page_snapshot (url, hash, at, text) VALUES (?, 'h', '2026-03-01', ?)", (URL, page.encode()))
+        P.write_schedule(con, did, {"windows": [{"days": None, "start": None, "end": None, "all_day": False}],
+                                    "quotes": [quote]})
+        w = W.load(con, [did])[did][0]
+        return None if w["days_basis"] == "unstated" else w["days"] or list(range(7))
+    q = "three-tier dinner tower with a drink $30"
+    assert days(f"A dinner for you! Everyday except Saturdays. {q}", q, "$30 dinner tower, Fri", [4]) is None, "above the quote: not for code"
+    assert days(f"Tower available every day but Monday! {q}", q, "$30 dinner tower, daily", None) is None
+    assert days(f"Closed Mondays. Served daily: {q}", q, "$30 dinner tower, daily", None) is None
+    assert days("Slices 4-7pm daily $5", "slices 4-7pm daily $5", "Slices $5, Mon-Fri", [0, 1, 2, 3, 4]) is None
+    assert days(f"Happy hour daily. {q}", q, "$30 dinner tower, Fri", [4]) is None, "the two disagree"
+    assert days(f"Friday night only: {q}", q, "$30 dinner tower, Fri", [4]) is None
+    assert days("friday " + q, "friday " + q, "$30 dinner tower, Fri", [4]) == [4]
+    assert days(q, q, "$30 dinner tower, Fri", [4]) is None, "only our title names one"
+    assert days(f"Taco Tuesday $2 tacos. {q}", q, "$30 dinner tower, Fri", [4]) is None, "a neighbour's day"
+    # days beside the quote are the offer's only when their own words name it; when that is unclear, none
+    pie = "pizza and a pitcher $10"
+    assert days(f"Happy hour every day except Sunday. {pie}", pie, "$10 pizza and pitcher, Fri", [4]) is None
+    assert days(f"Happy hour every day except Sunday. {pie}", pie, "$10 pizza and pitcher, daily", None) is None
+    assert days(f"Happy hour every day except Sunday. Friday {pie}", f"friday {pie}", "$10 pizza and pitcher, Fri", [4]) == [4]
+    assert days(f"Happy hour every day except Sunday. Friday: {pie}", pie, "$10 pizza and pitcher, Fri", [4]) is None, "its heading"
+    assert days(f"Burger Mondays. Full metal Friday {pie}", pie, "$10 pizza and pitcher, Fri", [4]) is None
+    off = "10% off for seniors with valid id"
+    assert days(f"Sunday brunch: soul food favorites. No live music on Sundays. {off}", off, "10% off Sunday brunch for seniors", [6]) is None
+    buffet = "college student discount 10% off monday - friday"         # the days open the lunch line
+    assert days(f"Senior discount 10% off {buffet} | lunch 11:00 am - 3:30 pm adult - $13.99", buffet,
+                "10% off buffet for college students, Monday to Friday", [0, 1, 2, 3, 4]) is None
+    assert days(f"{buffet} | 11:00 am - 3:30 pm", buffet, "10% off for students, Mon-Fri", [0, 1, 2, 3, 4]) == [0, 1, 2, 3, 4]
+    for word, stored in (("wedneday special", [2]), ("wings wensday", [2]), ("thurday night", [3])):
+        assert days(f"Happy hour Wed-Fri 4-6pm! {word}: {pie}", f"{word}: {pie}", f"{word}: $10 pizza", stored) == stored, word
+    assert days(f"Our holiday and birthday parties. {pie}", pie, "$10 pizza and pitcher, Fri", [4]) is None, "no misspelt days"
+    assert days(f"Closed daily at 10pm. {pie}", pie, "$10 pizza and pitcher, Fri", [4]) is None
+    two = "monday to friday: 4 pm - 8 pm weekends: 12 pm - 8 pm spritz $12"
+    assert days(two, two, "$12 spritz, Mon-Fri", [0, 1, 2, 3, 4]) is None, "one of the two it states"
+    game = "weekdays aren't so bad with baseball across the street! try our $18 beer + shot"
+    assert days(game, game, "$18 beer + shot", [0, 1, 2, 3, 4],
+                "A combo for $18, mentioned on weekdays; the excerpt does not clearly limit it to weekdays.") is None
+    assert days(f"{q}, available every evening", f"{q}, available every evening", "$30 dinner tower", None, "Every evening.") == list(range(7))
+    half = "saturday bottomless brunch $35"
+    assert days(f"{half}. sunday bottomless brunch $35", half, "$35 bottomless brunch, Sat-Sun", [5, 6]) is None, "a part of them"
+
+
+def test_every_day_but_one():
+    for t, want in (("$5 pints daily except Saturday", [0, 1, 2, 3, 4, 6]), ("$5 pints every day but Monday", [1, 2, 3, 4, 5, 6]),
+                    ("$5 pints daily. Closed Mondays", [1, 2, 3, 4, 5, 6]), ("Everyday except Saturdays: $30 dinner", [0, 1, 2, 3, 4, 6]),
+                    ("Happy hour daily 3-6pm, closed Monday", [1, 2, 3, 4, 5, 6]), ("Any night but Friday, 3 tacos $5", [0, 1, 2, 3, 5, 6]),
+                    ("$5 pints every evening but Sunday", [0, 1, 2, 3, 4, 5]),
+                    ("$5 pints daily, not valid Friday or Saturday", [0, 1, 2, 3, 6]),
+                    ("50% off every day (not good on Fridays)", [0, 1, 2, 3, 5, 6]),
+                    ("Happy hour 4-6pm daily (except Fri & Sat)", [0, 1, 2, 3, 6])):
+        assert discover.days_from_text(t) == want == W.own_days({"title": t, "days": None}), (t, W.own_days({"title": t}))
+        assert all(w["days"] in ((), None, tuple(want)) for w in W.text_windows(t)), (t, W.text_windows(t))
+
+
+def test_a_day_an_offer_leaves_out():
+    """days_from_text read "not valid Fridays" as Friday: eight live rows ran only on the day they leave out."""
+    from dealfinder.atlas import window_fixes as F
+    for t, want in (("2 pizzas $30, not valid for Fridays", [0, 1, 2, 3, 5, 6]), ("Lunch $11, not available Friday to Sunday", [0, 1, 2, 3]),
+                    ("Mon-Fri oysters $2 *not available Thursday, December 24th", [0, 1, 2, 3, 4]),
+                    ("$6 beer Sun-Fri (not available holiday weekends)", [0, 1, 2, 3, 4, 6]), ("Sun-dried tomato wrap $5", None),
+                    ("$5 pints Mon-Fri, not valid on Friday the 25th", [0, 1, 2, 3, 4])):
+        assert discover.days_from_text(t) == want, (t, discover.days_from_text(t))
+    assert W.own_days({"title": "Oysters $2 every day, not available Thursday, December 24th", "days": None}) == list(range(7))
+    con = fresh()
+    add_deal(con, "left", "2 pizzas $30; not valid Fridays", [("pizza", 30)], [4], None, None, "2 pizzas not valid for fridays $30")
+    add_deal(con, "right", "Free beer on Mondays", [("beer", 0)], [0], None, None, "free beer on mondays. open every day but monday")
+    # days of their own ("all day Monday", "except Tuesdays 3-9pm") or already the days it does run: not a day left out
+    for i, (days, q) in enumerate((([1, 2, 3, 4, 5, 6], "happy hour 4-6pm, all day monday"), ([0, 1, 2, 3, 4], "free wine, not valid on weekends"),
+                                   ([1], "happy hour daily 3-6pm except tuesdays, 3-9pm"),
+                                   ([4], "wings $9, not valid on friday the 25th"),
+                                   ([0, 1, 2, 3, 4], "breakfast $8, monday-friday. sorry, not available on weekday holidays"))):
+        add_deal(con, f"kept{i}", q, [("wine", 5)], days, None, None, q)
+    con.commit()
+    assert [r["deal_id"] for r in F.plan(con, "window-days") if r.get("rule") == "left_out"] == ["left"]
+    F.run(con, "window-days", "apply", log=str(TMP / "left.log"))
+    get = lambda: dict(con.execute("SELECT deal_id, days FROM deals WHERE deal_id NOT LIKE 'kept%'").fetchall())
+    assert get() == {"left": "[0, 1, 2, 3, 5, 6]", "right": "[0]"}
+    F.run(con, "window-days", "undo", log=str(TMP / "left.log"))
+    assert get()["left"] == "[4]"
+
+
+def test_days_the_summary_and_the_page_both_state():
+    """A row on fewer days than its own summary and its page give it gets those; a row whose days nothing states loses them."""
+    from dealfinder.atlas import page_set, window_fixes as F
+    con, pages, want = fresh(), {}, {}
+    def row(did, title, summary, days, page, quote, new, hours=("11:00", "15:00")):
+        add_deal(con, did, title, [("dish", 9)], days, *hours, quote, url=f"https://lantern.test/{did}")
+        con.execute("UPDATE deals SET summary=? WHERE deal_id=?", (summary, did))
+        W.write_windows(con, did)
+        pages[f"https://lantern.test/{did}"] = page
+        if new != days:
+            want[did] = new
+    row("sat", "Weekday lunch specials", "Lunch served daily Monday through Saturday, 11am-3pm", [0, 1, 2, 3, 4],
+        "our menu. lunch specials daily, monday to saturday, 11 am to 3 pm. pizza 2 slices $9", "lunch specials daily, monday to saturday, 11 am to 3 pm. pizza 2 slices $9", [0, 1, 2, 3, 4, 5])
+    row("fri", "Bar hour", "Bar hour runs daily Sunday to Friday", [0, 1, 2, 3, 4, 6], "bar hour daily sunday - friday 3-6", "bar hour daily sunday - friday 3-6", [0, 1, 2, 3, 4, 6])
+    row("night", "Wednesday martinis $5", "Wednesday nightly special of $5 martinis", [2], "nightly specials! $5 martinis", "nightly specials! $5 martinis", [2])
+    row("named", "Sunday mimosas $5", "Sunday weekend special of $5 mimosas", [6], "weekend specials! $5 mimosas", "weekend specials! $5 mimosas", [6])
+    row("mid", "Midweek dinners $25", "Midweek dinners at $25", [2], "midweek $25 dinner", "midweek $25 dinner", [2])
+    row("shut", "Oysters $15", "Oysters every day 5-7pm", [0, 2, 3, 4, 5, 6], "everyday oysters $15. closed tuesdays", "everyday oysters $15", [0, 2, 3, 4, 5, 6])
+    row("page", "Tacos $4", "Tacos every day", [1], "tuesday tacos $4", "tuesday tacos $4", [1])
+    row("split", "Wings and pitchers", "Wings and pitchers every day", [0], "wings and pitchers every day", "wings and pitchers every day", [0])
+    row("rest", "Wings and pitchers, late", "Late wings", [1, 2, 3, 4, 5, 6], "", "late wings and pitchers", [1, 2, 3, 4, 5, 6])
+    none = (None, None)
+    row("made", "Tomato hero $5", "A hero at $5", [6], "sun-dried tomato hero $5", "sun-dried tomato hero $5", None, none)
+    row("near", "Buckets $15", "Buckets at $15", [6], "sat & sun only: buckets $15", "buckets $15", [6], none)
+    row("brunch", "Two dips $20", "Two dips for $20", [6], "brunch menu. two dips $20", "two dips $20", [6], none)
+    row("title", "Brunch prix fixe $25", "Brunch at $25", [5], "b runch prix fixe $25", "prix fixe $25", [5], none)
+    con.commit()
+    old, page_set.stored_text = page_set.stored_text, lambda c, u: (pages.get(u), None)
+    try:
+        got = {r["deal_id"]: r["patch"]["days"] for r in F.plan(con, "window-days")}
+        assert got == want, got
+        F.run(con, "window-days", "apply", log=str(TMP / "sum.log"))
+        assert not F.plan(con, "window-days")
+        assert con.execute("SELECT days_basis FROM time_window WHERE deal_id='made'").fetchone()[0] == "unstated"
+        assert con.execute("SELECT days FROM time_window WHERE deal_id='sat'").fetchall()[0][0] == "[0, 1, 2, 3, 4, 5]"
+        F.run(con, "window-days", "undo", log=str(TMP / "sum.log"))
+        assert {r["deal_id"]: r["patch"]["days"] for r in F.plan(con, "window-days")} == want
+    finally:
+        page_set.stored_text = old
+
+
+def test_the_row_takes_the_page_days_its_window_takes():
+    con = fresh()
+    add_deal(con, "x", "Lunch combo $9, daily 11am-4pm", [("combo", 9)], None, "11:00", "16:00", "lunch combo $9 every day except wednesday")
+    d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals").fetchone())])[0]
+    W.put(con, d, [W.window(None, "11:00", "16:00") | {"deal_id": "x", "ord": 0, "source": "text", "source_text": W.PAGE_SET_MARK + " lunch combo"}])
+    days = [0, 1, 3, 4, 5, 6]
+    assert json.loads(con.execute("SELECT days FROM deals").fetchone()[0] or "null") == days == json.loads(con.execute("SELECT days FROM time_window").fetchone()[0])
+
+
+def test_page_days_against_a_name_and_a_closed_day():
+    """"Sunday Supper" is a name when the page says any day; days the page adds are those the place opens."""
+    for title, days, quote, hours, want in (
+            ("Sunday Supper family meals $13", [6], "bring home a sunday supper any day of the week, $13", None, None),
+            ("Ladies drink free every night", [1, 2, 3, 4, 5, 6], "ladies drink free every night", "Mo off; Tu-Su 16:00-23:00", [1, 2, 3, 4, 5, 6])):
+        con = fresh()
+        add_deal(con, "x", title, [("meal", 13)], days, None, None, quote)
+        con.execute("UPDATE venues SET opening_hours=?", (hours,))
+        d = W._with_tags(con, [dict(con.execute("SELECT * FROM deals").fetchone())])[0]
+        W.put(con, d, [W.window(None, None, None) | {"deal_id": "x", "ord": 0, "source": "text", "source_text": W.PAGE_SET_MARK + " x"}])
+        got = [json.loads(con.execute(f"SELECT days FROM {t}").fetchone()[0] or "null") for t in ("deals", "time_window")]
+        assert got == [want, want], (title, got)
+
+
+def test_no_writer_leaves_old_windows_beside_a_new_schedule():
+    """The store drops a row's windows when anything changes its days or hours; only store.py adds deals,
+    only windows.py writes time_window."""
+    import re
+    con = fresh()
+    add_deal(con, "x", "$6 tacos", [("tacos", 6)], [0, 1], None, None, "$6 tacos")
+    W.write_windows(con, "x")
+    con.execute("UPDATE deals SET title='$6 street tacos', days='[0, 1]' WHERE deal_id='x'")
+    assert W.load(con, ["x"])
+    con.execute("""update deals
+                   set days='[4]' where deal_id='x'""")
+    assert not W.load(con, ["x"])
+    for f in sorted((ROOT / "dealfinder").rglob("*.py")):
+        t = re.sub(r"[\"'\s]+", " ", f.read_text())
+        assert f.name == "store.py" or not re.search(r"\b(?:insert (?:or \w+ )?|replace )into deals\b", t, re.I), f.name
+        assert f.name in ("windows.py", "store.py") or not re.search(
+            r"\b(?:(?:insert (?:or \w+ )?|replace )into time_window|update time_window set|delete from time_window)", t, re.I), f.name
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

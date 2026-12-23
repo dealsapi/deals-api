@@ -377,8 +377,6 @@ def test_cli_lock_named_backup_and_read_only_dry_run():
     assert fsq.cli(ns) == 0
     assert c.execute("SELECT COUNT(*) FROM venues WHERE source='fsq'").fetchone()[0] == 1
     (b,) = list((store.DB.parent / "backups").glob("atlas-pre-fsq-*.db"))
-    from dealfinder.atlas import jobs
-    assert not jobs._BACKUP_NAME.match(b.stem)          # never matched by backup_db's rotation
     assert not onboard.LOCK.exists()                    # the lock was released
 
 

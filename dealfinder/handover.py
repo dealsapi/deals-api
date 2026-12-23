@@ -15,7 +15,9 @@ answers. It starts this process with two inherited sockets and a pipe on stdin:
                      End of file means the supervisor is gone: drain briefly and exit, launchd starts both again
 
 GET /healthz on the private socket only (on the public one it is an ordinary unknown path) returns the state: warm-up
-(off / warming / ready / failed, cells done of total), accepting, draining, open connections.
+(off / warming / ready / failed, cells done of total), accepting, draining, open connections, and waiting_s: how long
+the longest-waiting ask has gone with nothing on its path answered 200 meanwhile (near 0 on a busy server, growing on a stuck
+one). It comes from the event loop and is not held to the connection limit, so a full server still says how it is.
 """
 from __future__ import annotations
 
@@ -56,6 +58,8 @@ def run(app, opts: dict) -> None:
         from . import here
         here._KEY = str(first["here_secret"]).encode()
     state = {"accepting": False, "draining": False}
+    limit = opts.pop("limit_concurrency", None)      # kept by outer() below: uvicorn's own would refuse /healthz too
+    waiting: dict[object, list] = {}                 # asks read in full and not answered yet: [path, waiting since]
 
     class Server(uvicorn.Server):
         async def startup(self, sockets=None):
@@ -112,18 +116,46 @@ def run(app, opts: dict) -> None:
         if scope["type"] != "http":
             return await app(scope, receive, send)
         if scope.get("path") == "/healthz" and (scope.get("server") or ("", 0))[1] == private_port:
+            now = time.monotonic()
             body = json.dumps({"pid": os.getpid(), "warm": _warm_state(), **state,
+                               "waiting_s": round(now - min((w[1] for w in waiting.values()), default=now), 1),
                                "connections": len(server.server_state.connections)}).encode()
             await send({"type": "http.response.start", "status": 200, "headers": [
                 (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
                 (b"connection", b"close")]})
             return await send({"type": "http.response.body", "body": body})
 
+        if limit and max(len(server.server_state.connections), len(server.server_state.tasks)) >= limit:
+            await send({"type": "http.response.start", "status": 503, "headers": [
+                (b"content-type", b"text/plain; charset=utf-8"), (b"content-length", b"19"), (b"connection", b"close")]})
+            return await send({"type": "http.response.body", "body": b"Service Unavailable"})
+        ask, path, answered = object(), scope.get("path"), False
+
+        async def reading():
+            msg = await receive()
+            # a caller who never finishes sending is not an ask that waits
+            if msg["type"] == "http.request" and not msg.get("more_body") and not answered:
+                waiting.setdefault(ask, [path, time.monotonic()])
+            return msg
+
         async def closing(msg):
-            if state["draining"] and msg["type"] == "http.response.start":
-                msg = {**msg, "headers": [*(msg.get("headers") or []), (b"connection", b"close")]}
+            nonlocal answered
+            if msg["type"] == "http.response.start":
+                answered = True
+                waiting.pop(ask, None)
+                if msg["status"] == 200:
+                    for w in waiting.values():
+                        if w[0] == path:
+                            w[1] = time.monotonic()
+                if state["draining"]:
+                    msg = {**msg, "headers": [*(msg.get("headers") or []), (b"connection", b"close")]}
             await send(msg)
-        await app(scope, receive, closing)
+        if scope.get("method") in ("GET", "HEAD"):
+            waiting[ask] = [path, time.monotonic()]
+        try:
+            await app(scope, reading, closing)
+        finally:
+            waiting.pop(ask, None)
 
     server = Server(uvicorn.Config(outer, timeout_graceful_shutdown=15, **opts))
     server.run(sockets=[private])

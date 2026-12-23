@@ -46,7 +46,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -219,11 +218,8 @@ def chain_name(key: str) -> str:
 # ------------------------------------------------------------------------------------------------------- pull
 def _token() -> str:
     """The pull token from the login Keychain (never printed or logged)."""
-    r = subprocess.run(["security", "find-generic-password", "-a", KEYCHAIN[0], "-s", KEYCHAIN[1], "-w"],
-                       capture_output=True, text=True)
-    if r.returncode != 0 or not r.stdout.strip():
-        raise RuntimeError(f"no {KEYCHAIN[1]} in the Keychain (account {KEYCHAIN[0]})")
-    return r.stdout.strip()
+    from .. import keychain
+    return keychain.read(KEYCHAIN[1], KEYCHAIN[0])
 
 
 def _http(method: str, url: str, headers: dict) -> tuple[int, bytes]:

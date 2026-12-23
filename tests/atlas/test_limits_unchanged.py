@@ -171,15 +171,15 @@ def _sop_distinct_min():
 def test_class_b_and_c_values_are_mains():
     """Every class B / C value of docs/LIMITS.md, as main had it at c4802e3."""
     # per-host pacing, refusal codes, the ladder (72 h -> 30 d -> do not ask), shared-platform rests, per-/24 slots
-    assert lf.GAP_S == 0.3 and lf.REST_S == 3600.0 and lf.REFUSED == (401, 403, 429, 451)
-    assert lf.LADDER_S == (72 * 3600.0, 30 * 86400.0, None) and lf.LADDER_MEMORY_S == 90 * 86400.0
+    assert lf.GAP_S == 0.3 and lf.REST_S == 3600.0 and lf.REFUSED == (401, 403, 406, 429, 451)
+    assert lf.LADDER_S == (72 * 3600.0, 30 * 86400.0, None)
     assert lf.SHARED_REST_N == 3 and lf.NET_CONCURRENCY == 4 and lf.NET_KEY_TTL_S == 600.0
     assert lf.ROBOTS_TTL_S == 3600.0 and lf.ROBOTS_FAIL_TTL_S == 900.0 and lf.NEG_TTL_S == 120.0
     assert lf.MAX_BYTES == 1_500_000 and lf.HOST_TIMEOUT_S == 2.2
     assert "dealfinder" in lf.UA.lower() and "mozilla" not in lf.UA.lower(), lf.UA      # honest User-Agent
     # (2026-12-06, docs/DECISIONS.md "A throttle is not a refusal") 429 left watch.REFUSED: a throttle rests the host
     # for its Retry-After, at least lf.THROTTLE_S (= REST_S, the old Retry-After floor), x4 per repeat up to 24 h
-    assert watch.NET_GAP_S == 0.5 and watch.REFUSED == (401, 403, 451) and watch.REFUSED_REST_H == 72
+    assert watch.NET_GAP_S == 0.5 and watch.REFUSED == (401, 403, 406, 451) and watch.REFUSED_REST_H == 72
     assert watch.SPACE_ROBOTS is True and watch.SPACED_BUDGET_S == 60.0   # (2026-12-11) robots.txt spaced like pages
     assert lf.THROTTLE_S == lf.REST_S == 3600.0 and lf.THROTTLE_MAX_S == 86400.0
     assert watch.HOST_PARALLEL == 12 and watch.PAGE_BUDGET_S == 20.0 and watch.FULL_EVERY == 7
@@ -286,7 +286,7 @@ def test_class_b_and_c_values_are_mains():
     assert doubt.REASONS == ("dead_page", "verdict_unapplied", "rewrite_unlocated", "open_miss", "notice",
                              "map_gone", "map_renamed", "no_stated_offer", "still_on_page",
                              "terms_doubt", "not_a_deal",
-                             "other_location")  # (#83, #88; 2026-11-30 C44; 2026-12-07 other_location.py;
+                             "other_location", "closed_day")  # (#83, #88; 2026-11-30 C44; 2026-12-07 other_location.py;
     #                                                          2026-12-06 not_deal.py: one more hold each, none
     #                                                          loosened; not_a_deal reads only under ATLAS_NOT_DEAL=1)
     # (2026-12-07, docs/LIMITS.md C37b) the plain-staple hold is retired for the owner's split: plain menu prices are

@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Rebuild dealsapi.dev (developer docs + the NYC happy-hour pages and the /nyc map's data) from today's store and deploy it to the Cloudflare
+# Rebuild dealsapi.dev (developer docs + the NYC and city food-deal pages and the /nyc map's data) from today's store and deploy it to the Cloudflare
 # Worker `dealsapi-site` (site/wrangler.jsonc). Meant to run after the morning job, once the public API answers again
 # (the build reads the live /tools.json, /openapi.json and one example ask):
 #
@@ -18,19 +18,21 @@
 #   SITE_INDEXNOW=0         after the deploy, do not ping IndexNow (default: ping the changed URLs)
 set -eu
 REPO="${SITE_DEPLOY_REPO:-${0:A:h:h}}"
+HERE="${0:A:h}"
 # the real folder: ops/ship.sh runs this in a worktree whose data/ entries are links into production's, and `find` and
 # `du` on a link see nothing. The site state (bot-site.seo.json) and the lock sit beside the real folder, so both share them
 OUT="$REPO/data/bot-site"; OUT="${OUT:A}"
-LOCK="${OUT:h}/site-deploy.lock"
+LOCK="${OUT:h}/site-build.lock"        # not site-deploy.lock: before 2026-12-22 that was a folder
 MIN="${SITE_MIN_NYC_PAGES:-20}"
 MIN_CITY="${SITE_MIN_CITY_PAGES:-100}"
 log(){ print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) site-deploy: $*"; }
 
 cd "$REPO"
-if ! mkdir "$LOCK" 2>/dev/null; then
-  log "another run holds $LOCK; skipping"; exit "${SITE_DEPLOY_BUSY_EXIT:-0}"
-fi
-trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT INT TERM
+# held by this process until it ends, however it ends: nothing to clean up and nothing left behind by a crash. The file
+# itself stays; never open it again below, since closing it would let go of the lock
+zmodload zsh/system
+: >> "$LOCK"
+zsystem flock -t 0 "$LOCK" || { log "another run holds $LOCK; skipping"; exit "${SITE_DEPLOY_BUSY_EXIT:-0}"; }
 
 log "build start ($(git log --oneline -1 | cut -c1-60))"
 .venv/bin/python -m dealfinder.geopages build --out "$OUT"
@@ -43,7 +45,7 @@ grep -q "<loc>https://dealsapi.dev/nyc</loc>" "$OUT/sitemap.xml" || { log "sitem
 c=$(find "$OUT"/[a-z][a-z] -name "*.html" 2>/dev/null | wc -l | tr -d " ")
 [[ -s "$OUT/cities.html" ]] && (( c >= MIN_CITY )) || { log "only $c city pages (min $MIN_CITY); not deploying"; exit 1; }
 # the /nyc map: its data (rebuilt with the pages) must parse and hold venues; its script and library must be there
-for f in nyc/deals.json nyc/areas.json nyc/landmarks.json assets/map.js assets/maplibre-gl-worker.mjs; do
+for f in nyc/deals.json nyc/areas.json nyc/landmarks.json assets/map.js assets/maplibre-gl-worker.mjs us.json assets/near.js style.css; do
   [[ -s "$OUT/$f" ]] || { log "missing $f in $OUT"; exit 1; }
 done
 mv=$(.venv/bin/python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["counts"]["venues"])' "$OUT/nyc/deals.json") \
@@ -59,8 +61,7 @@ log "built: $n NYC pages under /nyc, $c city pages, map data for $mv venues ($(w
 if [[ "${SITE_DEPLOY_DRY_RUN:-0}" == 1 ]]; then
   log "dry run: not deploying"; exit 0
 fi
-token="$(security find-generic-password -a deals-api -s cloudflare-site-token -w)" \
-  || { log "no cloudflare-site-token in the Keychain"; exit 1; }
+token="$(zsh "$HERE/keychain.sh" cloudflare-site-token)" || { log "not deployed: no token (see the line above)"; exit 1; }
 (cd site && CLOUDFLARE_API_TOKEN="$token" npx -y wrangler@4 deploy)
 unset token
 code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' https://dealsapi.dev/nyc)

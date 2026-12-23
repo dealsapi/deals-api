@@ -225,6 +225,29 @@ def test_refresh_status_reports_sites_lacking_identity_evidence():
     assert "venue identity: 1 of 1 tier sites" in refresh.status_text(s), refresh.status_text(s)
 
 
+def test_restaurants_on_one_ordering_platform_are_separate_sites():
+    """(2026-12-22) Taibat was judged on Grand Wok's text: all of hiraccoon.com was one site. A chain stays one site."""
+    from dealfinder.atlas import verify
+    a, b = "https://taibat-artesia.hiraccoon.com/", "https://grandwok-brooklyn.hiraccoon.com/"
+    con = R.fresh_db()
+    site_pages.save(con, b, "<p>Grand Wok, 1 Main St, Brooklyn, NY 11201</p>")
+    # both kinds of row stored while the platform was one site are put right by the morning's enrol
+    con.execute("UPDATE site_page SET site='hiraccoon.com'")
+    con.execute("INSERT INTO venue_site_identity (venue_id, site, identity) VALUES ('node/1', 'hiraccoon.com', 'contradicts')")
+    site_pages.enrol(con)
+    assert not site_pages.texts_for_sites(con, {tiers.site_key(a)})
+    assert list(site_pages.texts_for_sites(con, {tiers.site_key(b)})) == [b]
+    assert not con.execute("SELECT 1 FROM venue_site_identity").fetchone()
+    for u in ("https://x.kwickmenu.com/m", "https://y.cloveronline.com", "http://z.menutoeat.com/"):
+        assert tiers.site_key(u) == verify.host_of(u), u
+    assert tiers.site_key("https://locations.carrabbas.com/x") == tiers.site_key("https://www.carrabbas.com/")
+    # a tenant's site lent to another venue far away must still show its place; another tenant far away says nothing
+    from dealfinder.atlas import layers
+    con.execute("UPDATE venues SET website=?, lat=40.7, lon=-74.0 WHERE venue_id='node/1'", (b,))
+    assert layers.far_twin(con, "x", 33.8, -118.1, b) and not layers.far_twin(con, "x", 33.8, -118.1, a)
+    assert len(set(verify.SHARED_HOSTS)) == len(verify.SHARED_HOSTS)
+
+
 def test_contact_link_same_site_only():
     raw = ('<a href="https://other.test/contact">x</a><a href="/locations">Locations</a><a href="/contact">Contact</a>'
            '<a href="/contact.pdf">pdf</a><a href="mailto:a@bar.test">mail</a>')

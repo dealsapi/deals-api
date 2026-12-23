@@ -52,6 +52,38 @@ def test_passed_date_is_unserved():
     assert tier == "unserved" and "passed" in why
 
 
+def test_2026_12_22_a_venues_own_location_page_makes_the_brands_site_its_own():
+    own, at = "https://www.hookreel.test/location/glen-burnie/", "7400 Ritchie Hwy, Glen Burnie"
+    page = "hook & reel glen burnie 7400 ritchie highway, glen burnie, md 21061"
+    for url, ok in (("https://hookreel.test/specials/", True), (own + "menu", True),
+                    ("https://hookreel.test/location/livonia/", False), ("https://hookreel.test/location/glen-burnie-2/", False),
+                    ("https://other.test/specials/", False)):
+        assert T.own_location(own, url, at, page) == ok, url
+    assert not T.own_location("https://thelibrary.test/", "https://thelibrary.test/happenings/", at, page)
+    text = "tuesday $5 burgers all day. call 410-555-0101 or 734-555-0102 " + "seafood boil and more " * 20
+    row = {"title": "$5 burgers", "days": [1], "items": [], "scope": "venue", "checked": True}
+    ident = {"identity": "contradicts", "why": "other_area", "pages": 1, "matched": [], "other_area": True}
+    for site, located, served in ((own, page, True), ("https://hookreel.test/", page, False), (own, None, False),
+                                  (own, "hook & reel glen burnie 6718 ritchie hwy", False)):
+        f = T.features(row, {}, "tuesday $5 burgers all day", "https://hookreel.test/specials/",
+                       {"name": "Hook & Reel", "website": site, "addr": at, "location_page": located}, text, None, "2031-11-28", ident)
+        tier, why = T.decide(f)
+        assert (tier == "stated") == served and (tier == "unserved") != served, (site, located, tier, why)
+
+
+def test_2026_12_22_a_location_page_with_another_street_is_not_the_venues_own():
+    """The chain's page for the town, at another street than ours, or one that never names our street: another store."""
+    peaks, wings = "https://peaks.test/locations/plano-tx", "https://wings.test/locations/jones-rd/"
+    for site, addr, page, ok in (
+            (peaks, "1700 N. Central Expwy", "peaks plano 3312 n. central expwy plano, tx 75074", False),
+            (peaks, "3312 N Central Expressway", "peaks plano 3312 n. central expwy plano, tx 75074", True),
+            (wings, "10903 Jones Rd", "wings jones rd locations: 2240 navigation blvd. | 5324 atascocita rd.", False),
+            (wings, "10903 Jones Rd", "", False), (wings, "", "10903 jones rd", False), (wings, "10903", "10903 jones rd", False),
+            (wings, "468 SR-436", "468 w state rd 436 altamonte springs, fl 32714", True),
+            (wings, "468 SR-436", "468 w state rd 434 altamonte springs, fl 32714", False)):
+        assert T.own_location(site, site.split("/loc")[0] + "/specials", addr, page) == ok, (addr, page)
+
+
 def test_another_branch_page_is_unserved_unless_the_venue_is_on_it():
     other = f"our locations: 12 main st, hoboken, nj 07030 (201) 555-0101 | 9 river rd, edgewater, nj 07020 (201) 555-0199 {Q}"
     tier, why, _ = judge(page=other)

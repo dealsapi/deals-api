@@ -55,7 +55,7 @@ SCHEMA_VERSION = "0.5"          # of this declaration; bump when a type, propert
 # ontology: tables that exist to back a typed object / link. log: what changed and who decided (the action log).
 # ops: pipeline and serving state, not product data.
 LAYERS = {
-    "raw": ["page_snapshot", "page_raw", "site_page", "decision_page", "venue_facts", "rolling_cache", "chain_page",
+    "raw": ["page_snapshot", "page_raw", "site_page", "decision_page", "venue_facts", "rolling_cache", "chain_page", "chain_list",
             "page_read"],
     "clean": ["venues", "brands", "deals", "tags", "evidence", "deal_field", "chain_offer", "venue_site_identity",
               "venue_out_of_scope", "venue_map_gone", "onboarded_area", "rolling_entry", "rolling_page", "meta"],
@@ -935,6 +935,12 @@ def serving(con: sqlite3.Connection, deal_ids: list[str]) -> dict[str, dict]:
     is read from the store each time (not through the search's answer cache, which it would fill with one-venue
     circles): about 1 to 2 ms a venue."""
     from . import search as _search, tiers
+    from . import chain_repair
+    with chain_repair.held_once():
+        return _serving(con, deal_ids, _search, tiers)
+
+
+def _serving(con, deal_ids: list[str], _search, tiers) -> dict[str, dict]:
     ids = list(dict.fromkeys(deal_ids))
     rows = {}
     for i in range(0, len(ids), 500):
@@ -1349,9 +1355,14 @@ SERVED_TTL_S = 300
 def served(section: str | None = None) -> dict:
     """What the describe_ontology tool and GET /v2/ontology answer: the agent's schema, with object counts and the
     newest as_of per type read from the graph at most every SERVED_TTL_S (a missing or empty graph: no counts, asked
-    again next time). section "dishes" adds the Dish taxonomy. The dict is shared between callers: read it only."""
-    if section not in (None, "", "schema", "dishes", "graph"):
-        raise ValueError('section is "schema" (default), "dishes" or "graph"')
+    again next time). section "dishes" is the Dish taxonomy alone. section "graph" documents graph_query, so a public
+    server, which does not offer that tool, refuses it. The dict is shared between callers: read it only."""
+    public = os.environ.get("DEALFINDER_PUBLIC") == "1"
+    if section not in (None, "", "schema", "dishes", *(() if public else ("graph",))):
+        raise ValueError('section is "schema" (default) or "dishes"' + ("" if public else ', or "graph"'))
+    if section == "dishes":
+        return {"ontology": "atlas-deals", "schema_version": SCHEMA_VERSION, "vocabulary": _onto.ONTO_HASH,
+                "dishes": describe(dishes=True)["dishes"]}
     if section == "graph":
         # (plan PR 28) the graph's tables, generated from graph/schema.py, with the graph_query grammar and examples
         from .graph import describe as _gd
@@ -1361,7 +1372,7 @@ def served(section: str | None = None) -> dict:
             hit = (now, _gd.describe(_gd.counts_from_graph()))
             _SERVED[key] = hit
         return hit[1]
-    key, now = (str(store.DB), section == "dishes"), time.monotonic()
+    key, now = str(store.DB), time.monotonic()
     hit = _SERVED.get(key)
     if hit is None or now - hit[0] > SERVED_TTL_S:
         try:
@@ -1369,7 +1380,7 @@ def served(section: str | None = None) -> dict:
         except sqlite3.Error:
             con = None
         try:
-            hit = (now, describe(con, dishes=key[1]))
+            hit = (now, describe(con))
             if con is not None:
                 _SERVED[key] = hit
         finally:

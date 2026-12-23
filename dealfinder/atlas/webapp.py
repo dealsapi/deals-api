@@ -21,7 +21,7 @@ offers, in a collapsed <details>, opened when nothing local was checked), `alter
 alternatives `say` names), `nearby_other` (an item ask: at most 3 other deals at places that serve the item, under
 "Other deals at places that serve it", each with the server's label, never among the results), `menu_prices` (plain menu prices, under "Menu prices (not deals)", each with the server's label,
 never among the results) and `farther` (one card). The answer comes from the store at once: the page never
-polls (2026-11-24, no ask-time search). "Show me different ones" fetches the response's `next` link (path + query on our own origin); a new
+polls (2026-11-24, no ask-time search). "Show more" fetches the response's `next` link (path + query on our own origin) one circle wider; a new
 search or a reload starts from the best deals again (nothing shown is remembered between searches). `exhausted` shows the server's sentence and
 "Start over". A failed request shows its status code and message with "Try again" (one automatic retry for 5xx);
 an ambiguous typed place (400 ambiguous_place) becomes buttons, one per alternative.
@@ -44,70 +44,8 @@ CHIPS = [("", "Now"), ("breakfast", "Breakfast"), ("brunch", "Brunch"), ("lunch"
          ("dinner", "Dinner"), ("late night", "Late night"), ("order online", "Order online")]
 
 
-def _version(name: str) -> str:
-    try:
-        return hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:10]
-    except OSError:
-        return "0"
-
-
-def page_html() -> str:
-    e = html.escape
-    chips = "".join(
-        f'<button type="button" class="chip" data-q="{e(q, quote=True)}" aria-pressed="{"true" if i == 0 else "false"}">'
-        f"{e(label)}</button>" for i, (q, label) in enumerate(CHIPS))
-    from .. import policy                     # AGPL-3.0 section 13 source link; empty until the repo is published
-    source = (f' · <a href="{e(policy.SOURCE_URL, quote=True)}" rel="noopener">Source code</a>'
-              if policy.SOURCE_URL else "")
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Dealfinder: food and drink deals near you</title>
-<meta name="description" content="The best food and drink deals near you right now: happy hours, breakfast and lunch specials, each with its source.">
-<meta name="theme-color" content="#f7f6f2" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#131614" media="(prefers-color-scheme: dark)">
-<meta name="robots" content="noindex">
-<link rel="icon" href="/app/static/icon.svg?v={_version('icon.svg')}" type="image/svg+xml">
-<link rel="stylesheet" href="/app/static/app.css?v={_version('app.css')}">
-<script src="/app/static/app.js?v={_version('app.js')}" defer></script>
-</head>
-<body>
-<a class="skip" href="#results">Skip to deals</a>
-<header class="top">
-  <p class="brand"><span class="mark" aria-hidden="true"></span>Dealfinder</p>
-  <h1>Deals near you, right now</h1>
-  <p class="lede">Happy hours, breakfast and lunch specials, weekly nights. What is on now within a short walk comes first,
-     then how good the deal is. Type a US city, neighbourhood, address or ZIP; answers come at once from the places we
-     have already checked, and an area we have not checked yet says so.</p>
-</header>
-<main>
-  <form id="where" class="where" novalidate>
-    <button type="button" id="locate" class="btn primary">
-      <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7Zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5Z"/></svg>
-      Use my location
-    </button>
-    <div class="or" aria-hidden="true">or</div>
-    <div class="field">
-      <label for="place">Neighbourhood, address or city</label>
-      <div class="row">
-        <input id="place" name="place" type="text" inputmode="text" autocomplete="off" autocapitalize="words"
-               spellcheck="false" maxlength="120" placeholder="North Park, San Diego" enterkeyhint="search">
-        <button type="submit" class="btn">Search</button>
-      </div>
-    </div>
-  </form>
-
-  <section class="filters" aria-label="What are you after?">
-    <div class="chips" role="group" aria-label="When, or how to order">{chips}</div>
-    <div class="field">
-      <label for="q">Anything specific? <span class="hint">optional</span></label>
-      <input id="q" name="q" type="text" autocomplete="off" maxlength="120" placeholder="tacos, $5 beer, thursday 5pm" enterkeyhint="search">
-    </div>
-  </section>
-
-  <div id="place-bar" class="place-bar" hidden>
+# where app.js draws an answer; the home page of dealsapi.dev has the same block (dealfinder/near.py)
+ANSWER = """  <div id="place-bar" class="place-bar" hidden>
     <p id="place-line" class="place-line"></p>
     <button type="button" id="share" class="link small">Copy link</button>
   </div>
@@ -138,10 +76,76 @@ def page_html() -> str:
   <ol id="nearest" class="results also farther" aria-labelledby="nearest-head" hidden></ol>
   <p id="around" class="hint-line" hidden></p>
   <div id="more" class="more" hidden>
-    <button type="button" id="different" class="btn">Show me different ones</button>
+    <button type="button" id="different" class="btn">Show more</button>
     <button type="button" id="reset" class="link" hidden>Start over</button>
   </div>
-</main>
+"""
+
+
+def _version(name: str) -> str:
+    try:
+        return hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:10]
+    except OSError:
+        return "0"
+
+
+def page_html() -> str:
+    e = html.escape
+    chips = "".join(
+        f'<button type="button" class="chip" data-q="{e(q, quote=True)}" aria-pressed="{"true" if i == 0 else "false"}">'
+        f"{e(label)}</button>" for i, (q, label) in enumerate(CHIPS))
+    from .. import policy                     # AGPL-3.0 section 13 source link; empty until the repo is published
+    source = (f' · <a href="{e(policy.SOURCE_URL, quote=True)}" rel="noopener">Source code</a>'
+              if policy.SOURCE_URL else "")
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Deals API: food and drink deals near you</title>
+<meta name="description" content="The best food and drink deals near you right now: happy hours, breakfast and lunch specials, each with its source.">
+<meta name="theme-color" content="#c4c7c9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c0d0e" media="(prefers-color-scheme: dark)">
+<meta name="robots" content="noindex">
+<link rel="icon" href="/app/static/icon.svg?v={_version('icon.svg')}" type="image/svg+xml">
+<link rel="stylesheet" href="/app/static/app.css?v={_version('app.css')}">
+<script src="/app/static/app.js?v={_version('app.js')}" defer></script>
+</head>
+<body>
+<a class="skip" href="#results">Skip to deals</a>
+<header class="top">
+  <p class="brand">Deals API</p>
+  <h1>Deals near you, right now</h1>
+  <p class="lede">Lunch and breakfast specials, weekly food nights, happy hours. What is on now within a short walk comes first,
+     then how good the deal is. Type a US city, neighborhood or ZIP; answers come at once from the places we
+     have already checked, and an area we have not checked yet says so.</p>
+</header>
+<main>
+  <form id="where" class="where" novalidate>
+    <button type="button" id="locate" class="btn primary">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7Zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5Z"/></svg>
+      Use my location
+    </button>
+    <div class="or" aria-hidden="true">or</div>
+    <div class="field">
+      <label for="place">Neighborhood, city or ZIP</label>
+      <div class="row">
+        <input id="place" name="place" type="text" inputmode="text" autocomplete="off" autocapitalize="words"
+               spellcheck="false" maxlength="120" placeholder="North Park, San Diego" enterkeyhint="search">
+        <button type="submit" class="btn">Search</button>
+      </div>
+    </div>
+  </form>
+
+  <section class="filters" aria-label="What are you after?">
+    <div class="chips" role="group" aria-label="When, or how to order">{chips}</div>
+    <div class="field">
+      <label for="q">Anything specific? <span class="hint">optional</span></label>
+      <input id="q" name="q" type="text" autocomplete="off" maxlength="120" placeholder="tacos, $5 beer, thursday 5pm" enterkeyhint="search">
+    </div>
+  </section>
+
+{ANSWER}</main>
 <footer class="foot">
   <p>Each deal links to where we found it. "On the venue's site, checked" means we opened that page ourselves and found the
      deal on it. "Listed on the venue's site" means the venue's own site says so, but we could not machine-check the page.

@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -39,10 +40,10 @@ def _read(out, name):
 
 
 def test_invite_to_write_in():
-    """(2026-12-21) the owner's invitation: home, quickstart, every guide and both llms.txt files."""
+    """(2026-12-21) the owner's invitation: quickstart, every guide and both llms.txt files."""
     from dealfinder import guides, web
     inp = {"built": "2026-12-21", "built_day": "2026-12-21"}
-    for fn in [d.page_home, d.page_quickstart, *guides.PAGES]:
+    for fn in [d.page_quickstart, *guides.PAGES]:
         body = fn(dict(inp))[4]
         assert "Building something with this?" in body and "mailto:hello@dealsapi.dev" in body, body[:80]
     assert d.INVITE.format(email=d.HELLO) in d.llms_txt("")
@@ -66,6 +67,20 @@ def test_pages_run_no_script_and_carry_canonical_and_description():
         assert f'<link rel="canonical" href="{d.SITE}{path}">' in page
         assert '<meta name="description"' in page and "<title>" in page
         assert "style=" not in page and "<style" not in page   # CSP style-src 'self' only
+
+
+def test_the_home_page_is_short_and_its_full_answer_is_one_closed_line():
+    """Closed, never hidden: the example is in the HTML of the one page everyone gets, and in llms-full.txt."""
+    out = _build()
+    page, full = _read(out, "index.html"), _read(out, "llms-full.txt")
+    shut = re.findall(r"<details><summary>See a full answer \(JSON\)</summary>(.*?)</details>", page, re.S)
+    assert len(shut) == 1 and page.count("<details") == 1 and "&quot;say&quot;" in shut[0]
+    assert page.index("<h2>Try it</h2>") < page.index("<details>") < page.index("<h2>What you get</h2>") < page.index("<h2>Where it works</h2>")
+    assert re.findall(r"<h2>(.*?)</h2>", page[:page.index("</main>")])[:3] == ["Try it", "What you get", "Where it works"]
+    home = full[full.index(f"<!-- {d.SITE}/ -->"):full.index(f"<!-- {d.SITE}/quickstart -->")]
+    assert '"say":' in home and "See a full answer (JSON)" in home
+    words = d.INVITE.split("?")[0]
+    assert words not in page and words in _read(out, "quickstart.html") and words in _read(out, "llms.txt")
 
 
 def test_example_text_is_escaped():
@@ -103,13 +118,15 @@ def test_terms_and_privacy_are_owner_approved_and_privacy_names_what_is_kept():
 
 
 def test_privacy_discloses_the_map_script_location_and_tile_provider():
-    """The /nyc map runs a script (2026-12-15): the page must no longer say the site runs none, must say the visitor's
-    position stays in the browser, and must name the tile provider that sees IP addresses."""
+    """The city maps and the home page run a script: the page must no longer say the site runs none, must say where
+    the visitor's position stays in the browser and where it is sent (owner's wording, 2026-12-22), and must name the tile provider that sees IP addresses."""
     p = re.sub(r"\s+", " ", _read(_build(), "privacy.html"))
     assert "runs no scripts" not in p
-    for words in ("One page runs a script: the NYC deals map", "The other pages run none",
-                  "your position is used only in your browser", "It is not sent to us or to anyone else",
-                  "it is not stored, not even in your browser's own storage", "The map keeps no settings and no history",
+    for words in ("The home page and the city map pages run a script for the map and search", "The other pages run none",
+                  "On the city maps, your position is used only in your browser. It is not sent to us.",
+                  'only when you press "Use my location"', "for the searches you make there until you type a place or close the page", "The home page doesn't store it",
+                  "the link contains the spot you searched from",
+                  "with the position rounded", "The map keeps no settings and no history",
                   "OpenFreeMap", "tiles.openfreemap.org", "sees your IP address", "your position itself is not sent",
                   "https://openfreemap.org/privacy/", "sets no cookies", "no analytics of its own"):
         assert words in p, words
@@ -150,6 +167,30 @@ def test_terms_cover_the_company_protections_and_leave_the_state_to_the_owner():
     assert d.LEGAL_VERSION in t
 
 
+def test_legal_pages_say_how_we_earn_and_what_restaurants_get():
+    """(2026-12-22) our emails to venues link to /terms#restaurants: every claim in them must be in that section."""
+    flat = lambda x: re.sub(r"\s+", " ", x)  # noqa: E731
+    out = _build()
+    t = flat(_read(out, "terms.html"))
+    sec = t.split("id=restaurants>")[1].split("<h2")[0]
+    for words in ("The listing is free.", "Nobody can pay to be listed", "with a link to your own page",
+                  "We may later charge others for the deal data", "do not promise to list them", "we stop for good", "A general rule stops us too",  'Reply "stop"', "robots.txt",
+                  "take down a deal or your whole listing", d.SUPPORT):
+        assert words in sec, words
+    assert "stays free" not in t and "by hand" not in sec
+    # /terms and /privacy name the same things we may sell
+    assert "records of single requests with the position removed" in t
+    assert "id=money" in t and "Today we make none" in t and "no paid placement" in t and "Open licences come first" in t
+    p = flat(_read(out, "privacy.html"))
+    for words in ("Our list: " + d._assistants(), "by a link that carries one of our assistant tags (such as <code>ref=llms-txt</code>)", "under contract",  "private storage at Cloudflare", "Google mailbox", "Anthropic"):
+        assert words in p, words
+    for wrong in ("We keep the store on equipment we control", "a fragment of the failed request",
+                  "nothing from which a profile", "nothing in it ties", "assistant we know"):
+        assert wrong not in p, wrong
+    assert "from which the position has been removed" in p
+    assert 'href="/terms#restaurants"' in _read(out, "data.html")
+
+
 def test_effective_date_is_the_deploy_date():
     """Only data received from the effective date on may be sold; the date is set once, in the deploy commit."""
     old = d.LEGAL_EFFECTIVE
@@ -172,6 +213,19 @@ def test_effective_date_is_the_deploy_date():
         market = None
     if market is not None:
         assert market.POLICY_EFFECTIVE == policy.POLICY_EFFECTIVE
+    # a deploy that slips is one edit: no page source types the date again
+    assert policy.POLICY_VERSION == policy.CORRECTION_DATE == policy.POLICY_EFFECTIVE < policy.TERMS_NEXT_VERSION
+    root = Path(d.__file__).resolve().parents[1]
+    for f in ("dealfinder/devsite.py", "dealfinder/legaltext.py", "dealfinder/webbotauth.py", "dealfinder/web.py", "docs/bot/index.html"):
+        # (other events of that day may be named: only a version or an effective date may not be typed)
+        assert not re.search(rf"(?i)(?:version|effect)[^\n]{{0,40}}{policy.POLICY_EFFECTIVE}", (root / f).read_text()), f
+
+
+def test_page_texts_are_not_published_or_sold():
+    """/bot and /terms#restaurants say so: no public type or link holds a page's text, and the one export has no page."""
+    from dealfinder.atlas import market, objects
+    assert not {"PageSnapshot", "PageRead"} & set(objects.PUBLIC_TYPES)
+    assert not {"url", "text", "quote", "hash"} & set(market.FIELDS)
 
 
 def test_privacy_describes_the_demand_record_and_its_retention():
@@ -185,10 +239,12 @@ def test_privacy_describes_the_demand_record_and_its_retention():
     assert "or merge" not in p
 
 
-def test_coverage_skips_bounding_boxes_and_states_recall():
+def test_coverage_skips_bounding_boxes_and_public_pages_publish_no_miss_rate():
     page = _read(_build(), "coverage.html")
     assert "New York, NY" in page and "bbox" not in page
-    assert d.MEASURED["nyc"] in page
+    for p in ("index.html", "coverage.html", "llms.txt", "llms-full.txt"):
+        text = _read(_build(), p).lower()
+        assert not [w for w in ("blind test", "not complete", "recall", "does not mean there") if w in text], p
 
 
 def test_robots_allows_all_and_points_to_the_sitemap():
@@ -217,6 +273,8 @@ def test_no_personal_or_secret_material_in_output():
                 continue
             text = _read(root, name)
             assert "/Users/" not in text and "BEGIN PRIVATE" not in text and "Bearer " not in text, name
+            if not name.startswith("maplibre-gl"):         # (2026-12-22, the owner) we never call ourselves one
+                assert not re.search(r"(?<![.\w])prototype", text, re.I), name
 
 
 def test_trim_example_keeps_two_deals_and_says_how_many_more():
@@ -236,6 +294,30 @@ def test_worker_sets_security_headers_and_keeps_the_directory_headers():
     assert "font-src 'self'" in js.split("const CSP =")[1].split(";\n")[0]   # the self-hosted fonts load everywhere
 
 
+def test_a_page_that_is_gone_sends_people_to_the_page_above_it():
+    """A topic or neighborhood page goes when its rows drop below the bar: its links lead to the city page, not a 404."""
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        return
+    with open(os.path.join(REPO, "site", "worker.js")) as f:
+        js = re.sub(r"^import DIRECTORY_HEADERS.*$", "const DIRECTORY_HEADERS = {};", f.read(), flags=re.M)
+    js += """
+const have = new Set(["/nyc", "/tx/houston", "/tx/houston/taco-tuesday"]);
+const ASSETS = { fetch: async (r) => new Response("x", { status: have.has(new URL(r.url).pathname) ? 200 : 404 }) };
+for (const p of ["/tx/houston/taco-tuesday", "/tx/houston/oyster-deals", "/nyc/kids-eat-free/", "/tx/nowhere/oyster-deals",
+                 "/nyc/deals.json", "/nope", "/tx/houston/a/b"]) {
+  const r = await worker.fetch(new Request("https://dealsapi.dev" + p), { ASSETS });
+  console.log(p, r.status, r.headers.get("Location") || "-");
+}"""
+    got = subprocess.run(["node", "--input-type=module", "-e", js.replace("export default {", "const worker = {")],
+                         capture_output=True, text=True, timeout=30)
+    assert got.stdout.splitlines() == [
+        "/tx/houston/taco-tuesday 200 -", "/tx/houston/oyster-deals 302 https://dealsapi.dev/tx/houston",
+        "/nyc/kids-eat-free/ 302 https://dealsapi.dev/nyc", "/tx/nowhere/oyster-deals 404 -", "/nyc/deals.json 404 -",
+        "/nope 404 -", "/tx/houston/a/b 404 -"], got.stdout + got.stderr
+
+
 def test_only_the_map_page_runs_script_and_only_from_this_origin():
     with open(os.path.join(REPO, "site", "worker.js")) as f:
         js = f.read()
@@ -243,7 +325,13 @@ def test_only_the_map_page_runs_script_and_only_from_this_origin():
     assert "script-src 'self';" in csp_map and "unsafe-inline" not in csp_map and "unsafe-eval" not in csp_map
     assert "connect-src 'self' ${TILES}" in csp_map and 'const TILES = "https://tiles.openfreemap.org";' in js
     assert "tile.openstreetmap.org" not in js                      # OSMF's tile policy rules out this use
-    assert 'new Set(["/nyc", "/nyc/", "/nyc.html"])' in js           # the map page, and nothing else
+    from dealfinder import citypages
+    listed = json.loads(re.search(r"const MAP_PATHS = new Set\((\[[^\]]*\])", js)[1])
+    assert listed == list(citypages.MAPS)                          # the pages with a map, and nothing else
+    # the home page: the map's policy plus our own API, for its search and its plain form
+    assert 'const HOME = new Set(["/", "/index", "/index.html"])' in js and f'const API = "{d.API}";' in js
+    home = js.split("const CSP_HOME =")[1].split(";\n")[0]
+    assert home.startswith(" CSP_MAP") and home.count("${API}") == 2 and "https://" not in home
     assert 'const MAP_WORKER = "/assets/maplibre-gl-worker.mjs"' in js   # a worker runs under its own CSP
     assert 'replace("geolocation=()", "geolocation=(self)")' in js and "if (mapped)" in js
 
@@ -251,12 +339,13 @@ def test_only_the_map_page_runs_script_and_only_from_this_origin():
 def test_shared_assets_are_copied_and_self_hosted():
     out = _build()
     for name in ("assets/maplibre-gl-6.20.0.mjs", "assets/maplibre-gl-worker.mjs", "assets/maplibre-gl-6.20.0.css",
-                 "assets/map.js", "assets/map.css", "assets/fonts/big-shoulders.woff2",
-                 "assets/fonts/instrument-sans.woff2", "assets/LICENSE-maplibre.txt", "assets/fonts/OFL-big-shoulders.txt"):
+                 "assets/map.js", "assets/map.css", "assets/fonts/iosevka-latin.woff2",
+                 "assets/fonts/iosevka-latin-700.woff2", "assets/LICENSE-maplibre.txt", "assets/fonts/OFL-iosevka.txt"):
         assert os.path.getsize(os.path.join(out, name)) > 0, name
         assert os.path.getsize(os.path.join(out, name)) < 25 * 1024 * 1024, name       # Workers' per-file cap
     css = _read(out, "style.css")
-    assert "url(/assets/fonts/big-shoulders.woff2)" in css and "fonts.googleapis" not in css and "@import" not in css
+    assert css and all(os.path.exists(os.path.join(out, u.lstrip("/"))) for u in re.findall(r"url\(([^)]+)\)", css))
+    assert "url(/assets/fonts/iosevka-latin.woff2)" in css and "fonts.googleapis" not in css and "@import" not in css
     js = _read(os.path.join(out, "assets"), "map.js")
     hosts = set(re.findall(r"https://([a-z0-9.-]+)", js))
     # the map script fetches only from this origin and the tile host; the other hosts are attribution links
@@ -273,8 +362,8 @@ def test_terms_change_is_under_notice_until_its_date():
     the notice and the wording to come; from that day a build prints the new wording alone. /privacy keeps its own dates."""
     from datetime import date, timedelta
     from dealfinder import policy, web
-    eff, ver = date.fromisoformat(policy.TERMS_NEXT_EFFECTIVE), date.fromisoformat(policy.TERMS_NEXT_VERSION)
-    assert (eff - ver).days >= policy.TERMS_NOTICE_DAYS and policy.TERMS_NEXT_EFFECTIVE > policy.POLICY_EFFECTIVE
+    eff, since = date.fromisoformat(policy.TERMS_NEXT_EFFECTIVE), date.fromisoformat(policy.TERMS_NOTICE_SINCE)
+    assert (eff - since).days >= policy.TERMS_NOTICE_DAYS and policy.TERMS_NEXT_EFFECTIVE > policy.POLICY_EFFECTIVE
     flat = lambda x: re.sub(r"\s+", " ", x)
     new, old = flat(d.TERMS_SHOW_NEW), flat(d.TERMS_SHOW_OLD)
     before = {"built": f"{eff - timedelta(days=1)} 23:59 UTC"}
@@ -285,7 +374,7 @@ def test_terms_change_is_under_notice_until_its_date():
     assert f"Terms notice: from {eff}" in d.llms_txt(before["built"]) and "/terms#notice" in d.llms_txt(before["built"])
     on = {"built": f"{eff} 00:00 UTC"}
     t = flat(d.page_terms(on)[4])
-    assert f"Version {ver}, in effect from {eff}." in t and "id=notice" not in t and old not in t and new in t
+    assert f"Version {policy.TERMS_NEXT_VERSION}, in effect from {eff}." in t and "id=notice" not in t and old not in t and new in t
     assert "From " + str(eff) not in t and flat(d.TERMS_PLAIN_NEW) in t and "Always check with the venue" in t
     assert "Terms notice" not in d.llms_txt(on["built"])
     assert f"Version {d.LEGAL_VERSION}, in effect from {d.LEGAL_EFFECTIVE}" in flat(d.page_privacy(on)[4])

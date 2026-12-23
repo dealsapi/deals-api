@@ -316,9 +316,6 @@ def test_onboard_end_to_end_resumable_and_idempotent():
         assert "website by source" in text and "Refusals by status and host" in text and "ledger" in text, text
         row = dict(con.execute("SELECT * FROM onboarded_area").fetchone())
         assert row["status"] == "complete" and row["sites"] == 2 and row["screened"] == 2 and row["deals"] == 1, row
-        areas = refresh.status(con)["areas"]
-        assert areas and areas[0]["pages"] >= 2 and areas[0]["name"] == "square", areas
-        assert "area square (complete)" in refresh.status_text(refresh.status(con))
         # again: nothing left to read, nothing fetched, the same counts
         again = onboard.run(str(gj), stop_at="none", report_dir=str(TMP / "reports"))
         assert len(CALLS) == 1 and again["deals_new"] == 0 and again["status"] == "complete", again

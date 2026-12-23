@@ -76,6 +76,106 @@ def test_not_here_and_venue_closed_read_the_page():
         assert C.venue_closed(t) is None, t
 
 
+def test_a_closed_season_holds_the_venue_until_the_day_its_page_gives():
+    """(2026-12-22) Fat Fish: "closed for season! see you april 2027" on the site's own page, its deals on a menu PDF."""
+    from dealfinder.atlas import venues as V
+    today = "2026-12-23"
+    for t, to in (("closed for season! see you april 2027", "2027-03-31"),
+                  ("we are closed for the 2026 season. thank you to our loyal customers", "2027-01-22"),   # no date: 30 days
+                  ("we are closed for the season thank you all! see you in may, 2027", "2027-04-30"),
+                  ("we're closed for the winter, reopening march 14", "2027-03-13"),
+                  ("we are closed until spring 2027", "2027-02-28"),
+                  ("the noodle bar is temporarily closed for repairs. we will share updates here", "2027-01-22")):
+        got = V.closure_from_page(f"<p>{t}</p>", today)
+        assert got and got[:2] == (today, to), (t, got)
+    for t in ("closed for the season. see you in april 2026!",                              # that return has passed
+              "our dog-friendly patio is the perfect spot to relax with friends. (closed for winter - reopening may 6)",
+              "cantina hours sunday-thursday 12pm-9pm roof hours closed for the season!",
+              "we will be closed from monday, dec 23rd to sun dec 29th",                      # 2024's: in 2026 it is a wednesday
+              "our coffee bar is temporarily closed for repairs - reopening spring 2027", "biergartenlogo ko closed for the "
+              "season. see you next spring!", "pizza garden hours (closed for season)", "the noodle bar is temporarily closed for repairs. "
+              "we will share reopening updates here. our korean bbq next door remains open", "monday closed for winter",
+              "the goat - hampton closed for the season the goat - manchester monday - friday: 4 pm to 1 am"):
+        assert V.closure_from_page(f"<p>{t}</p>", today) is None, t
+    # (review) a notice left up on or after the day of its return holds nothing: no year is not next year
+    t = "<p>closed for the season! reopening march 14</p>"
+    assert V.closure_from_page(t, "2027-03-13")[1] == "2027-03-13"
+    assert V.closure_from_page(t, "2027-03-14") is None and V.closure_from_page(t, "2027-06-15") is None
+    for t in ("we are closed for the winter break", "patio seating is currently closed for the season",
+              "our food truck is now closed for the season", "our sister bar the owl is temporarily closed for repairs",
+              "the bar next door is temporarily closed for repairs"):
+        assert V.closure_from_page(f"<p>{t}</p>", today) is None, t
+    assert V.closure_from_page("<p>we are closed november 9 through november 16. closed for season! see you april 2027</p>",
+                               "2026-11-10")[1] == "2026-11-16"       # the page's own dates first
+
+
+def test_a_venue_that_says_it_closed_for_good_goes_on_the_closed_list():
+    """(2026-12-23) Pa'ina's own home page gave its last day, July 11, and its deals were still served in December."""
+    today = "2026-12-23"
+    for t in ("we will be closing due to the sale of our building ... before we're officially closed! our last day of service will be "
+              "saturday july 11th", "january 24, 2026 will be our last day open", "kite club will close its doors on avenue c, august 1st",
+              "wayward fare closed its doors on october 2", "as of january 1, 2024 the pub is permanently closed for business"):
+        assert C.closed_for_good(t, today), t
+    for t in ("our last day of service is january 17", "(permanently closing on december 31st)", "we will close our doors at the end of the year",
+              "the inn closed its doors in 1987. thirty years later", "a fire closed our doors. we rebuilt and reopened",
+              "the deli is permanently closed", "our online pre-sale is officially closed", "college park permanently closed. see all locations",
+              "twenty years after wave waikiki closed its doors", "open until we close our doors", "closed mondays",
+              # (review of #480) a pause or a part: these venues are open, or come back
+              "we're officially closed for the season! counting down to spring 2027", "we officially closed our doors for the season in october",
+              "it is bittersweet as we announce that we are officially closed for the season", "riverpark will close its doors beginning december 19th "
+              "for our kitchen renovations", "for the safety of staff we are officially closed for sunday and monday", "the last day open to the public "
+              "this term is nov. 20th", "downtown oakland bar night heron to close its doors", "closed for good friday", "our lunch buffet is permanently closed",
+              "we have permanently closed our dining room and now offer takeout and delivery", "voting is officially closed",
+              "our last day of service before winter break was december 20", "our sister restaurant has permanently closed"):
+        assert C.closed_for_good(t, today) is None, t
+    from dealfinder.atlas import search
+    con = store.connect()
+
+    def page(n, url, text, day):
+        con.execute("INSERT OR IGNORE INTO venues (venue_id, name, lat, lon, cell, website) VALUES (?, 'Q', 1, 1, 'x', ?)", (f"node/gone{n}", url))
+        con.execute("INSERT OR REPLACE INTO page_read (url, hash, owner, read_at, first_read) VALUES (?,?,?,?,?)",
+                    (url, lineage.put_snapshot(con, text), f"node/gone{n}", day, day))
+
+    def closed(day):
+        C.closed_sites(con, day)
+        search._CLOSED_VENUES["at"] = 0
+        return {v[-1] for v in search._closed_venues(con) if v.startswith("node/gone")}
+    notice = "the last day of operation will be sunday, april 26th. thank you all"
+    page(1, "https://p.test/", notice, "2026-12-20")
+    page(1, "https://p.test/menu", "tacos $12", "2026-12-22")
+    page(3, "https://q.test/3", "spring street [permanently closed]", "2026-12-20")                 # two branches, a page each: neither
+    page(4, "https://www.q.test/4", "spring street [permanently closed]", "2026-12-20")
+    page(5, "https://r.test/article/roundup", "bar night heron has closed its doors", "2026-12-20")
+    con.execute("INSERT INTO meta VALUES ('closed:node/gone2', ?)", (json.dumps({"src": "news", "url": "https://s.test/"}),))
+    page(2, "https://s.test/", "tacos $12", "2026-12-20")                                           # made by hand: stays
+    assert closed(today) == {"1", "2"}
+    assert closed("2027-02-01") == {"1", "2"}                                                       # within 90 days of the next april 26
+    page(1, "https://p.test/", "we have permanently closed. thank you all", "2027-02-01")               # reworded: not back for a day
+    assert closed("2027-02-01") == {"1", "2"}
+    page(1, "https://p.test/", "we have a new owner. tacos $12", "2027-02-02")
+    assert closed("2027-02-03") == {"2"}
+    # (2026-12-23) closed for the season: the deals wait for the return the page gives
+    page(6, "https://t.test/", "closed for the season! see you april 2027", "2026-12-20")
+    con.execute("INSERT INTO deals (deal_id, venue_id, scope, title, status, trust) VALUES ('gone6', 'node/gone6', 'venue', '$5 tacos', 'active', 'confirmed')")
+
+    def start():
+        return con.execute("SELECT valid_from FROM deals WHERE deal_id='gone6'").fetchone()[0]
+    assert "6" not in closed(today) and start() == "2027-04-01"
+    page(6, "https://t.test/", "closed for the season! see you march 2027", "2027-01-10")
+    closed("2027-01-10")
+    assert start() == "2027-03-01"
+    page(6, "https://t.test/", "we're napping until march. tacos $5", "2027-02-20")                    # reworded: held to its date
+    closed("2027-02-20")
+    assert start() == "2027-03-01"
+    # a deal that starts by itself the day after a closure still ahead keeps its start
+    page(7, "https://u.test/", "we will be closed december 24 - december 25", "2026-12-20")
+    con.execute("INSERT INTO deals (deal_id, venue_id, scope, title, status, trust, valid_from) VALUES ('gone7', 'node/gone7', 'venue', 'x', 'active', "
+                "'confirmed', '2026-12-26')")
+    for day in (today, today, "2026-12-24"):
+        closed(day)
+        assert con.execute("SELECT valid_from FROM deals WHERE deal_id='gone7'").fetchone()[0] == "2026-12-26", day
+
+
 VENUE = {"venue_id": "node/7", "name": "El Dorado Sports Bar", "addr": "4134 N 67th Ave, Phoenix", "amenity": "bar",
          "website": "https://eldorado.example/", "lat": 33.49, "lon": -112.20}
 

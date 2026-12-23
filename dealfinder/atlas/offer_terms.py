@@ -23,6 +23,10 @@ runs at the write point (writer.write_local, every venue row but the rolling par
              recent one when it fell at most HOLIDAY_PAST_D days before the page was read (an event the page still
              shows after it: the date is past, so rank hides the row and the morning's expiry ends it), else the next
              one
+  over       the offer's own quoted line says when it is over: "today only", "this week only", "this summer", "till
+             labor day", "2nd monday in july". That date is its end (over_of). A relative one counts from the day we
+             FIRST read the line. (A date in the title alone is no end: 8 of 11 past ones were weekly deals the page lists
+             again under their next date)
   calendar   a vendor week calendar ("sunday december 6th ... bottomless mimosas $25", the format rolling.HEAD reads)
              on any stored page of the row's site that lists the row's whole quote: the row's days are the weekdays of
              the headings it stands under, when it stores no days and its own title / summary name no weekday
@@ -43,7 +47,7 @@ from datetime import date, datetime, timedelta, timezone
 
 SOURCE = "offer-terms"
 STATUS = "repaired"
-KINDS = ("pickup", "online", "holiday", "calendar", "weekend", "dish_day")
+KINDS = ("pickup", "online", "holiday", "over", "calendar", "weekend", "dish_day")
 WEEKEND_BEFORE = 600        # "weekend brunch" this close above a brunch row's quote
 HOLIDAY_PAST_D = 45         # a holiday at most this many days before the page was read: the event the page still shows
 
@@ -254,6 +258,79 @@ def holiday_of(row: dict, quotes: list[str], read: date) -> tuple[dict, str] | N
             f"one day: {n} {x.isoformat()} (named in its own words{', already past when read' if x < read else ''})")
 
 
+_DAY = r"(?:mon|tues|wednes|thurs|fri|satur|sun)day"
+_REL = re.compile(rf"\b(?:(today|tonight)|this (week|weekend|{_DAY})(?: night)?) only\b|"
+                  r"\bonly (?:for )?(?:(today|tonight)|this (week|weekend))\b", re.I)
+_SEASON = re.compile(r"\b(?:this|during the)\s+(spring|summer|fall|autumn|winter)\b|"
+                     r"\b(spring|summer|fall|autumn|winter)\s+only\b", re.I)
+_UNTIL = re.compile(r"\b(?:until|till?|through|thru|ends?(?: on)?)\s+(?:the end of\s+)?$", re.I)
+_NTH = re.compile(rf"\b(1st|2nd|3rd|4th|first|second|third|fourth|last)\s+({_DAY})\s+(?:in|of)\s+"
+                  r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", re.I)
+_ORD = {"1st": 1, "first": 1, "2nd": 2, "second": 2, "3rd": 3, "third": 3, "4th": 4, "fourth": 4, "last": -1}
+
+
+# "new this fall" and "starting this winter" are starts, "closed until labor day" is the kitchen's, "until 9/10pm" a clock
+_NOT_END = re.compile(r"\b(?:new|back|start(?:s|ing)|begin(?:s|ning)|closed)\s+(?:this|during the|until|till?|through|thru)\b|"
+                      r"\b\d{1,2}/\d{1,2}\s?[ap]\.?m\b", re.I)
+
+
+_NOT_OFFER = re.compile(rf"\b(?:{_DAY}s?|mon|tue|wed|thu|fri|sat|sun|the|and|off|all|for|only|with|from|happy|hour|specials?|every)\b")
+
+
+def _offer_words(s: str | None) -> set[str]:
+    return set(re.findall(r"[$]\d+|\d+%|[a-z]{3,}", _NOT_OFFER.sub(" ", _fold(s))))
+
+
+def _years(f, read: date) -> list[date]:
+    return [f(y) for y in (read.year - 1, read.year, read.year + 1)]
+
+
+def over_of(row: dict, quotes: list[str], read: date, first: date | None = None) -> tuple[dict, str] | None:
+    """({valid_from, valid_to}, why) for an offer with no stored end whose own quoted line says when it is
+    over (see the module notes), else None. `first`: the day the line was first read, `read` the last. Pure."""
+    from . import discover, past_dated, verify
+    if row.get("valid_to"):
+        return None
+    first, days = first or read, _jl(row.get("days")) or []
+
+    def nearest(f):
+        return min(_years(f, read), key=lambda d: abs((d - read).days)).isoformat()   # (a page kept a year means this year)
+
+    qs = [_fold(q) for q in quotes or [] if q]
+    words = _offer_words(row.get("title"))
+    # a weekly offer ends only by a sentence of its own, any row only by a line of its own (else the date is another
+    # item's, the patio's, the kitchen's)
+    for q in [x for q in qs for x in (re.split(r"[.!?;]\s+|\s[-|/]\s(?!\d)", q) if days else [q])]:
+        if (days or len(qs) > 1) and not words & _offer_words(q):
+            continue
+        q = _NOT_END.sub(" ", q)
+        m = _REL.search(q)
+        said = next(g for g in m.groups() if g).lower() if m else ""
+        if said and not (days and said.startswith("to")):       # (a weekly special keeps its days beside a "today only" one)
+            wd = first.weekday() if said in ("today", "tonight") else 6 if said.startswith("week") else _wd(said)
+            return {"valid_to": (first + timedelta(days=(wd - first.weekday()) % 7)).isoformat()}, \
+                f"{m.group(0)!r}, first read {first.isoformat()}"
+        m = _NTH.search(q)
+        if m:
+            mo, n, wd = discover._MONTHS[m.group(3).lower()], _ORD[m.group(1).lower()], _wd(m.group(2))
+            d = next(d for d in _years(lambda y: _nth(y, mo, wd, n), read) if d >= read - timedelta(days=HOLIDAY_PAST_D))
+            return {"valid_from": d.isoformat(), "valid_to": d.isoformat()}, f"one day a year: {m.group(0)!r}"
+        m = _SEASON.search(q)
+        if m:
+            end = past_dated._SEASON_END[(m.group(1) or m.group(2)).lower()]
+            return {"valid_to": nearest(lambda y: date(y, *end))}, f"{m.group(0)!r}, read {read.isoformat()}"
+        for n, rx, f in _HOL_RX:
+            m = rx.search(q)
+            if m and _UNTIL.search(q[:m.start()]):
+                return {"valid_to": nearest(f)}, f"runs until {n}"
+        # (a re-read after the date used to clear it: discover.expiry_from_text reads only dates still to come)
+        end = (verify._END_MD.search(q) or verify._END_NUM.search(q)) and \
+            verify.past_end_in_text(q, read.isoformat(), first.isoformat())
+        if end:
+            return {"valid_to": end}, f"ended {end} by its own words"
+    return None
+
+
 # ------------------------------------------------------------------------------------------------ weekdays
 def _week_shown(heads) -> bool:
     """The calendar's headings, dated in page order (a month lower than the one before it is the next year's: "december
@@ -354,7 +431,7 @@ def dish_day_of(row: dict) -> tuple[list[int], str] | None:
 
 # ------------------------------------------------------------------------------------------------ one row
 def changes_of(row: dict, quotes: list[str], pages: list[str], urls: list[str], read: date,
-               calendar_pages: list[str] | None = None, kinds: tuple = KINDS) -> list[dict]:
+               calendar_pages: list[str] | None = None, kinds: tuple = KINDS, first: date | None = None) -> list[dict]:
     """Every change the rules make to one row: [{kind, set: {field: new}, why}], in KINDS order, each judged on the
     row as the earlier ones left it. Pure."""
     r = dict(row)
@@ -377,6 +454,12 @@ def changes_of(row: dict, quotes: list[str], pages: list[str], urls: list[str], 
         g = holiday_of(r, quotes, read)
         if g:
             put("holiday", g[0], g[1])
+    if "over" in kinds:
+        # only a line its page still prints: an old quote's "expires 12/4" is not the end of the coupon renewed since
+        now = [_fold(p) for p in pages]
+        g = over_of(r, [q for q in quotes if any(_fold(q) in p for p in now)], read, first)
+        if g:
+            put("over", g[0], g[1])
     for kind, fn in (("calendar", lambda: calendar_days_of(r, quotes, list(calendar_pages or []) + pages)),
                      ("weekend", lambda: weekend_of(r, quotes, page)),
                      ("dish_day", lambda: dish_day_of(r))):
@@ -388,7 +471,17 @@ def changes_of(row: dict, quotes: list[str], pages: list[str], urls: list[str], 
     return out
 
 
-def fill(row: dict, quotes: list[str], page_text: str | None, page_url: str | None, today: str | None) -> list[str]:
+def first_read(con, row: dict, quotes: list[str], read: date) -> date:
+    """The day we first read one of these lines at this venue: a reworded title makes a new row of an old line."""
+    qs = [q for q in quotes or [] if q]
+    at = con.execute(f"SELECT min(d.first_seen) FROM deals d JOIN evidence e ON e.deal_id=d.deal_id WHERE d.venue_id=? AND "
+                     f"(d.deal_id=? OR e.quote IN ({','.join('?' * len(qs))}))",
+                     [row.get("venue_id"), row.get("deal_id"), *qs]).fetchone()[0]
+    return min(read, date.fromisoformat(at[:10])) if at else read
+
+
+def fill(row: dict, quotes: list[str], page_text: str | None, page_url: str | None, today: str | None,
+         con=None) -> list[str]:
     """writer.write_local's step (every venue row but the rolling parser's): the rules on the page the row was just
     read from. Mutates `row`; returns what was set. Off with ATLAS_OFFER_TERMS=0. An owner decision on the row is kept
     by the writer's own rules (overrides are applied on top of the stored row)."""
@@ -399,7 +492,7 @@ def fill(row: dict, quotes: list[str], page_text: str | None, page_url: str | No
     except ValueError:
         read = datetime.now(timezone.utc).date()
     got = changes_of(row, [q for q in quotes or [] if q], [page_text] if page_text else [],
-                     [page_url] if page_url else [], read)
+                     [page_url] if page_url else [], read, first=con and first_read(con, row, quotes, read))
     for c in got:
         row.update(c["set"])
     return [f"{c['kind']}: {c['why']}" for c in got]
@@ -559,7 +652,8 @@ def plan(con, served_only: bool = False, kinds: tuple = KINDS, ids: list[str] | 
             read = datetime.now(timezone.utc).date()
         need_cal = "calendar" in kinds
         calp = _calendar_pages(con, {_host(u) for u, _q in qs}, cal, pages) if need_cal else []
-        ch = changes_of(r, [q for _u, q in qs], texts, [u for u, _q in qs], read, calp, kinds)
+        ch = changes_of(r, [q for _u, q in qs], texts, [u for u, _q in qs], read, calp, kinds,
+                        first_read(con, r, [q for _u, q in qs], read) if over_of(r, [q for _u, q in qs], read) else None)
         if ch:
             out.append({"deal_id": did, "venue_id": r["venue_id"], "title": r["title"], "served": did in served,
                         "found_by": r.get("found_by"), "read": read.isoformat(), "changes": ch,
@@ -605,17 +699,12 @@ def apply(con, p: dict, log: str) -> dict:
             st: dict = {}
             for c in o["changes"]:
                 st.update(c["set"])
-            con.execute(f"UPDATE deals SET {', '.join(k + '=?' for k in st)} WHERE deal_id=?",
-                        [json.dumps(v) if k == "days" else v for k, v in st.items()] + [did])
+            W.set_row(con, did, st)
             if st.get("channel") == "pickup":
                 con.execute("INSERT OR IGNORE INTO tags (deal_id, dim, value) VALUES (?, 'gate', 'pickup_only')", (did,))
                 con.execute("INSERT OR IGNORE INTO tags (deal_id, dim, value) VALUES (?, 'channel', 'pickup')", (did,))
             if st.get("channel") == "online":
                 con.execute("INSERT OR IGNORE INTO tags (deal_id, dim, value) VALUES (?, 'channel', 'online')", (did,))
-            if "days" in st:
-                con.execute("DELETE FROM time_window WHERE deal_id=?", (did,))
-            if {"days", "valid_from", "valid_to"} & set(st):
-                W.write_windows(con, did, False)
             after = _state(con, did)
             writer.log_change(con, did, STATUS, SOURCE, t0, writer.terms_of(con, did), None,
                               reason="; ".join(f"{c['kind']}: {c['why']}" for c in o["changes"]))
@@ -632,7 +721,7 @@ def undo(con, log: str) -> dict:
     """Put back every row of `log` whose state is still what --apply left (fields, windows, gate / channel tags); a
     row changed since by another writer is left alone and counted. Commits."""
     from collections import Counter
-    from . import quote_times, store, writer
+    from . import store, windows as W, writer
     done = Counter()
     entries = [json.loads(x) for x in open(log) if x.strip()]
     for e in reversed(entries):
@@ -644,9 +733,7 @@ def undo(con, log: str) -> dict:
             done["changed_since"] += 1
             continue
         t0 = writer.terms_of(con, did)
-        con.execute(f"UPDATE deals SET {', '.join(k + '=?' for k in _FIELDS)} WHERE deal_id=?",
-                    [b[k] for k in _FIELDS] + [did])
-        quote_times._restore_windows(con, did, b["windows"])
+        W.set_row(con, did, {k: b[k] for k in _FIELDS}, wins=b["windows"])
         for tg in set(a["tags"]) - set(b["tags"]):
             dim, val = tg.split(":", 1)
             con.execute("DELETE FROM tags WHERE deal_id=? AND dim=? AND value=?", (did, dim, val))

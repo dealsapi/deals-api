@@ -346,9 +346,6 @@ def unpriced(row: dict, quotes: list[str]) -> bool:
 # ------------------------------------------------------------------------------------------------ release check
 LINE_MAX = 240          # a block longer than this is one of a page kept as one long line: only the quote's
 REACH = 90              # ... surroundings (this many characters each side) count as its line
-HEAD_UP = 10            # (b) blocks above the quote searched for its block's heading
-ITEMS_DOWN = 60         # (b) blocks below a heading searched for the row's item lines
-HEAD_MAX = 200          # (b) a heading is a block at most this long
 
 
 _CUT_RX = re.compile(r"(?<=[.!?|•·])\s+|\s+(?=[$£€]\s?\d)|\s+(?=\|)")
@@ -852,12 +849,6 @@ def current_page(con, url: str) -> tuple[list[str], str, str | None]:
         if text and str(where or "").split(" ", 1)[-1] > best[2]:
             best = (text, where, str(where or "").split(" ", 1)[-1])
     return (blocks_of(best[0]), full_text(best[0]), best[1]) if best[0] else ([], "", None)
-
-
-def current_blocks(con, url: str) -> tuple[list[str], str | None]:
-    """current_page without the full text: (blocks, where). Reads only."""
-    b, _t, where = current_page(con, url)
-    return b, where
 
 
 def text_read_since(con, url: str, since: str) -> tuple[str, str, str] | None:

@@ -48,15 +48,19 @@ from functools import lru_cache
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
+from .. import who as _who
 from . import answer_fit as _fit
 from . import chain_offers as _chain_offers
 from . import conditions as _conditions
 from . import dishes as _dishes
+from . import fetch_cause as _fetch_cause
 from . import intent as _intent
 from . import market as _market
+from . import menu_items as _menu_items
 from . import menu_prices as _menu
 from . import ontology
 from . import own_source as _own_source
+from . import places as _places
 from . import plain as _plain
 from . import rank as _rank
 from . import scope as _scope
@@ -286,12 +290,14 @@ def _deal_cols(con) -> list[str]:
     return _DEAL_COLS
 
 
-def _nearby(lat: float, lon: float, radius_m: float, ids: list[str] | None = None) -> list[dict]:
+def _nearby(lat: float, lon: float, radius_m: float, ids: list[str] | None = None, known: dict | None = None) -> list[dict]:
     """Venue rows within radius_m, nearest first, each with distance_m (the same contract as venues.nearby; read here
     in one SQLite step, see above). ids: the candidate venues graph.db proposes for this circle (the graph read, on
-    by default; ATLAS_GRAPH_READ=0 turns it off); their rows are read from the store by id and every rule below is applied to them as now."""
+    by default; ATLAS_GRAPH_READ=0 turns it off); their rows are read from the store by id and every rule below is applied to them as now.
+    known: {venue_id: row} of a smaller circle at this point (RINGS): not read again, returned as they are."""
     con = store.connect()
     out = []
+    known = known or {}
     if ids is None:
         dlat = radius_m / 111_000
         dlon = radius_m / (111_000 * max(0.01, math.cos(math.radians(lat))))
@@ -299,10 +305,13 @@ def _nearby(lat: float, lon: float, radius_m: float, ids: list[str] | None = Non
                     (lat - dlat, lat + dlat, lon - dlon, lon + dlon))
     else:
         rows = []
+        ids = [i for i in ids if i not in known]
         for i in range(0, len(ids), 900):
             chunk = ids[i:i + 900]
             rows += _agg(con, _VENUE_COLS, "venues", f"venue_id IN ({','.join('?' * len(chunk))})", chunk)
     for v in rows:
+        if v["venue_id"] in known:
+            continue
         d = store.haversine_m(lat, lon, v["lat"], v["lon"])
         if d <= radius_m:
             v["distance_m"] = round(d)
@@ -334,7 +343,7 @@ def _nearby(lat: float, lon: float, radius_m: float, ids: list[str] | None = Non
             v["branch_of"], v["ghost_of"] = None, ghosts[v["venue_id"]]["peer"]
         if v["branch_of"]:
             v["chain_venue"] = True
-    return out
+    return sorted([*known.values(), *out], key=lambda x: (x["distance_m"], x["venue_id"])) if known else out
 
 
 _CLOSED_DAYS: dict = {"at": 0.0, "map": {}}
@@ -487,6 +496,8 @@ def _read_graph_cached(lat: float, lon: float, radius_m: float, default_state: s
                 notes.extend(hit[3])
             return hit[1], hit[2]
         mine: list = []
+        if fresh and RINGS.get():
+            RINGS.get().clear()                      # (the map was just loaded: the kept circle may lack venues)
         tok = READ_NOTES.set(mine)
         try:
             venues, deals = _read_graph(lat, lon, radius_m, default_state, country)
@@ -654,38 +665,55 @@ READ_NOTES: "_contextvars.ContextVar[list | None]" = _contextvars.ContextVar("at
 # (2026-12-14, serving review) deals_near's first page lists one row a place; a place with more than one offer on at
 # the asked moment (51 North Taproom's happy hour AND its Taco Tuesday, Tuesday 5pm) had the others only on later
 # pages, which no agent reads. Set by public.deals_near_v2: each row then carries `also_here`, up to ALSO_HERE_MAX of the
-# same place's other offers that fit the ask and are on (or start soon) at that moment, one short line each
+# same place's other offers that fit the ask, those on (or starting soon) at that moment first, one short line each
 ALSO_HERE: "_contextvars.ContextVar[bool]" = _contextvars.ContextVar("atlas_also_here", default=False)
 ALSO_HERE_MAX = 2
-_ALSO_HERE_ON = ("on_now", "starts_soon")
+_ALSO_HERE_WHEN = {"on_now": 0, "starts_soon": 0, "later_today": 1, "other_day": 2}      # each line says its day or hours
 
 
-def also_here(page: list[dict], pool: list[dict], shape) -> dict:
-    """{deal_id of a page row: [{id, title, when}]}: the same place's other offers in the ranked `pool` that are not on
-    the page, fit the ask (intent_matched), are not a chain's national offer and are on or about to start at the asked
-    moment (a row whose days are not listed counts when its hours are now). Best first, at most ALSO_HERE_MAX a row.
-    shape: the answer's row shaper (for the title as served). Pure apart from `shape`."""
-    on_page = {d.get("deal_id") for d in page}
+def also_here(page: list[dict], pool: list[dict], shape, shown: list[dict] = (), today: int = 0, dayparts=(),
+              one_day: bool = False) -> dict:
+    """{deal_id of a page row: [{id, title, when}]}: the same place's other offers in the ranked `pool` that are nowhere
+    in the answer (page, shown), depend on no condition (rank.condition_of), are not a chain's national offer and fit the
+    ask's own words (intent_matched): a day it names, and a daypart it names by the line's title, else by its hours. What
+    is on at the asked moment first (a row whose days are not listed counts when its hours are now), then later today,
+    then (2026-12-22) another day; inside each, food before drinks, then the soonest day; at most ALSO_HERE_MAX lines a
+    row. Never the offer of the row or of a line above it in other words or at other hours (discover.says_no_more,
+    near_duplicate, on the titles as served). shape: the answer's row shaper. today: the asked weekday. dayparts: those
+    the ask names. one_day: it names a day or "now". Pure apart from `shape`."""
+    from . import discover as _d, rank as _r
+    said = {d.get("deal_id") for d in (*page, *shown)}
+    places = {(d.get("venue") or {}).get("venue_id") for d in page if not d.get("chain")} - {None}
     by_place: dict = {}
     for x in pool:
-        if x.get("deal_id") in on_page or x.get("chain") or not x.get("intent_matched", True):
+        vid, w = (x.get("venue") or {}).get("venue_id"), x.get("when") or {}
+        n = 0 if x.get("at_status") == "unconfirmed" and w.get("window") == "now" else _ALSO_HERE_WHEN.get(x.get("at_status"))
+        if vid not in places or n is None or x.get("deal_id") in said or x.get("chain") or not x.get("intent_matched", True) or \
+                x.get("rank_tier") in (_r.TIER_STANDING, _r.TIER_SIGNUP) or x.get("needs") or _r.condition_of(x) or \
+                n == 2 and one_day:
             continue
-        st, w = x.get("at_status"), x.get("when") or {}
-        if st not in _ALSO_HERE_ON and not (st == "unconfirmed" and w.get("window") == "now"):
-            continue
-        by_place.setdefault((x.get("venue") or {}).get("venue_id"), []).append(x)
+        named = set(_r._title_dayparts(str(x.get("title") or "")))
+        if dayparts and not (named & set(dayparts) if named else x.get("start_time") or x.get("end_time") or _r.all_day(x)):
+            continue                         # ("lunch special": not "$10 Fireball, Wed, hours not listed")
+        food = "food" in ((x.get("tags") or {}).get("category") or ())
+        wait = min(((d - today) % 7 for d in _d._days_set(x.get("days")) or ()), default=7)
+        by_place.setdefault(vid, []).append((n, not food, wait, -(x.get("score") or 0), x))
+    hours = ("days", "start_time", "end_time", "valid_to")
+    served = lambda x: {**x, "_s": (sx := shape(x)), "title": sx.get("title") or x.get("title")}   # noqa: E731
     out: dict = {}
     for d in page:
-        vid = (d.get("venue") or {}).get("venue_id")
-        extra = sorted(by_place.get(vid, ()) if vid and not d.get("chain") else (),
-                       key=lambda x: -(x.get("score") or 0))[:ALSO_HERE_MAX]
-        if extra:
-            rows = []
-            for x in extra:
-                sx = shape(x)
-                rows.append({"id": sx.get("id") or x.get("deal_id"), "title": sx.get("title") or x.get("title"),
-                             "when": (sx.get("when") or {}).get("text")})
-            out[d.get("deal_id")] = rows
+        here = by_place.get((d.get("venue") or {}).get("venue_id")) if not d.get("chain") else None
+        lines = [served(d)] if here else []
+        for *_, x in sorted(here or (), key=lambda t: t[:4]):
+            if len(lines) > ALSO_HERE_MAX:
+                break
+            x = served(x)
+            again = [(s, {**x, **{k: s.get(k) for k in hours}}) for s in lines]
+            if not any(_d.says_no_more(*a) or _d._offer_words(a[0]["title"]) and _d.near_duplicate(*a) for a in again):
+                lines.append(x)
+        if lines[1:]:
+            out[d.get("deal_id")] = [{"id": x["_s"].get("id") or x.get("deal_id"), "title": x["title"],
+                                      "when": (x["_s"].get("when") or {}).get("text")} for x in lines[1:]]
     return out
 
 
@@ -745,6 +773,7 @@ _cand_lock = threading.Lock()
 # This needs the marker to be whole since the snapshot: every trigger present, the build's epoch, and a highest seq
 # not below the build's (else a restore or an emptied marker); otherwise the store's own read serves.
 CHANGED_MAX = 20_000
+_TOO_MANY = f"more than {CHANGED_MAX} deals changed since the graph build"
 _CHANGED: dict = {"key": None, "rows": ()}
 _changed_lock = threading.Lock()
 
@@ -766,19 +795,19 @@ def _changed_since(con, mark) -> tuple[tuple | None, str | None]:
         key = (str(store.DB), seq, epoch, top)
         with _changed_lock:
             if _CHANGED["key"] == key:
-                return _CHANGED["rows"], None
+                rows = _CHANGED["rows"]
+                return rows, None if rows is not None else _TOO_MANY
         rows = con.execute(
             "SELECT d.deal_id, d.venue_id, v.lat, v.lon FROM row_mark r JOIN deals d ON d.deal_id = r.deal_id "
             "JOIN venues v ON v.venue_id = d.venue_id WHERE r.seq > ? AND d.status = 'active' AND d.scope = 'venue' "
             "LIMIT ?", (seq, CHANGED_MAX + 1)).fetchall()
     except sqlite3.Error as e:
         return None, f"the store's change marker could not be read ({type(e).__name__})"
-    if len(rows) > CHANGED_MAX:
-        return None, f"more than {CHANGED_MAX} deals changed since the graph build"
-    rows = tuple((r[0], r[1], r[2], r[3]) for r in rows)
+    # (2026-12-22) too many is kept too (rows None): the query takes 140 ms and ran again on every read
+    rows = tuple((r[0], r[1], r[2], r[3]) for r in rows) if len(rows) <= CHANGED_MAX else None
     with _changed_lock:
         _CHANGED.update(key=key, rows=rows)
-    return rows, None
+    return rows, None if rows is not None else _TOO_MANY
 
 
 def _graph_candidates(lat: float, lon: float, radius_m: float):
@@ -853,7 +882,7 @@ def _graph_candidates(lat: float, lon: float, radius_m: float):
 # change marker (store.row_mark) says the deal has not changed since the build's snapshot. A deal marked after it is
 # read wholly from the store on every ask, as before; tier and holds are re-read for every row on every ask (tiers.load)
 # and the venue rows always are (_nearby). Off unless the build carries a row_mark_seq and the store has every trigger.
-CONTENT_MAX = 15_000                     # deals kept (~16 KB each: ~240 MB), oldest out first (review of #225)
+CONTENT_MAX = 20_000                     # deals kept (~16 KB each: ~320 MB), oldest out first; WARM_METROS hold 16,400 (2026-12-22)
 _CONTENT: dict = {"build": None, "rows": {}}
 _content_lock = threading.Lock()
 _ECOLS = ("deal_id", "url", "host", "kind", "quote", "source_date", "page_confirmed", "checked_at")
@@ -941,11 +970,30 @@ def _deal_content(con, cand) -> dict | None:
     return {"rows": out, "clean": set(hits), "pk": hits}
 
 
+# (2026-12-22) deals_near widens its circle ring by ring (3, 5, 10, 25 miles), and each ring read the ones inside it again.
+# While set (public.deals_near_v2, one dict a request), the widest circle read at a point is kept, and a wider one there
+# reads only what it adds: a venue's row and its own deals do not depend on the radius. Chain offers do (the nearest
+# branch), so they are attached anew each time.
+RINGS: "_contextvars.ContextVar[dict | None]" = _contextvars.ContextVar("atlas_rings", default=None)
+
+
+# (2026-12-22) set by the same caller for every circle but its widest: how many options an answer needs to be used. A find
+# answer that holds all its rows and fewer than that is thrown away for a wider circle, so its alternatives are not looked for
+NEEDED: "_contextvars.ContextVar[int]" = _contextvars.ContextVar("atlas_needed", default=0)
+
+
 def _read_graph(lat: float, lon: float, radius_m: float, default_state: str | None = None,
                 country: str | None = None) -> tuple[list[dict], list[dict]]:
     con = store.connect()
     cand = _graph_candidates(lat, lon, radius_m)
-    venues = _nearby(lat, lon, radius_m, ids=cand[0] if cand else None)
+    rings, at_point = RINGS.get(), (lat, lon, str(store.DB))
+    inner = rings.get(at_point) if rings is not None else None
+    if inner is not None and inner["radius_m"] > radius_m:
+        inner = rings = None                         # (a smaller circle than the one kept: read as ever)
+    known = {v["venue_id"]: v for v in inner["venues"]} if inner else {}
+    if cand and inner:
+        cand = (cand[0], tuple(i for i in cand[1] if i not in inner["read"]), *cand[2:])
+    venues = _nearby(lat, lon, radius_m, ids=cand[0] if cand else None, known=known)
     by_id = {v["venue_id"]: v for v in venues}
     dcols = _deal_cols(con)
     deals: list[dict] = []
@@ -968,12 +1016,14 @@ def _read_graph(lat: float, lon: float, radius_m: float, default_state: str | No
                              f"d.status='active' AND d.scope='venue' AND d.deal_id IN ({','.join('?' * len(chunk))})", chunk)
     for r in rows:
         v = by_id.get(r["venue_id"])
-        if v is not None:
+        if v is not None and r["venue_id"] not in known:
             deals.append({**r, "venue": v})
+    read = {d["deal_id"] for d in deals}
     # (plan PR 25) one order whichever read found them: nearest venue first, then by id. SQLite's plan order for the box
     # join is not one the graph read can repeat, and ranking breaks some ties by list order (relevance set: 25 of 103
     # answers differed on order alone before this)
-    deals.sort(key=lambda d: (d["venue"].get("distance_m") or 0, d["venue"]["venue_id"], d["deal_id"]))
+    order = lambda d: (d["venue"].get("distance_m") or 0, d["venue"]["venue_id"], d["deal_id"])  # noqa: E731
+    deals.sort(key=order)
     # brand deals reach only branches of their chain (chain_offers.is_branch, set on each venue by _nearby)
     bks = sorted({v["branch_of"] for v in venues if v.get("branch_of")})
     kinds = {bk: _verify.brand_kind(bk) for bk in bks}
@@ -1067,6 +1117,13 @@ def _read_graph(lat: float, lon: float, radius_m: float, default_state: str | No
         d["_pk"] = pk
         if isinstance(d.get("days"), str):
             d["days"] = _rank._jlist(d["days"])
+    if rings is not None:
+        mine = [d for d in deals if d["deal_id"] in read]
+        if inner:
+            mine = sorted(inner["deals"] + mine, key=order)
+            deals = mine + [d for d in deals if d["deal_id"] not in read]
+            read |= inner["read"]
+        rings[at_point] = {"radius_m": radius_m, "venues": venues, "deals": mine, "read": read}
     return venues, deals
 
 
@@ -1171,6 +1228,8 @@ def _record_seen(client: str | None, ids: list[str]) -> None:
 def _log(lat: float, lon: float, intent: dict, n: int, coverage: str, t0: float) -> None:
     # (2026-12-21, dealfinder/growth.py) the public server's ask counts by cell and surface, kept out of the snapshot
     from .. import growth
+    if growth.SURFACE.get() == growth.FOLLOW_UP:
+        return
     growth.note_ask(store.cell_of(round(lat, 2), round(lon, 2)))
     _enqueue_write("INSERT INTO requests (at, lat2, lon2, cell, intent, n_deals, coverage, wall_ms) VALUES (?,?,?,?,?,?,?,?)",
                    [(store.now_iso(), round(lat, 2), round(lon, 2), store.cell_of(round(lat, 2), round(lon, 2)),
@@ -1525,7 +1584,19 @@ _OUTING_WORDS = set("nightlife night nights club clubs clubbing dance dancing dj
                     "mlb nhl ufc sports sport game games gameday watch crawl crawls hopping outdoor outdoors outside "
                     "seating patio patios rooftop rooftops waterfront view views dog dogs pet pets friendly live music "
                     "band bands karaoke trivia comedy bingo group groups large weekly daily local nearby best good top "
-                    "new popular".split())
+                    "new popular weekday weekdays weeknight weeknights weekend weekends everyday "
+                    "chain chains national big major".split())
+_NOT_CHAIN = {"independent", "independently", "owned"}
+
+
+def chain_said(q: str, parsed: dict) -> str | None:
+    """"chain" / "local" (query.CHAIN) when the words nothing else read ask for chains, or for places that are not one."""
+    left = set(_name_tokens(parsed.get("leftover"))) - {"not", "no", "without"}
+    if left - _OUTING_WORDS - _NOT_CHAIN:
+        return None
+    if left & {"chain", "chains"}:
+        return "local" if re.search(r"\b(?:no|not|non|without|avoid|except)\b.*\bchains?\b", q, re.I) else "chain"
+    return "local" if left & _NOT_CHAIN else None
 
 
 def unknown_venue(q: str | None, parsed: dict) -> str | None:
@@ -1864,10 +1935,11 @@ def map_state(lat: float, lon: float, radius_m: float) -> str:
 READ_OUTCOMES = ("screened_none", "new", "unchanged_304", "unchanged_hash", "changed", "thin", "rebaselined", "linked")
 # (review of #55) a 'screened_none' row is a read only when the site was read and held no offer (screen.py `error`
 # no_offers / no_offer_stored). One the screen could not read (refused, robots, failed, unreadable, script_only, or a
-# URL that is not the venue's own site) is not a read: 6,787 of the 14,828 screened_none rows on the 11-23 copy. A dead
-# or parked site, or a closed venue, has no site to read: it leaves the count of venue websites
-SCREEN_UNREAD = ("refused", "robots", "failed", "unreadable", "script_only", "not_own_site")
-SCREEN_GONE = ("dead", "parked", "closed")
+# URL that is not the venue's own site) is not a read: 6,787 of the 14,828 screened_none rows on the 11-23 copy. A closed
+# venue, a parked name and a site `dead` fetch_cause.DEAD_AFTER times in a row have no site to read: they leave the count of
+# venue websites. (2026-12-22, docs/DECISIONS.md "A site that did not open was not read") Not on one failure: it may be ours
+SCREEN_UNREAD = ("refused", "robots", "failed", "unreadable", "script_only", "unreached", "not_own_site", "dead")
+SCREEN_GONE = ("closed", "parked")
 READ_SHARE = 0.5                        # this share of the circle's venue websites read: the area counts as searched
 READS_TTL_S = 300.0    # the read index is rebuilt this often, and at once when an onboarding ends (_areas_sig)
 _READS: dict = {"until": 0.0, "db": None, "sig": None, "hosts": {}, "gone": set(), "areas": []}
@@ -1920,7 +1992,8 @@ def _read_index(force: bool = False) -> dict:
             con = store.connect()
             q = ",".join("?" * len(READ_OUTCOMES))
             for url, at, outcome, err in con.execute(
-                    f"SELECT url, checked_at, outcome, error FROM page_watch WHERE scope='venue' AND checked_at IS NOT "
+                    f"SELECT url, checked_at, outcome, CASE WHEN error='dead' AND checks >= {_fetch_cause.DEAD_AFTER} THEN 'closed' "
+                    f"ELSE error END FROM page_watch WHERE scope='venue' AND checked_at IS NOT "
                     f"NULL AND outcome IN ({q})", READ_OUTCOMES):
                 h = _verify.host_of(url)
                 if not h:
@@ -2632,6 +2705,7 @@ def _shape(d: dict, evidence: list[dict], brand_names: dict, full: bool = False,
            # price", "at a burrito place", "in the app")
            # (best mode: the note is the label, with "not percent-off" when the row is not the asked kind of deal)
            "group": d.get("group"),
+           "fits": d.get("fits"),                 # why it comes early for the group or family asked for (who.py)
            "label": d.get("label") or "; ".join(x for x in (d.get("note"), d.get("dtype_note")) if x) or None,
            # the asked item, when it is in the deal's item list rather than its title ("pizza" in an oyster happy hour)
            "matched_item": ({**d["matched_item"], "name": _money_text(_cut(_clean(d["matched_item"]["name"], 80), 60), d)}
@@ -2783,6 +2857,9 @@ def _shape(d: dict, evidence: list[dict], brand_names: dict, full: bool = False,
         # (2026-12-15, random-city eval) a deal limited to some days names them wherever its time is said: five
         # Tuesday-only Baltimore rows read "times not confirmed" with no "Tuesday" (right that day, wrong on any other)
         out["when"] = {**out["when"], "text": name_days(out["when"]["text"], d)}
+        who = _rank.condition_of(d) or ""
+        if who.endswith(" only") and who not in out["when"]["text"]:      # ("price as listed" replaced the ranker's words)
+            out["when"]["text"] += f"; {who}"
     if d.get("past_dated"):
         # (2026-12-21) said wherever the row is served: its own source carries a past date (atlas/past_dated.py)
         out["label"] = "; ".join(x for x in (out.get("label"), f"{d['past_dated']}, may have changed") if x)
@@ -3078,6 +3155,8 @@ THIN_NOTE = _plain.pick("Few local deals are known here.",
 # local spots "have not been checked". UNREAD_MARK is the phrase every unread sentence carries (MCP instructions).
 UNREAD_MARK = "not been checked"
 UNREAD_NOTE = "Local spots here have not been checked for deals: too few of their websites were read."
+PART_READ_NOTE = ("Most local spots here have not been checked for deals: {read} of the {sites} venue websites within {km} "
+                  "could be read.")
 # (2026-11-27) no venue in the circle and part of its map never loaded: the point is outside the local OSM extract (or
 # the extract is missing or out of date) and Overpass is off, so the map itself is missing here, not just the reads
 NO_MAP_NOTE = ("Local spots here have not been checked for deals: the map of venues is not loaded for this area "
@@ -3286,7 +3365,7 @@ def _say(deals: list[dict], also: list[dict], raws: dict, cov: dict, area: str, 
         if st == "no_venues":
             return f"There are no restaurants, cafes or bars on the map within {km} of this spot, so there is nothing to search."
         if st == "partial":
-            # (2026-11-26) partial is always an area not (or under half) read: coverage.note is UNREAD_NOTE
+            # (2026-11-26) partial is always an area not (or under half) read: coverage.note is UNREAD_NOTE or PART_READ_NOTE
             lead = "" if UNREAD_MARK in (note or "") else f"Local spots in {area} have not been checked. "
             return _cut(lead + (note or UNREAD_NOTE) + _plain.pick("", " This is not a 'no deals' answer."), SAY_MAX)
         if focus and focus.get("name"):
@@ -3320,7 +3399,7 @@ def _say(deals: list[dict], also: list[dict], raws: dict, cov: dict, area: str, 
     dp_word0 = {"breakfast": "breakfast", "late_night": "late-night"}.get(dp0) if not (
         intent.get("items") or intent.get("cuisines") or intent.get("categories")) else None
     if not deals and chains:
-        lead = unread if local_pending else f"{no_local}; chain offers: "
+        lead = unread if local_pending else "Chain offers nearby: " if intent.get("chain") == "chain" else f"{no_local}; chain offers: "
         if dp_word0 and not local_pending and known:
             lead = f"Few {dp_word0} deals near here {then}; a chain option: "
         out = fill("", lead, say_chains[:3], room)
@@ -3358,7 +3437,7 @@ def _say(deals: list[dict], also: list[dict], raws: dict, cov: dict, area: str, 
     out = None
     tail_done = False
     if only_chains:
-        lead = unread if local_pending else f"{no_local}; chain offers: "
+        lead = unread if local_pending else "Chain offers nearby: " if intent.get("chain") == "chain" else f"{no_local}; chain offers: "
         if _plain.on() and not local_pending and known and any(_plain.stand(d["when"]) == "maybe" for d in deals):
             lead = "Chain offers nearby: "
     elif _plain.on():
@@ -3507,7 +3586,7 @@ def find_group_label(group: str, intent: dict, near_m: float | None = None) -> s
             "menu_price": "Menu prices (what it costs, not deals)", "whole_pie": "Whole pies",
             "venue_match": f"Other deals at {w} places", "another_day": "Another day",
             "walk_in": "Walk-in deals (no " + "/".join((intent or {}).get("channels") or ["such"]) + " terms known)",
-            "gated": "App, rewards and delivery offers",
+            "gated": "Offers with a condition (app, rewards, delivery, a group)",
             "farther": f"Farther than {(near_m or 1200) / 1000:g} km"}.get(group, group)
 
 
@@ -3515,7 +3594,7 @@ _FIND_COUNT_WORDS = {"match_now": ("more on now", "more on then"), "match_later"
                      "everyday": ("everyday price", "everyday price"), "whole_pie": ("whole-pie deals", "whole-pie deals"),
                      "venue_match": ("at {w} places", "at {w} places"),
                      "another_day": ("on other days", "on other days"), "walk_in": ("walk-in", "walk-in"),
-                     "gated": ("app or rewards offers", "app or rewards offers"),
+                     "gated": ("with a condition", "with a condition"),
                      "farther": ("farther away", "farther away")}
 
 
@@ -3658,7 +3737,7 @@ def _name_says_other_kind(v: dict, intent: dict) -> bool:
     return bool(asks)
 
 
-GROUP_NOTE = "No family or group deal is known nearby; these are one-person offers. "
+GROUP_NOTE = "No {} deal is known nearby; these are one-person offers. "
 
 
 def group_note(say: str, shaped: list[dict], raws: dict, intent: dict, also: list[dict] | None = None,
@@ -3667,26 +3746,26 @@ def group_note(say: str, shaped: list[dict], raws: dict, intent: dict, also: lis
     row is one person's format (rank.GROUP_SINGLE: a personal pizza, a meal deal, a value menu) says so plainly
     first. When the answer holds an offer made for a group (a family meal, a bundle, food for several, a "2 or more"
     order) in a later group (an everyday price, later that day, a third party's report), that one is named first ("For
-    a group: ..."); else "No family or group deal is known nearby". The "Also: ..." tail gives way when the sentence
+    a group: ..."); else "No group deal is known nearby" (or family: who.py). The "Also: ..." tail gives way when the sentence
     is full."""
     if not intent.get("group") or intent.get("couple") or not shaped or not say:
         return say                      # (review of #56: a couple's ask is not told "these are one-person offers")
     raw = raws.get(shaped[0].get("id")) or {}
-    if not raw or _rank.group_fit(_rank.profile(raw), raw) != _rank.GROUP_SINGLE:
+    if not raw or _rank.group_fit(_rank.profile(raw), raw, intent) != _rank.GROUP_SINGLE:
         return say
-    grp = None
+    grp, family = None, intent.get("family")
     for d in shaped[1:] + list(also or []):
         r = raws.get(d.get("id")) or {}
         p = _rank.profile(r) if r else {}
-        if r and (p["family"] or p["party"] or (p["min_qty"] or 0) >= 2):
+        if r and (_rank.group_fit(p, r, intent) < 1 or (p["min_qty"] or 0) >= 2 or not family and p["party"]):
             grp = d
             break
     if grp is None:
-        head = GROUP_NOTE
+        head = GROUP_NOTE.format("family" if family else "group")
     else:
         how = "; ".join(x for x in (grp.get("label") or (grp.get("when") or {}).get("text"),
                                      distance_text(grp["venue"]["distance_m"], tz_name)) if x)
-        head = f"For a group: {_offer(grp, raws.get(grp.get('id')), 60)} at {grp['venue']['name']} ({_cut(how, 90)}). " \
+        head = f"For a {'family' if family else 'group'}: {_offer(grp, raws.get(grp.get('id')), 60)} at {grp['venue']['name']} ({_cut(how, 90)}). " \
                f"One-person offers: "
         say = say[:1].lower() + say[1:]
     if len(head) + len(say) > SAY_MAX:
@@ -3726,7 +3805,7 @@ def _say_find(deals: list[dict], also: list[dict], raws: dict, cov: dict, area: 
             "venue_match": f"No {w} deals known near here; at {w} places: ",
             "another_day": f"No {w} deals {'then' if shifted else 'today'}; coming up: ",
             "walk_in": f"No {w} deals known near here; walk-in instead: ",
-            "gated": f"Only app or rewards offers for {w} near here: ",
+            "gated": f"Only {'app or rewards offers' if deals[0].get('needs') else 'offers with a condition'} for {w} near here: ",
             "farther": f"No {w} deals known within {km}; farther: "}.get(g0, "")
     plain = _plain.on()
     where_now = _plain.stand(deals[0]["when"])
@@ -4349,17 +4428,22 @@ def menu_say(say: str, menu: list[dict], raws: dict, intent: dict, tz_name: str)
     ..."), in the longest form that fits SAY_MAX: two, one, then only their count; nothing when none fits."""
     item = (intent.get("items") or [""])[0]
     n = len(menu)
+    head = "Regular menu prices" if any(m["id"].startswith("menu:") for m in menu) else "Menu prices"
     forms = []
     for k, cap in ((2, 48), (1, 48), (1, 32)):
         pieces = [_one(m, raws.get(m["id"]), tz_name, False, item, cap) for m in menu[:k]]
         more = f" (+{n - k} more)" if n > k else ""
-        forms.append(" Menu prices, not deals: " + "; ".join(pieces) + more + ".")
-    forms.append(f" Plus {n} menu price{'s' if n != 1 else ''} nearby (not deals).")
+        forms.append(f" {head}, not deals: " + "; ".join(pieces) + more + ".")
+    forms.append(f" Plus {n} {'regular ' if head != 'Menu prices' else ''}menu price{'s' if n != 1 else ''} nearby (not deals).")
     say = say.rstrip()
+    if head != "Menu prices":
+        # (2026-12-23) the pilot's prices are always said, never at the cost of a deal: a full `say` gives up "5 places
+        # nearby without a known deal." for them, and their count may run past SAY_MAX
+        say = say if len(say) + len(forms[-1]) <= SAY_MAX else re.sub(r" \d+ places? nearby without a known deal\.", "", say)
     for bit in forms:
         if len(say) + len(bit) <= SAY_MAX:
             return say + bit
-    return say
+    return say + forms[-1] if head != "Menu prices" else say
 
 
 def tier_lead(rows: list[dict]) -> list[dict]:
@@ -4392,7 +4476,7 @@ def tier_lead(rows: list[dict]) -> list[dict]:
         if not chain and rt == _rank.TIER_NOW_NEAR:
             rt = _rank.TIER_NOW
         # (2026-11-21) an offer for a group fits one person's ask worse than any one-person row (rank `_for_group`)
-        ask = (0 if d.get("_for_group") else 1, w.get("intent_fit", 1.0), 0 if d.get("dtype_note") else 1,
+        ask = (0 if d.get("_for_group") else 1, -d.get("_feeds", 1), w.get("intent_fit", 1.0), 0 if d.get("dtype_note") else 1,
                0 if d.get("venue_match") else 1, -rt)
         return ask if chain else ask + (w.get("time_fit", 1.0),)
 
@@ -4462,6 +4546,10 @@ def _label_for(lat: float, lon: float, network: bool, budget_s: float) -> str | 
 GC_THRESHOLD = (50_000, 20, 20)
 INDEX_REFRESH_S = 60.0               # the refresher rebuilds an index this long before it would expire
 WARM_RADIUS_M = 75_000                # one circle per 1-degree cell with served deals covers the cell
+# the metros we lead with (as citypages.BIG): their widest circle is read last, so its rows are the ones kept (CONTENT_MAX)
+WARM_METROS = ("San Francisco, CA", "Oakland, CA", "San Jose, CA", "New York, NY", "Los Angeles, CA", "Chicago, IL",
+               "Miami, FL", "San Diego, CA", "Phoenix, AZ", "Tucson, AZ")
+WARM_METRO_M = 40_234                 # 25 miles, the widest deals_near looks
 
 
 def serving_gc() -> None:
@@ -4482,8 +4570,8 @@ def warm(budget_s: float | None = None, freeze: bool = False) -> dict:
     indexes, ghost branches, closed days, compiled patterns, rank.profile per deal version, menu-price kinds, chain
     serves), so answers do not change; it writes nothing (a probe search: no request log, no seen history, no demand
     rows). One probe search at the densest cell, then the graph read and rank_all over every 1-degree cell that
-    holds a served deal, densest first, until `budget_s`. freeze: then collect and gc.freeze() what is left (the
-    serving process). Returns {cells, rows, seconds}."""
+    holds a served deal, densest first, until `budget_s`; without a budget, then the widest circle of each WARM_METROS.
+    freeze: then collect and gc.freeze() what is left (the serving process). Returns {cells, rows, seconds}."""
     t0 = time.monotonic()
     out = {"cells": 0, "rows": 0, "seconds": 0.0}
     try:
@@ -4504,6 +4592,12 @@ def warm(budget_s: float | None = None, freeze: bool = False) -> dict:
         out["cells"] += 1
         out["rows"] += n
         WARM_STATE["cells"] = out["cells"]
+    for name in reversed(WARM_METROS) if budget_s is None else ():
+        try:                             # an extra: a metro that fails must not fail the warm-up, which stops a switch
+            at = _places.read(name)["place"]
+            search(at["lat"], at["lon"], intent="prime rib", radius_m=WARM_METRO_M, _max_radius_m=WARM_METRO_M, _probe=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"atlas: {name} not warmed ({type(e).__name__}: {e})", file=sys.stderr)
     if freeze:
         import gc
         gc.collect()
@@ -4557,7 +4651,8 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
            label: str | None = None, discover=None, strict_when: bool = True, fields: str | None = None,
            everyday: str | None = None, context: str | None = None, _now=None, _moved: dict | None = None,
            _place_note: dict | None = None, _follow: dict | None = None, _not_venue: tuple | None = None,
-           _probe: bool = False, _typed: dict | None = None, _max_radius_m: float | None = None) -> dict:
+           _probe: bool = False, _typed: dict | None = None, _max_radius_m: float | None = None,
+           _for: dict | None = None) -> dict:
     """Best food and drink deals near a point. See the module docstring and docs/ATLAS.md for the response shape.
     Lean by default: per deal, `why` lists value plus only the factors below 0.9, `items` and `summary` are left out
     when the title already says it, `when.minutes` is absent when the hours are not known, empty fields are omitted.
@@ -4712,6 +4807,9 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     words = None
     if q_text and q_text.strip():
         focus = venue_focus(q_text, venues_all, deals_all, names)
+        if focus and set(_name_tokens(focus["phrase"])) <= _OUTING_WORDS | _NOT_CHAIN and \
+                re.search(rf"\b{re.escape(focus['phrase'])} (?:chains?|restaurants)\b", q_text):
+            focus = None                             # "independent restaurants" is a kind of place, not The Independent
         if _moved is None:
             # The caller's position is known, so words are a place only after an explicit "in / near / around X" (a
             # venue's name follows "at"; a bare name is a venue or nothing: "Joe's Shanghai" never moves the search).
@@ -4739,7 +4837,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
                     return search(spot["lat"], spot["lon"], when=when, intent=rest, radius_m=radius_m, limit=limit, exclude=exclude,
                                   client=client, wait_s=wait_s, label=spot["label"], discover=discover, strict_when=strict_when,
                                   fields=fields, everyday=everyday, _now=_now, _moved={"lat": round(lat, 5), "lon": round(lon, 5), "words": words},
-                                  _place_note=note, _follow=follow, _not_venue=tuple(not_venue["said"]))
+                                  _place_note=note, _follow=follow, _not_venue=tuple(not_venue["said"]), _for=_for)
                 q_text, focus = rest, None           # the place is where the caller already is: the rest is the ask
             elif not focus:
                 hint = why or f"'{_clean(words, 40)}' was not found as a place near here, so this is for your position."
@@ -4787,17 +4885,17 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
                     if prev.get("when") is not None and _intent._clock_time(core.lower()) is None \
                             and not _intent._FOLLOW_NOW.search(core) and cur.get("daypart_source") != "text":
                         w = w.replace(hour=prev["when"].hour, minute=prev["when"].minute)   # "make it saturday": same hour
-                    parsed.update(when=w, when_source=cur["when_source"], about_now=False)
+                    parsed.update(when=w, when_source=cur["when_source"], about_now=False, span=cur.get("span"))
                 elif _intent._FOLLOW_NOW.search(core) or _intent._WEEKDAY_RX.search(core):
                     # "now", "today", or a day that is today: q's moment wins, and it is now
-                    parsed.update(when=None, when_source="now", about_now=True)
+                    parsed.update(when=None, when_source="now", about_now=True, span=None)
                 if cur.get("max_price") is not None:
                     parsed.update(max_price=cur["max_price"], max_price_strict=cur["max_price_strict"])
                 if parsed.get("daypart_source") == "clock":
                     parsed["dayparts"] = [_intent.daypart_at(parsed.get("when") or ref)]
             elif "when" in follow["carried"] and parsed.get("when") is None:
                 # a new thing (or "anything else") for the same moment: the previous ask's day and time carry over
-                parsed.update(when=prev["when"], when_source=prev["when_source"], about_now=False)
+                parsed.update(when=prev["when"], when_source=prev["when_source"], about_now=False, span=prev.get("span"))
                 if parsed.get("daypart_source") == "clock":
                     parsed["dayparts"] = [_intent.daypart_at(prev["when"])]
     if q_text is not None and not focus and not words and _moved is None:
@@ -4809,15 +4907,19 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
                 parsed = _intent.parse("", ref)
                 hint = (f"No venue called '{unknown}' is known near here, so these are the deals around your position. "
                         "To search somewhere else, say 'near <place>' or send place=.")
+            elif said_chain := chain_said(q_text, parsed):
+                parsed = {**parsed, "chain": said_chain, "leftover": ""}
             else:
                 hint = (f"'{_clean(parsed['leftover'], 40)}' was not recognised as a venue near here, so this is for "
                         "your position. To search somewhere else, say 'near <place>' or send place=.")
+    if _for:                                         # group, group_size, family sent beside words (GET /v2/deals)
+        parsed = _who.apply(dict(parsed), **_for)
     w_q = parsed.get("when")
     if w_q is not None and parsed.get("when_source") == "text" and not now - WHEN_PAST <= w_q <= now + WHEN_FUTURE:
         # a day in the words beyond what deals are known for ("nye drinks" in November): said, and answered for now
         hint = (f"The words point at {w_q.strftime('%a %b')} {w_q.day}, more than {WHEN_FUTURE.days} days away; deals are "
                 "only known for about now, so this is for now." + (f" {hint}" if hint else ""))
-        parsed = {**parsed, "when": None, "when_source": "now", "about_now": True}
+        parsed = {**parsed, "when": None, "when_source": "now", "about_now": True, "span": None}
     said = [f"'{_clean(a, 24)}' as '{b}'" for a, b in (parsed.get("read_as") or [])[:3]]
     ex = parsed.get("exclude") or {}
     left_out = [*ex.get("items", []), *ex.get("cuisines", []), *(("bars" if c == "drinks" else c) for c in ex.get("categories", []))]
@@ -4841,7 +4943,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         keep = lambda ds: [d for d in keep_w(ds) if (d.get("venue") or {}).get("venue_id") not in gone_v  # noqa: E731
                            and not gone_b & {d.get("brand_key"), (d.get("venue") or {}).get("brand_key")}]
         deals_all = keep(deals_all)
-    if _typed and (any(_typed.get(k) for k in ("venue", "brand", "tier", "trust", "venue_kind", "chain", "avoid"))
+    if _typed and (any(_typed.get(k) for k in ("venue", "brand", "tier", "trust", "venue_kind", "avoid"))
                    or (_typed.get("exclude") or {}).get("offers")):
         # a typed query's own filters (step 3): only these venues or chains, only these serving tiers or trust kinds.
         # Before ranking, wherever rows are read from, so pages, totals and `next` are of the filtered set. A chain
@@ -4851,7 +4953,6 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         t_off = [i for i in (_typed.get("exclude") or {}).get("offers") or () if i in ontology.DISH]
         # (2026-12-08, plan PR 13) deals_near's place kind, chain or local, and conditions to avoid
         t_kind = {a for k in _typed.get("venue_kind") or () for a in _query.VENUE_KINDS[k]}
-        t_chain = _typed.get("chain")
         t_gates = {g for k in _typed.get("avoid") or () for g in _query.AVOID[k][0]}
         t_conds = {c for k in _typed.get("avoid") or () for c in _query.AVOID[k][1]}
 
@@ -4861,11 +4962,11 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
                 return False
             if t_kind and str(v.get("amenity") or "") not in t_kind:
                 return False
-            if t_chain and (_rank.is_chain_offer(d) or bool(_rank.branch_of(v))) != (t_chain == "chain"):
-                return False
             if t_gates and t_gates & set((d.get("tags") or {}).get("gate") or ()):
                 return False
             if t_gates & {"code"} and d.get("code"):
+                return False
+            if "pickup_only" in t_gates and d.get("channel") in ("pickup", "delivery", "online"):
                 return False
             if t_conds:
                 conds = d.get("chain_conditions") if "offer" in d else _conditions.for_row(d)
@@ -4878,6 +4979,15 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
             return not tr or _rank.trust_kind(d) in tr
         keep = lambda ds: [d for d in keep_t(ds) if _typed_ok(d)]  # noqa: E731
         deals_all = keep(deals_all)
+    if parsed.get("group_size"):                     # offers whose own terms exclude that many people
+        keep_p = keep
+        keep = lambda ds: [d for d in keep_p(ds) if _who.seats(d, parsed["group_size"])]  # noqa: E731
+        deals_all = keep(deals_all)
+    if want := parsed.get("chain"):
+        keep_c = keep
+        keep = lambda ds: [d for d in keep_c(ds) if (_rank.is_chain_offer(d) or bool(_rank.branch_of(d.get("venue") or {})))  # noqa: E731
+                           == (want == "chain")]
+        deals_all = keep(deals_all)
     if no_everyday:
         # (2026-11-29, owner decision) `everyday=exclude` leaves out every everyday row (standing prices)
         keep0 = keep
@@ -4887,6 +4997,12 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     # the deals (nor offered as an alternative, a farther row or a far-ring answer: `keep` leaves it out wherever rows
     # are read from), and is listed apart under `menu_prices`, after the deals. Coverage still counts it (deals_cov)
     menu_all: list[dict] = []
+    menu_own: list[dict] = []
+    if _menu_items.on():                             # (2026-12-23, atlas/menu_items.py) pilot
+        try:
+            menu_own = keep(_menu_items.rows_near(con, venues_all, parsed, now))
+        except Exception:  # noqa: BLE001 - an extra, never a reason to fail the answer
+            menu_own = []
     if _menu.on():
         # (copies: the graph's rows are shared by the cache and never mutated)
         menu_all = [{**d, "menu_kind": k} for d in deals_all for k in [_menu.row_kind(d)] if k]
@@ -4894,13 +5010,15 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
             deals_all = [d for d in deals_all if not _menu.row_kind(d)]
             keep_m = keep
             keep = lambda ds: [d for d in keep_m(ds) if not _menu.row_kind(d)]  # noqa: E731
-    if _fit.event_rule_on() and _fit.food_ask(parsed) and not focus:
-        # (2026-12-21; atlas/answer_fit.py) free entry, free pool, half-off games: no answer to a lunch or food ask,
-        # wherever rows are read from. An event or nightlife ask, a plain "deals" ask and a named place keep them
+        menu_all += menu_own
+    if _fit.event_rule_on() and not _fit.activity_ask(parsed) and not focus:
+        # (2026-12-21; 2026-12-22 for every ask, services too; atlas/answer_fit.py) free entry, free pool, a massage, a
+        # hotel rate: nothing to eat or drink, wherever rows are read from. An ask that names such a thing and a named
+        # place keep them
         keep_e = keep
-        keep = lambda ds: [d for d in keep_e(ds) if not _fit.event_only(d)]  # noqa: E731
+        keep = lambda ds: [d for d in keep_e(ds) if not _fit.not_food(d)]  # noqa: E731
         deals_all = keep(deals_all)
-    intent = parsed
+    intent = {**parsed, "span": None} if asked is not None else parsed      # (`when=` is a moment, whatever the words say)
     # "what, near me" (an item, a meal, food, a way of ordering) is find mode: grouped, filled to 15 (rank.rank_find);
     # everything else, and an ask that names a venue, is the best deal right now (rank.rank_all)
     find = _rank.find_mode(intent) and not focus
@@ -4932,6 +5050,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     # ---- rank once per circle; widen at most once, and only when the caller set no radius
     ctx = {"now": at, "ref_now": now, "intent": intent, "exclude": exclude, "seen": seen, "exclude_venues": ex_venues,
            "exclude_brands": ex_brands, "seen_places": seen_places, "paging": paging, "row_memo": {},
+           "when_asked": asked is not None,          # rank.names_a_time
            "focus": {"venues": focus["venues"], "brand": focus["brand"]} if focus else None,
            # (2026-12-20, rank.chain_room) the area's local supply: local deals known in the widest circle searched,
            # whatever they are for. Under rank.CHAIN_FILL_LOCALS the area is sparse and chain rows fill the first page
@@ -5027,7 +5146,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         # (2026-11-20, chain happy hours) a chain happy hour whose page states no hours for every location ("times
         # vary by location") is no answer to "happy hour now": it is offered among the alternatives, labelled
         # (review of PR #52) one whose page names days the asked day is not among is not offered at all
-        hh_alts = sorted((d for d in ranked + chains_r + also if d.get("hh_alt") and d.get("at_status") != "other_day"),
+        hh_alts = sorted((d for d in ranked + chains_r + also + (res.get("hh_vary") or []) if d.get("hh_alt") and d.get("at_status") != "other_day"),
                          key=lambda d: (d.get("venue") or {}).get("distance_m") or 0)     # nearest branch first
         if any(d.get("hh_alt") for d in ranked + chains_r + also):
             ranked, chains_r, also = ([d for d in xs if not d.get("hh_alt")] for xs in (ranked, chains_r, also))
@@ -5058,6 +5177,10 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
             have = {d["deal_id"] for d in res["deals"][:limit]}
             ranked += [d for d in res["deals"][limit:] if d["deal_id"] not in have and d.get("at_status") != "other_day"
                        and not d.get("hh_alt")][:limit - len(ranked)]
+    # (2026-12-22) something is on: another day's deals are not rows of the answer (rank: `other_day`). They are offered
+    # beside it as labelled `next_on` alternatives, one a place, and the rest on the next page
+    beside = [] if not aside or moved or find_moved else \
+        [d for d in res.get("other_day") or [] if d.get("at_status") == "other_day" and not d.get("chain")][:ALT_MAX]
     near_alts = []
     if not paging and not focus and intent.get("deal_types"):
         # (2026-11-20, blind s8 test) an everyday price that is not the asked kind of deal is no answer to it: Hooters'
@@ -5136,6 +5259,8 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         # (2026-11-24) no venue website here was read (no `jobs onboard` covers it), or under half of them: said as
         # such, never as a search under way; chain offers at branches on the map and farther rows still answer
         note = NO_MAP_NOTE if mstate == "unknown" else UNREAD_NOTE
+        if reads and reads["read"]:                  # (2026-12-22) some were: how many, not "have not been checked"
+            note = PART_READ_NOTE.format(read=reads["read"], sites=reads["sites"], km=f"{round(radius / 1000, 1):g} km")
     # `pending` stays in the answer for callers: always 0 (nothing is queued for an ask since 2026-11-24)
     coverage = {"status": status, "searched_at": cov.get("searched_at"), "pending": 0}
     if mstate == "unknown":
@@ -5155,7 +5280,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     local_any = res.get("local_any", 0)
     local_known = int(res.get("local_known") or 0)
     is_chain = lambda d: bool(d.get("chain") or d.get("chain_venue"))  # noqa: E731
-    if (ranked or chains_r) and all(is_chain(d) for d in ranked) and not focus:
+    if (ranked or chains_r) and all(is_chain(d) for d in ranked) and not focus and parsed.get("chain") != "chain":
         # no local deal in THIS answer: every row served is a chain's (a national offer or a deal at a branch). One
         # machine field for it, set whenever `say` reads "No local deals found here yet" / "None of the N local
         # deals known here ..." (round 5: null in 21 such answers, because local deals for another day had matched)
@@ -5165,7 +5290,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     # local (non-chain) deals known for them, whatever the ask
     coverage["venues"] = len(venues)
     coverage["local_deals"] = local_known
-    if status in ("fresh", "stale") and venues and not local_known and (reads or {}).get("sites", 1):
+    if status in ("fresh", "stale") and venues and not local_known and parsed.get("chain") != "chain" and (reads or {}).get("sites", 1):
         # (2026-11-26) after what was read: every fresh / stale note now says what was read, so this is added to it
         # (not where no venue lists a website: that note already says offers posted only in-store are not known)
         note = (note + " " if note else "") + "No local deals have been found here yet. " + NOT_PROOF
@@ -5219,7 +5344,8 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
 
     # ---- (review of #23) nothing fits the exact ask: the nearest honest alternatives, labelled as such
     alts = []
-    if not paging and not focus and not exhausted and not unknown and status != "no_venues" \
+    unused = find and not remaining and len(ranked) + len(chains_r) < NEEDED.get()
+    if not paging and not focus and not exhausted and not unknown and status != "no_venues" and not unused \
             and not answer_fits(find, ranked, chains_r):
         try:
             if far_deals is None and not caller_radius:
@@ -5246,7 +5372,15 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
                  "label": "for a group" + (f"; needs {d['needs']}" if d.get("needs") else "")} for d in party_alts] + \
             [a for a in alts if a["deal_id"] not in pa]
         alts = alts[:ALT_MAX]
-    if hh_alts:
+    # (2026-12-22, owner: ten rows, filled with labelled chain deals) a happy-hour ask still short: other chain deals on
+    # then, one a chain, after every row that fits, each saying what it is not. Never said to match (`say` leaves them out)
+    filler: list[dict] = []
+    if aside and not find and not exhausted and not unknown:
+        filler = [{**d, "label": f"not a happy hour: a chain deal, {'on then' if (d.get('when') or {}).get('status') == 'on_then' else 'on now'}"}
+                  for d in res.get("chain_other") or []][:max(0, min(limit, _rank.CHAIN_FILL_TO) - len(ranked) - len(chains_r))]
+    # the slots the page still has: a full one gets no other-day and no hours-unknown alternatives (the next page lists them)
+    room = max(0, min(limit, _rank.CHAIN_FILL_TO) - len(ranked) - len(chains_r) - len(filler))
+    if hh_alts and room:
         ha = {d["deal_id"] for d in hh_alts}
         n_party = sum(1 for a in alts if a.get("alt") == "for_group")
         # its `when` says what is known: the days at most, never "likely on then" (the branch's hours are its own)
@@ -5266,6 +5400,11 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     alts += [{**d, "alt": "near_miss", "say_tag": miss(d), "label": miss(d) + (f"; needs {d['needs']}" if d.get("needs") else "")}
              for d in near_alts if d["deal_id"] not in have and (d.get("venue") or {}).get("venue_id") not in have
              ][:max(0, ALT_MAX - len(alts))]
+    have = {d["deal_id"] for d in ranked + chains_r + alts} | \
+        {(d.get("venue") or {}).get("venue_id") for d in ranked + chains_r + alts} - {None}
+    beside = [d for d in beside if d["deal_id"] not in have and (d.get("venue") or {}).get("venue_id") not in have
+              ][:max(0, ALT_MAX - len(alts))]
+    alts += [next_on_alt(d, intent, abs((at - now).total_seconds()) >= 60, near_m or radius) for d in beside[:room]]
 
     # ---- (2026-11-23, challenger round 4) the far ring: nothing in the answer is on then, so a fitting offer that is
     # on then out to FARTHER_M is the answer, as a deal row whose distance (and drive) is said first. An answer with
@@ -5273,7 +5412,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     ring: list[dict] = []
     if far_ring_enabled() and not paging and not focus and not exhausted and not unknown and not caller_radius \
             and _typed is None \
-            and not ranked and not chains_r and not moved:
+            and not ranked and not chains_r and not moved and not beside:
         try:
             if far_deals is None:
                 far_deals = keep(read_graph(lat, lon, FARTHER_M, country=country)[1])
@@ -5281,6 +5420,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         except Exception:  # noqa: BLE001 - an extra, never a reason to fail the answer
             ring = []
     if ring:
+        filler = []
         rv = {d["deal_id"] for d in ring} | ({(d.get("venue") or {}).get("venue_id") for d in ring} - {None})
         alts = [a for a in alts if a["deal_id"] not in rv and (a.get("venue") or {}).get("venue_id") not in rv]
         farther_raw = None                           # (the one `farther` line would repeat the ring)
@@ -5298,7 +5438,9 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     # ---- shape
     # (2026-11-21) a row already said inside an earlier row (two offers from one sentence) is not said again
     ranked, chains_r, also, again_r, alts, menu_r = drop_folded([ranked, chains_r, also, again_r, alts, menu_r])
-    rows = ranked + chains_r + also + again_r + ([farther_raw] if farther_raw else []) + alts
+    _dup = {(d.get("venue") or {}).get("venue_id") for d in ranked + chains_r + also + alts}
+    filler = [d for d in filler if (d.get("venue") or {}).get("venue_id") not in _dup]
+    rows = ranked + chains_r + also + again_r + ([farther_raw] if farther_raw else []) + alts + filler
     bks =sorted({d.get("brand_key") or (d.get("venue") or {}).get("brand_key") for d in rows} - {None})
     brand_names = {r["brand_key"]: r["name"] for r in con.execute(
         f"SELECT brand_key, name FROM brands WHERE brand_key IN ({','.join('?' * len(bks))})", bks)} if bks else {}
@@ -5307,12 +5449,14 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     shaped = [sh(d) for d in ranked]
     if ALSO_HERE.get() and not paging and not focus and ranked:
         try:
-            more_here = also_here(ranked, res.get("pool") or res.get("deals") or [], lambda x: sh(x, True))
+            here = also_here(ranked, res.get("pool") or res.get("deals") or [], lambda x: sh(x, True), rows,
+                             at.weekday(), intent["dayparts"] if intent.get("daypart_source") == "text" else (),
+                             intent.get("when_source") == "text" or bool(_intent._FOLLOW_NOW.search(q_text or "")))
         except Exception:  # noqa: BLE001 - an extra, never a reason to fail the answer
-            more_here = {}
+            here = {}
         for s_, d in zip(shaped, ranked):
-            if more_here.get(d.get("deal_id")):
-                s_["also_here"] = more_here[d["deal_id"]]
+            if here.get(d.get("deal_id")):
+                s_["also_here"] = here[d["deal_id"]]
     for s_, d in zip(shaped, ranked):
         if d.get("far_ring"):
             s_["far_ring"] = True                    # beyond the answer's circle: said as a drive, never as a walk
@@ -5361,6 +5505,9 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         far = str(d.get("label") or "").split(";")[0] if d.get("group") == "farther" else ""
         shaped_menu.append({**s_, "menu_price": True, "deal_class": "menu_price",
                             "label": _menu.label(d.get("menu_kind")) + (f"; {far}" if far else "")})
+        if d.get("menu_kind") == "menu_item":        # (atlas/menu_items.py) no Deal object: its ref is the place
+            shaped_menu[-1].update(ref=s_["venue"]["ref"], **{k: v for k, v in (
+                ("section", d["_section"]), ("diet", d["tags"]["diet"])) if v})
     raws ={d["deal_id"]: d for d in rows + menu_r}
     # ---- (2026-11-30, venue states) an area with no local deal known: the nearest checked local deals, however far
     # (to venue_state.NEAREST_MAX_M), said with their distance, and a count of what is around by state
@@ -5388,7 +5535,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
             shaped_near.append(s_)
     # what this client is recorded as shown: the answer's rows, never `alternatives` (2026-11-19, seed 6): a row offered
     # as "not donut: a lunch deal later" was then left off the lunch ask it answers, as a price already shown
-    ids = [d["deal_id"] for d in ranked + chains_r + also + again_r]
+    ids = [d["deal_id"] for d in ranked + chains_r + also + again_r + filler]
 
     if not label:
         # (no reverse geocode: the cached name only, as every store-only server did; 2026-11-24)
@@ -5461,7 +5608,8 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
             if len(say) + len(bit) <= SAY_MAX:
                 say += bit
     say = group_note(say, shaped, raws, intent, shaped_also, tz_name)
-    said_alts = [] if ring else [(a, s_) for a, s_ in zip(alts, shaped_alts) if not any(a["deal_id"] == d["deal_id"] for d in moved)
+    said_alts = [] if ring else [(a, s_) for a, s_ in zip(alts, shaped_alts)
+                                 if not any(a["deal_id"] == d["deal_id"] for d in moved + beside)
                  and a["alt"] != "near_miss" and not (a["alt"] == "times_vary" and (shaped or shaped_chains or moved))]
     if said_alts:
         # one line that nothing fits (the answer's own wording), then the alternatives, each saying what it is
@@ -5487,6 +5635,12 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         bit = f" {hol or holiday}: opening hours and deals may differ" + ("; weekday deals may not run" if hol else "") + \
             _plain.pick(".", "; check before you go.")
         say = (say if len(say) + len(bit) <= SAY_MAX else _cut(say, SAY_MAX - len(bit) - 1).rstrip(" ,;:.") + ".") + bit
+    if filler:
+        # (after `say` is made, which is about what fits the ask) said always, and first when nothing else is on the page
+        many = len(filler) > 1
+        fill_say = f"{'The last' if shaped else 'All' if many else 'The only'} {len(filler) if many else 'one'} listed " + \
+            ("are chain deals, not happy hours." if many else "is a chain deal, not a happy hour.")
+        fill_first, shaped = not shaped, shaped + [sh(d) for d in filler]
     drinks_ask = "drinks" in (intent.get("categories") or []) or \
         "alcohol" in ontology.closure_up(set(intent.get("items") or ()))
     law = ontology.drink_law(lat, lon, intent.get("deal_types")) if drinks_ask and country in (None, "US") else None
@@ -5503,6 +5657,9 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         lead = _cut(say, SAY_MAX - len(bit) - 2).rstrip(" ,;:")
         lead += "" if not lead or lead.endswith((".", "!", "?")) else "."   # a cut lead still ends its sentence
         say = f"{bit} {lead}".strip() if not shaped else f"{lead} {bit}".strip()
+    if filler:
+        rest = say if len(say) + len(fill_say) < SAY_MAX else _cut(say, SAY_MAX - len(fill_say) - 2).rstrip(" ,;:.") + "."
+        say = f"{fill_say} {rest}" if fill_first else f"{rest} {fill_say}"
     out = {"say": say,
            # local_time: the moment this answer is for. asked_at: the clock at the place when the request arrived
            # (present only when the two differ, i.e. `when` or a time in the words moved the ask off "now").
@@ -5512,7 +5669,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
            "coverage": coverage,
            "deals": shaped,
            # a real deal that is on (or about to be) on a stated schedule, close by: worth interrupting someone for
-           "worth_mentioning": bool(shaped) and not ring and shaped[0]["score"] >= WORTH_SCORE and not shaped[0]["when"].get("hedged")
+           "worth_mentioning": bool(ranked) and bool(shaped) and not ring and shaped[0]["score"] >= WORTH_SCORE and not shaped[0]["when"].get("hedged")
            and not ranked[0].get("chain") and not shaped[0].get("shown_before")
            and shaped[0]["when"]["status"] in ("on_now", "on_then", "starts_soon"),
            # the same ask with what was shown excluded; the radius (and an asked time) pinned, so every page is the
@@ -5628,29 +5785,19 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         # "X, City, ST" whose X could not be placed, the answer says so and why (never a 400 for a city that exists)
         fb = (_place_note or {}).get("fallback") or {}
         out["location"]["city"] = {"label": _clean(cinfo["label"], 80), "radius_m": int(radius),
-                                   **({"fallback_for": _clean(fb.get("text"), 60), "why": fb.get("why")} if fb else {})}
-        why = {"lookup_limit": "the lookup for names and addresses is at its limit for now",
-               "lookup_off": "this server does not look up names and addresses",
-               "unavailable": "the place lookup is not answering",
-               "elsewhere": "the lookup found it only outside that city",
-               "not_found": "it was not found"}.get(fb.get("why"), "it was not found")
-        spot = f"the middle of ZIP {fb['zip']} in {_clean(cinfo['label'], 60)}" if fb.get("zip") else \
-            f"the centre of {_clean(cinfo['label'], 60)}"
-        bit = (f"'{_clean(fb.get('text'), 40)}' could not be placed ({why}), so this is for {spot}"
-               + (f", within {radius / 1000:g} km." if cinfo.get("radius_set") else ".")) if fb else \
+                                   **({"fallback_for": _clean(fb.get("text"), 60), "why": fb.get("why"),
+                                       "note": _places.not_near(fb)} if fb else {})}
+        bit = _places.not_near(fb) if fb else \
             (f"This is for {_clean(cinfo['label'], 60)}, within {radius / 1000:g} km of its centre."
              if cinfo.get("radius_set") else f"This is for {_clean(cinfo['label'], 60)}, around its centre.")
         hint = f"{bit} {hint}" if hint else bit
         if fb and not _moved:
             # (review of #97) said FIRST and always, never only when there is room at the end: `say` is read aloud,
             # and "1 min walk" from downtown Las Vegas is not 1 min from the Bellagio the person named
-            lead = (f"'{_clean(fb.get('text'), 40)}' was not found"
-                    + (" just now" if fb.get("why") in ("lookup_limit", "unavailable") else "")
-                    + f", so this is near {spot}. ")
-            rest = out["say"] if len(lead) + len(out["say"]) <= SAY_MAX else \
-                _cut(out["say"], SAY_MAX - len(lead) - 1).rstrip(" ,;:(")
+            rest = out["say"] if len(bit) + 1 + len(out["say"]) <= SAY_MAX else \
+                _cut(out["say"], SAY_MAX - len(bit) - 2).rstrip(" ,;:(")
             rest = rest if not rest or rest[-1] in ".!?)" else rest + "."
-            out["say"] = lead + rest[:1].upper() + rest[1:] if rest.strip(" .") else lead.strip()
+            out["say"] = f"{bit} {rest[:1].upper()}{rest[1:]}" if rest.strip(" .") else bit
     if isinstance(when, str) and asked is not None and not re.match(r"\s*\d{4}-\d", when):
         # `when` came as words: say which moment they were read as ("next friday" -> Fri Nov 13, 12:30pm)
         out["location"]["when_read_as"] = f"{asked.strftime('%a %b')} {asked.day}, {_rank.clock(asked.hour * 60 + asked.minute)}"
@@ -5765,7 +5912,8 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
             pass
     try:
         if not _probe:               # (the inner run of a "cheaper" follow-up is not a request: review of #114)
-            _record_seen(client, ids)
+            if not (intent.get("audiences") or intent.get("member_of")):
+                _record_seen(client, ids)    # (military-only deal ids beside a client's hash would say who asked)
             _log(lat, lon, intent, len(shaped), coverage["status"], t0)
             # (2026-12-15, atlas/market.py) the public server's coarse demand event, kept outside the snapshot the
             # log above lives in; off unless ATLAS_MARKET_BANK is set and the privacy policy is in effect

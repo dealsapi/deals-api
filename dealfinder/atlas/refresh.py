@@ -3232,6 +3232,9 @@ def status(con=None) -> dict:
             "to_read_26h": dict(con.execute(
                 "SELECT status, COUNT(*) FROM deal_change WHERE at >= ? AND status IN ('repointed', 'sibling_confirmed', "
                 "'unverified', 'held', 'held_dated', 'dated_unverified', 'dated_slot', 'flagged') GROUP BY 1", (over,)).fetchall()),
+            "write_checks_crashed": dict(con.execute(
+                "SELECT substr(reason, 1, instr(reason, ':') - 1), COUNT(*) FROM deal_change WHERE at >= ? AND status=? "
+                "GROUP BY 1", (over, writer.CRASHED)).fetchall()),
             # (2026-11-25) the full page texts kept with the last 26 h's decisions (decision_page), and the expiring rows
             # not served because their only support is past-dated
             "decision_pages_26h": tuple(con.execute("SELECT COUNT(*), COUNT(DISTINCT hash) FROM decision_page WHERE at >= ?",
@@ -3242,8 +3245,7 @@ def status(con=None) -> dict:
             "held_on_doubt": doubt.counts(con, iso),
             "adjudicated": _adjudicated(con),
             "plain_hours": _plain_hours(con),
-            "rescreen": _rescreen_status(con),
-            "areas": _areas(con)}
+            "rescreen": _rescreen_status(con)}
 
 
 def _rescreen_status(con) -> dict:
@@ -3252,15 +3254,6 @@ def _rescreen_status(con) -> dict:
         return rescreen.status(con)
     except Exception as ex:  # noqa: BLE001 - the status page never fails on this part
         return {"error": f"{type(ex).__name__}: {str(ex)[:120]}"}
-
-
-def _areas(con) -> list[dict]:
-    """Areas `jobs onboard` covered, with their refreshed pages' oldest and newest read (atlas/onboard.py)."""
-    try:
-        from . import onboard
-        return onboard.area_status(con)
-    except Exception:  # noqa: BLE001 - the status page never fails on this part
-        return []
 
 
 def _rereads_line(r: dict, last: dict) -> str:
@@ -3311,15 +3304,12 @@ def status_text(s: dict) -> str:
         f"  decision pages kept (last 26 h): {(s.get('decision_pages_26h') or (0, 0))[0]} rows, "
         f"{(s.get('decision_pages_26h') or (0, 0))[1]} distinct texts; expiring rows not served (past-dated only): "
         f"{s.get('past_dated_leads', 0)}",
+        "  write checks that crashed (last 26 h; each row held until its row check): " + (
+            ", ".join(f"{k} {v}" for k, v in sorted(s["write_checks_crashed"].items())) or "none"),
         _hold_line(s.get("held_on_doubt") or {}),
         _adjudicated_line(s.get("adjudicated") or {}),
         plain.hours_line(s.get("plain_hours") or {}),
     ]
-    for a in s.get("areas") or []:
-        lines.append(f"  area {a['name']} ({a['status']}): sites screened {a['screened']} of {a['sites']}, offer sites "
-                     f"{a['offer_sites']}, deals {a['deals']}; pages refreshed {a['pages']} (never read "
-                     f"{a['never_read']}), oldest read {a['oldest_read']}, newest {a['newest_read']}; last onboard run "
-                     f"{a['last_run_at']}")
     return "\n".join(lines)
 
 
@@ -3341,7 +3331,8 @@ def _hold_line(h: dict) -> str:
                 f"{x.get('no_stated_offer', 0)}, map gone {x.get('map_gone', 0)}, map renamed {x.get('map_renamed', 0)}, "
                 f"notice {x.get('notice', 0)}" + (f", terms the page does not state (row_terms) {x.get('terms_doubt', 0)}"
                                                   if _row_terms_on() else "") +
-                (f", not a deal by class (not_deal) {x.get('not_a_deal', 0)}" if x.get("not_a_deal") else ""))
+                (f", not a deal by class (not_deal) {x.get('not_a_deal', 0)}" if x.get("not_a_deal") else "") +
+                (f", closed day {x['closed_day']}" if x.get("closed_day") else ""))
     # (merge of #78) both figures: every doubted active row, and those the hold actually keeps out of answers (the rest
     # would be unserved anyway: an owner decision, an unserved tier, an expiring row past its bound)
     return (f"  held from serving on doubt: {h.get('total', 0)} doubted active rows ({by(h)}); of these "

@@ -64,6 +64,32 @@ def test_staples_cheap_items_and_page_deal_words():
     assert M.kind(row("$13.50 smash burger with tots", 13.5, ST, quote="dine in, take out or order online")) == "staple"
 
 
+def test_a_row_that_calls_itself_the_everyday_price_is_a_menu_price_whatever_its_menu_neighbours():
+    """(2026-12-22) the reader stored the next menu lines as the row's items, so one dish looked like several."""
+    near = [{"name": "caprese salad", "price": 9}, {"name": "caesar salad", "price": 9}, {"name": "cafe salad", "price": 11}]
+    say = "Caprese salad is $9 on the everyday menu, with no days or hours stated."
+    assert M.kind(row("$9 caprese salad", 9.0, ST, near, summary=say)) == "staple"
+    assert M.kind(row("$9 caprese salad", 9.0, ST, near, summary="Caprese salad at $9, its menu price.")) == "staple"
+    assert M.kind(row("$9 caprese salad", 9.0, ST, near, summary="Caprese salad is $9.")) is None      # its words do not say so
+    # (owner) under $5 stays a deal, also when a dearer neighbour is among the items
+    assert M.kind(row("$3 egg sandwich", 3.0, ST, [{"name": "egg sandwich", "price": 3}, {"name": "with ham", "price": 6}],
+                      summary="Egg sandwich is $3 on the everyday menu.")) is None
+    # (review) also when the row's own price is its dearest item; and a combo's parts carry no price of their own
+    assert M.kind(row("$4.50-$6 sandwiches", 6.0, ST, [{"name": "ham", "price": 4.5}, {"name": "cubano", "price": 6}],
+                      summary="Sandwiches are $4.50-$6 on the everyday menu.")) is None
+    assert M.kind(row("$10 cheeseburger, fries and a drink", 10.0, ST, [{"name": "cheeseburger"}, {"name": "fries"}, {"name": "drink"}],
+                      summary="A burger, fries and a drink for $10, an everyday price.")) is None
+    # a real saving, a condition, a window or the page's deal words keep it a deal
+    for title, kw in (("$12 wings", {"regular_price": 16}), ("$12 wings, online only", {}), ("$12 wings", {"days": [1]}),
+                      ("$12 wings and fries combo deal", {}), ("$12 wings", {"basis": (*ST, "bundle_price")})):
+        kw = {"basis": ST, **kw}
+        assert M.kind(row(title, 12.0, items=near, summary="Wings at the everyday menu price.", **kw)) is None, (title, kw)
+    assert M.kind(row("Buy one pizza at menu price, get one for $12", 12.0, ST, near,
+                      summary="Buy any pizza at menu price and get a second for $12.")) is None
+    assert M.kind(row("Monthly special: crab pizza $20.99", 20.99, ST, near,
+                      summary="Listed for this month; the page gives no regular prices.")) is None
+
+
 def test_a_dish_merged_with_the_next_lines_special_name_is_a_menu_price():
     """(2026-12-09, recall-gaps) Dallas BBQ's table mat: "steak & baby back ribs* 25.99 smokehouse special 25.99" read as
     "Smokehouse special: steak & baby back ribs for $25.99". A heading over dishes ("lunch special ... $13.99") and a

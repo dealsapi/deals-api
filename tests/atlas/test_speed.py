@@ -128,6 +128,9 @@ def test_the_morning_runs_find_sites_beside_the_reads_and_waits_for_it_before_th
     # what runs beside it takes no lock (find-sites holds it) and fetches nothing
     for f in ("row_check.py", "adjudicate.py", "carried_audit.py"):
         src = (ROOT / "dealfinder" / "atlas" / f).read_text()
+        if f == "row_check.py":          # its --recheck-conditions and --undo take the lock; the morning passes neither
+            assert "\nstep row-check row-check --exit-zero\n" in sh
+            src = src.split("\ndef recheck_conditions(")[0]
         assert "morning_lock" not in src and "held_lock" not in src, f
 
 

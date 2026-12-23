@@ -201,21 +201,100 @@ def test_a_place_with_two_offers_on_now_lists_the_other_on_its_row():
     assert len(tap) == 1, [d["title"] for d in r["deals"]]
     other = ID_TAP_TACO if tap[0]["id"] == ID_TAP_HH else ID_TAP_HH
     here = tap[0].get("also_here") or []
-    assert [x["id"] for x in here] == [other], here
+    assert [x["id"] for x in here][:1] == [other], here
     assert here[0]["title"] and here[0].get("when"), here
-    assert ID_TAP_SUN not in {x["id"] for x in here}, "Sunday's brunch is not on on Tuesday"
+    sun = [x for x in here if x["id"] == ID_TAP_SUN]
+    assert not sun or (sun == here[1:] and "Sun" in sun[0]["when"]), "Sunday's brunch comes after what is on, and says its day"
     assert all(x["id"] not in rows for x in here), "never a row of the page twice"
 
 
 def test_also_here_is_pure_and_bounded():
-    page = [{"deal_id": "a", "venue": {"venue_id": "v1"}}, {"deal_id": "b", "venue": {"venue_id": "v2"}, "chain": True}]
+    page = [{"deal_id": "a", "title": "Happy hour", "when": {}, "venue": {"venue_id": "v1"}}, {"deal_id": "b", "title": "b", "venue": {"venue_id": "v2"}, "chain": True}]
     pool = [{"deal_id": x, "venue": {"venue_id": "v1"}, "at_status": "on_now", "intent_matched": True, "score": s,
-             "title": x, "when": {"text": "on now"}} for x, s in (("c", 0.2), ("d", 0.9), ("e", 0.5))]
-    pool += [{"deal_id": "f", "venue": {"venue_id": "v1"}, "at_status": "other_day", "intent_matched": True},
-             {"deal_id": "g", "venue": {"venue_id": "v2"}, "at_status": "on_now", "intent_matched": True}]
+             "title": t, "when": {"text": "on now"}} for x, t, s in (("c", "$2 tacos", 0.2), ("d", "$3 soup", 0.9), ("e", "$4 fries", 0.5))]
+    pool += [{"deal_id": "f", "venue": {"venue_id": "v1"}, "at_status": "other_day", "intent_matched": True, "title": "f"},
+             {"deal_id": "g", "venue": {"venue_id": "v2"}, "at_status": "on_now", "intent_matched": True},
+             {"deal_id": "h", "venue": {"venue_id": "v1"}, "at_status": "on_now", "intent_matched": True, "title": "h"}]
     got = S.also_here(page, pool, lambda x: {"id": x["deal_id"], "title": x["title"], "when": x["when"]})
     assert [x["id"] for x in got["a"]] == ["d", "e"], got          # best first, at most ALSO_HERE_MAX
     assert "b" not in got, "a chain's national offer gets none"
+
+
+def test_also_here_orders_by_when_then_food_and_hides_what_needs_a_condition():
+    def x(i, st, cat, **kw):
+        return {"deal_id": i, "title": i, "venue": {"venue_id": "v1"}, "at_status": st, "score": 0.5, "tags": {"category": [cat]},
+                "when": {"text": st}, **kw}
+    page = [{"deal_id": "a", "title": "a", "venue": {"venue_id": "v1"}}]
+    pool = [x("wine wed", "other_day", "drinks", score=0.9), x("tacos tue", "other_day", "food"), x("beer", "later_today", "drinks"),
+            x("$5 wings on game days", "on_now", "food"), x("app", "on_now", "food", needs="the app"), x("odd", "conditional", "food"), x("said", "on_now", "food")]
+    def ids(shown=()):
+        return [l["id"] for l in S.also_here(page, pool, lambda d: {**d, "id": d["deal_id"]}, shown)["a"]]
+    assert ids([pool[-1]]) == ["beer", "tacos tue"] and ids() == ["said", "beer"]
+    # another day: the soonest first, and not the shown offer's own hours on that day
+    pool = [x("$3 fish", "other_day", "food", days=[1]), x("$4 soup", "other_day", "food", days=[4]),
+            x("$2 tacos again", "other_day", "food", days=[3])]
+    pool[2]["title"] = "$2 tacos"
+    got = S.also_here([{**page[0], "title": "$2 tacos", "days": [2]}], pool, lambda d: {**d, "id": d["deal_id"]}, (), 2)["a"]
+    assert [l["id"] for l in got] == ["$4 soup", "$3 fish"], got
+
+
+def test_also_here_leaves_out_a_restricted_offer_on_another_day():
+    """(review of #411) rank gives another day's row the other-day tier, whatever condition it has."""
+    x = lambda t, **kw: {"deal_id": t, "title": t, "venue": {"venue_id": "v1"}, "at_status": "other_day", **kw}   # noqa: E731
+    pool = [x("10% off entrees for seniors 65"), x("Military monday! 10% off w/ a valid military id"), x("$6 beer", gates=["industry"]),
+            x("$5 bloody marys", summary="Only during NFL Sunday Ticket games"), x("$4 soup")]
+    got = S.also_here([x("$9 burger")], pool, lambda d: {**d, "id": d["deal_id"]})
+    assert [l["id"] for l in got["$9 burger"]] == ["$4 soup"], got
+
+
+def test_also_here_keeps_to_the_asks_daypart_and_day():
+    """(review of #411) "lunch special" got "$10 Fireball, Wed, hours not listed"."""
+    x = lambda t, st="other_day", **kw: {"deal_id": t, "title": t, "venue": {"venue_id": "v1"}, "at_status": st, **kw}   # noqa: E731
+    pool = [x("$10 whiskey", days=[2], tags={"basis": ["hours_unstated"]}), x("$24 weekend brunch", start_time="12:00", end_time="15:00"),
+            x("$12 lunch box"), x("$9 sandwiches", "on_now", start_time="11:00", end_time="15:00")]
+    ids = lambda *a: [l["id"] for l in S.also_here([x("$5 soup")], pool, lambda d: {**d, "id": d["deal_id"]}, (), 1, *a).get("$5 soup", ())]   # noqa: E731
+    assert ids(["lunch"]) == ["$9 sandwiches", "$12 lunch box"]
+    assert ids(["lunch"], True) == ["$9 sandwiches"], "a named day: nothing from another one"
+
+
+TACO = {"title": "$2.99 single tacos (carnitas, carne asada or chicken) on Tuesdays 10am-2pm, dine-in only", "days": [1],
+        "start_time": "10:00", "end_time": "14:00"}
+TACO_AGAIN = {**TACO, "title": "Taco tuesday$2.99 single taco, carnitas, carne asada or chicken. dine-in only, Tue 10am-2pm"}
+
+
+def test_a_repeat_says_no_more_and_another_offer_does():
+    from dealfinder.atlas.discover import says_no_more as says
+    t = lambda title, **kw: {"title": title, "days": [2], "start_time": None, "end_time": None, **kw}   # noqa: E731
+    assert says(TACO, TACO_AGAIN) and says(TACO_AGAIN, TACO)
+    assert says(t("$6 mimosas and $7 bloody marys, Wed & Thu", days=[2, 3]), t("$6 mimosas, Wed"))
+    for a, b in (("$4 beers, Wed", "$4 beers and $7 margaritas, Wed"), ("Senior menu: 3 courses $39", "Military menu: 3 courses $39"),
+                 ("20% off bottles of wine", "25% off bottles of wine"), ("$20 off a party", "20% off a party"),
+                 ("$20 raw bar special: martini and three oysters", "Martini hour: martinis"),
+                 ("Happy hour: $10 cocktails, $7 drinks, Tue, Wed-Fri 4-6pm", "All-day happy hour: $10 cocktails, Tue"),
+                 ("$5 house wines, free kids pasta", "$5 house wines, pasta free with any wine"),
+                 ("Hot dogs or italian beef with fries, $5.95-$14.95", "Hot dog & fries $5.95"),
+                 ("$2.50 wells, Tue 4-7pm", "$2.50 wells, Tue 4-7pm, 10pm-12am"),
+                 ("Raw 2 roll special, tier 3", "Raw 2 roll special, tier 2"), ("$8 margaritas, Wed", "$8 margaritas all night Wed")):
+        assert not says(t(a), t(b)), (a, b)
+    assert not says(t("$5 drafts"), t("$5 drafts", days=[3])), "another day"
+    assert not says(t("$5 drafts"), t("$5 drafts", days=None)), "every day, or days not listed, is not Wednesday"
+    assert not says(t("$5 drafts", start_time="15:00"), t("$5 drafts", start_time="21:00")), "another time"
+
+
+def test_also_here_never_repeats_the_row_or_itself():
+    row = lambda i, d, s: {**d, "deal_id": i, "venue": {"venue_id": "v1"}, "at_status": "on_now", "score": s,   # noqa: E731
+                           "when": {"text": "on now"}}
+    soup = {**TACO, "title": "$4 soup of the day"}
+    pool = [row("b", TACO_AGAIN, 0.9), row("c", soup, 0.8), row("d", {**soup, "title": "Soup of the day $4"}, 0.7),
+            row("e", {**TACO, "title": "$3 horchata"}, 0.6)]
+    got = S.also_here([row("a", TACO, 1.0)], pool, lambda x: {"id": x["deal_id"], "title": x["title"], "when": x["when"]})
+    assert [x["id"] for x in got["a"]] == ["c", "e"], got
+    # (review of #411) the same offer in other words, at other hours or on another day, is a repeat too
+    for a, b in (("$2 oysters at happy hour", "$2 oysters at happy hour, all night Monday"),
+                 ("$5 call drinks, $6 mini martinis, $15 pitchers, $20 app platters", "Happy hour: $5 you-call-it drinks, $15 pitchers, $6 mini martinis, $20 apps")):
+        again = {**row("z", {"title": b, "days": [0], "start_time": "21:00", "end_time": None}, 0.9), "at_status": "other_day"}
+        got = S.also_here([row("a", {**TACO, "title": a}, 1.0)], [again], lambda x: {"id": x["deal_id"], "title": x["title"]})
+        assert not got, got
 
 
 def test_typed_and_paged_answers_carry_no_also_here():

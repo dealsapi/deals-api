@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 from dealfinder.atlas import layers as L, site_finder as F, store, verify, venues as V  # noqa: E402
 
 LAT, LON = 40.70, -73.95
+GOOD = getattr(F, "KNOWN_GOOD", ())         # the names the finder tests its own DNS with
 _FILL = " ".join(["Fresh food and good company in the neighbourhood since 1998."] * 6)
 
 
@@ -69,7 +70,7 @@ def fresh(venues, overture=(), dns=()):
                                 "properties": {"names": {"primary": name}, "websites": sites,
                                                "operating_status": status, "confidence": 0.9}}) + "\n")
     F._OVT.clear()
-    F.resolves = lambda host: host in set(dns)
+    F.resolves = lambda host: host in {*dns, *GOOD}
     return con
 
 
@@ -570,6 +571,217 @@ def test_a_written_site_enters_the_rescreen_pool_due_at_once_with_a_full_screen(
     assert F.enroll_written(con) == 1
     assert con.execute("SELECT cycles, last_result FROM rescreen_site WHERE url='https://crustandbrew.com/'").fetchone()[1] \
         == "enrolled:sitefinder"
+
+
+def _job(con, areas=("A",), wall=600.0, why="dead", stale=True, area=None, limit=0):
+    """The morning step over `areas` ({name: rows} or names whose rows are every venue), without locks or backup."""
+    from types import SimpleNamespace
+    from dealfinder.atlas import onboard, refresh
+    con.execute("DELETE FROM onboarded_area")
+    for i, k in enumerate(areas):
+        con.execute("INSERT INTO onboarded_area (area_key, name, last_run_at) VALUES (?,?,?)", (k, k, f"2026-12-{20 - i}"))
+    con.commit()
+    keep = onboard.resolve, onboard.morning_lock, refresh.held_lock, F.targets
+    onboard.resolve = lambda n, fetch=False: SimpleNamespace(name=n)
+    onboard.morning_lock = lambda c: contextlib.nullcontext()
+    refresh.held_lock = lambda c, by=None: contextlib.nullcontext(True)
+    ids = [r[0] for r in con.execute("SELECT venue_id FROM venues ORDER BY venue_id")]
+    F.targets = lambda c, area, limit=0: _rows(c, areas[area.name] if isinstance(areas, dict) else ids, why)
+    try:
+        return F._cli_all_areas(con, SimpleNamespace(wall=wall, apply=True, limit=limit, renames="phone", no_backup=True,
+                                                      stale=stale, area=area))
+    finally:
+        onboard.resolve, onboard.morning_lock, refresh.held_lock, F.targets = keep
+
+
+def _tried(con):
+    return {r[0] for r in con.execute("SELECT venue_id FROM venue_facts WHERE layer=? AND field='tried'", (F.TRY_LAYER,))}
+
+
+def _bars(n):
+    return [(f"node/{i:02d}", f"Quillby{i:02d} Tavern", LAT, LON + i / 1000, f"http://dead{i:02d}.example", "") for i in range(n)]
+
+
+def test_no_dns_on_our_side_marks_no_venue_as_tried():
+    """DNS down (or no free file handle: the same answer on this Mac): before, every venue rested for 30 days."""
+    con, calls = fresh(_bars(5)), []
+    L._factory = _fake_factory({}, calls)
+    F.resolves = lambda host: False
+    assert _job(con) == 3
+    assert not _tried(con) and not calls
+    F.resolves = lambda host: host in GOOD          # the network is back: the same venues are looked at
+    assert _job(con) == 0 and len(_tried(con)) == 5
+
+
+def test_half_the_lookups_failing_stops_the_batch_and_keeps_what_was_done_before():
+    """Lookups that fail now and then: the known good names answer, but so do the failures when asked again."""
+    import random
+    con = fresh(_bars(8))
+    L._factory = _fake_factory({}, [])
+    asked, rnd = {}, random.Random(3)
+
+    def flaky(host):                                        # the second area's names exist; half of their lookups fail
+        if host in GOOD:
+            return True
+        asked[host] = asked.get(host, 0) + 1
+        return any(f"quillby0{i}" in host for i in range(4, 8)) and rnd.random() < .5
+    F.resolves = flaky
+    ids = [v[0] for v in _bars(8)]
+    assert _job(con, {"A": ids[:4], "B": ids[4:]}) == 3
+    assert _tried(con) == set(ids[:4]), "the first area was judged; the second one was not"
+    assert max(asked.values()) == 2, "a failure is asked again once, not over and over"
+
+
+def test_a_venue_whose_site_gave_no_answer_comes_back_within_days_and_rests_after_three():
+    from dealfinder.atlas import steady
+    con = fresh(_bars(2), dns=["quillby00tavern.com"])      # it resolves, but nothing answers there
+    L._factory = _fake_factory({}, [])
+    assert _job(con) == 0
+    assert _tried(con) == {"node/01"} and steady.waiting("find-sites") == {"node/00"}
+    clock, real = [time.time()], time.time
+    try:
+        time.time = lambda: clock[0]
+        clock[0] += 21 * 3600
+        assert not steady.waiting("find-sites"), "due again after 20 hours"
+        assert _job(con) == 0 and steady.waiting("find-sites") == {"node/00"}
+        clock[0] += 21 * 3600
+        assert steady.waiting("find-sites"), "twice as long the second time"
+        clock[0] += 20 * 3600
+        assert _job(con) == 0
+    finally:
+        time.time = real
+    assert _tried(con) == {"node/00", "node/01"} and not steady.waiting("find-sites"), "three times: the usual 30 days"
+
+
+def test_only_venues_looked_at_to_the_end_count_as_tried():
+    """The wall cuts the first venue off; the others have no candidate. Before, the FIRST rows were marked, whichever
+    had been finished: the unread venue rested for 30 days and a finished one was done again."""
+    con = fresh(_bars(3), dns=["quillby00tavern.com"])
+    L._factory = _fake_factory({}, [])
+    real, F._verify_all = F._verify_all, None
+
+    async def cut(pairs, deadline):
+        return {}
+    F._verify_all = cut
+    try:
+        assert _job(con) == 0
+    finally:
+        F._verify_all = real
+    assert _tried(con) == {"node/01", "node/02"}
+
+
+def test_a_broken_run_record_does_not_stop_the_job():
+    con = fresh(_bars(3))
+    L._factory = _fake_factory({}, [])
+    (store.DB.parent / "runs.db").write_bytes(b"not a database " * 500)
+    try:
+        assert _job(con) == 0 and len(_tried(con)) == 3
+    finally:
+        (store.DB.parent / "runs.db").unlink()
+
+
+def test_a_venue_with_a_site_that_refused_us_is_not_parked():
+    """One candidate refuses (403), the other gives no answer: parked, the refusing site was asked again in a day."""
+    from dealfinder.atlas import steady
+    con, calls = fresh(_bars(2), dns=["quillby00tavern.com", "quillbytavern.com", "quillby00tavernnyc.com"]), []
+    real = F._verify_all
+
+    async def verdicts(pairs, deadline):
+        calls.extend(c["url"] for _v, c in pairs)
+        kinds = [("fail:blocked", 403), ("fail:dead", 0)]
+        return {(v["venue_id"], c["url"]): {"verdict": k, "status": st, "evidence": None, "final": c["url"], "phone_ok": False,
+                                            "old_name_ok": False} for (v, c), (k, st) in zip(pairs, kinds * len(pairs))}
+    F._verify_all = verdicts
+    guesses, F.guesses = F.guesses, lambda name, city, *a, **k: (
+        ["quillby00tavern.com", "quillbytavern.com"] if "00" in name else [])
+    try:
+        assert _job(con) == 0
+    finally:
+        F._verify_all, F.guesses = real, guesses
+    assert len(calls) >= 2, calls
+    assert "node/00" in _tried(con) and not steady.waiting("find-sites")
+
+
+def test_lookups_that_take_seconds_end_with_the_jobs_time_and_judge_nothing():
+    con, asked = fresh(_bars(4)), []
+    L._factory = _fake_factory({}, [])
+    clock, real, first = [1000.0], time.monotonic, set()
+
+    def slow(host):
+        if host in first or host in GOOD:        # the first round is parallel and quick; the second one hangs
+            asked.append(host)
+            clock[0] += 5
+        first.add(host)
+        return host in GOOD
+    F.resolves = slow
+    time.monotonic = lambda: clock[0]
+    try:
+        assert _job(con, wall=100.0) == 0
+    finally:
+        time.monotonic = real
+    assert len(asked) <= 21 and not _tried(con), (len(asked), _tried(con))
+
+
+def test_without_stale_the_job_takes_the_venues_with_no_website_and_goes_on_where_it_stopped():
+    """The morning job (--stale) skipped them: about 10,000 in the ten priority cities (docs/BETTER-WAYS.md)."""
+    con = fresh(_bars(5))
+    L._factory = _fake_factory({}, [])
+    assert _job(con, why="none") == 0 and not _tried(con), "the morning job stays as it is"
+    assert _job(con, why="dead", stale=False) == 0 and not _tried(con), "the stale ones are the morning job's"
+    assert _job(con, why="none", stale=False, limit=2) == 0
+    assert _tried(con) == {"node/00", "node/01"}
+    assert _job(con, why="social_or_directory", stale=False, limit=2) == 0
+    assert _tried(con) == {"node/00", "node/01", "node/02", "node/03"}, "the next run takes the next ones"
+
+
+def test_all_areas_with_area_takes_that_one_only():
+    con = fresh(_bars(4))
+    L._factory = _fake_factory({}, [])
+    ids = [v[0] for v in _bars(4)]
+    areas = {"A": ids[:2], "B": ids[2:]}
+    assert _job(con, areas, why="none", stale=False, area="B") == 0
+    assert _tried(con) == set(ids[2:])
+    assert _job(con, areas, why="none", stale=False, area="Nowhere") == 3, "a name that is no onboarded area is an error"
+    assert _tried(con) == set(ids[2:])
+
+
+def test_a_yahoo_local_page_is_a_directory_not_a_website():
+    """The finder wrote 21 of them as the venue's own site (2026-12-22)."""
+    from dealfinder.atlas import venue_state
+    url = "https://local.yahoo.com/info-21511256-happy-burrito-oakland/"
+    con = fresh([("node/1", "Happy Burrito", LAT, LON, None, "")],
+                overture=[("o1", "Happy Burrito", LAT, LON, [url], "open")])
+    assert F.overture_candidates(_rows(con, ["node/1"])[0]) == ([], False)
+    F.apply(con, [{"venue_id": "node/1", "old": "", "url": url, "method": "overture:x", "evidence": "street", "ref": "o1",
+                   "status": 200}])
+    row = dict(con.execute("SELECT * FROM venues").fetchone())
+    assert venue_state.states([row], [], con)["node/1"]["state"] == "no_website_on_file"
+    F.undo_venue(con, "node/1")
+    assert con.execute("SELECT website FROM venues").fetchone()[0] is None
+
+
+def test_undo_never_reverts_more_than_it_was_asked_to():
+    """`--undo --area X` used to ignore the area and revert every find in every city."""
+    import argparse
+    from dealfinder.atlas import onboard
+    ap = argparse.ArgumentParser()
+    F.add_parser(ap.add_subparsers(dest="cmd"))
+    con = fresh(_bars(2))
+    F.apply(con, [{"venue_id": v[0], "old": v[4] or "", "url": f"https://new{i}.com/", "method": "guess",
+                   "evidence": "street", "ref": "x", "status": 200} for i, v in enumerate(_bars(2))])
+
+    def left():
+        return con.execute("SELECT COUNT(*) FROM venue_facts WHERE layer='sitefinder' AND field='website'").fetchone()[0]
+    saved, onboard.LOCK = onboard.LOCK, TMP / f"undo{_n[0]}.lock"
+    try:
+        for extra in ([], ["--area", "A"], ["--area", "A", "--all-areas"], ["--area", "A", "--venue", "node/00"],
+                      ["--venue", ""]):
+            assert F.cli(ap.parse_args(["find-sites", "--undo", "--no-backup", *extra])) == 2 and left() == 2, extra
+        assert F.cli(ap.parse_args(["find-sites", "--undo", "--no-backup", "--venue", "node/00"])) == 0 and left() == 1
+        assert F.cli(ap.parse_args(["find-sites", "--undo", "--no-backup", "--all-areas"])) == 0 and left() == 0
+    finally:
+        onboard.LOCK = saved
+
 
 if __name__ == "__main__":
     tests = [(k, f) for k, f in list(globals().items()) if k.startswith("test_") and callable(f)]

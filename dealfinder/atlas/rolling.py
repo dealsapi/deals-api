@@ -479,6 +479,8 @@ def _cut(s: str, cap: int) -> str:
         return s
     c = s[:cap + 1]
     c = c[:c.rfind(" ")] if " " in c[cap // 2:] else c[:cap]
+    if re.match(r"\s*off\b", s[len(c):], re.I):
+        c = re.sub(r"(?:\s+(?:and|or|plus))?\s+\$?\s?[\d.]+%?$", "", c)       # never "$2" cut out of "$2 off drafts"
     return c.rstrip(" ,;:-&/|")
 
 

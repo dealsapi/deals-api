@@ -42,7 +42,7 @@ import socket
 import time
 import unicodedata
 
-from . import layers, store, venues as V
+from . import layers, steady, store, venues as V
 from .verify import host_of
 
 LAYER = "sitefinder"
@@ -175,6 +175,11 @@ def resolves(host: str) -> bool:
         return True
     except (OSError, UnicodeError):
         return False
+
+
+# names that always resolve: when they do not, the fault is ours. On this Mac a lookup made without a free file handle or
+# without a network gives the same error as a name that does not exist, so only a batch can tell (steady.check_batch)
+KNOWN_GOOD = ("example.com", "iana.org", "wikipedia.org")
 
 
 # ---------------------------------------------------------------------------------------------------- Overture
@@ -465,7 +470,8 @@ RENAMES = ("off", "phone", "all")
 
 
 def find(con, rows: list[dict], city: str | None, wall_s: float = 1800.0, use_overture: bool = True,
-         use_guess: bool = True, wide: bool | None = None, renames: str = "phone") -> dict:
+         use_guess: bool = True, wide: bool | None = None, renames: str = "phone",
+         check_until: float | None = None) -> dict:
     """Candidates and verdicts for each target row (network: DNS and one GET per candidate; writes nothing).
     renames (review of #256): 'off' never renames; 'phone' (default) renames only when the new name's site also prints
     the venue's own phone (the street alone let a separate cafe in the same hotel, Felix Roasting at Hotel Hugo, stand
@@ -522,6 +528,11 @@ def find(con, rows: list[dict], city: str | None, wall_s: float = 1800.0, use_ov
                 ok += list(ex.map(lambda j: resolves(j[1]), more))
         else:
             wide_set = set()
+        if not steady.check_batch(sorted({d for (_v, d), good in zip(jobs, ok) if not good}), lambda d: resolves(d),
+                                  KNOWN_GOOD, until=deadline if check_until is None else check_until):
+            # no time left to tell our fault from the names': no venue is judged, all come up again on the next run
+            return {"counts": {"targets": len(rows), "dns_lookups": dns, "found": 0, "incomplete": len(rows),
+                               "stopped": "time ran out during the DNS check"}, "found": [], "judged": [], "no_answer": []}
         for (v, d), good in zip(jobs, ok):
             if good:
                 rb = alt.get((v["venue_id"], d))
@@ -541,6 +552,7 @@ def find(con, rows: list[dict], city: str | None, wall_s: float = 1800.0, use_ov
              for vid, cs in per.items() for c in cs]
     from .. import livefetch as lf
     got = lf.run(_verify_all(pairs, deadline)) if pairs else {}
+    judged, no_answer = [], []        # venues looked at to the end; those of them a site gave no answer for
     found, counts = [], {"targets": len(rows), "dns_lookups": dns, "fetched": len(got), "candidates": len(pairs),
                          "found": 0, "street": 0, "placed": 0, "ambiguous": 0, "none_verified": 0, "incomplete": 0,
                          "no_candidate": 0, "overture_closed": len(closed), "by_why": {}, "by_method": {}}
@@ -549,6 +561,7 @@ def find(con, rows: list[dict], city: str | None, wall_s: float = 1800.0, use_ov
         checked = [{**c, **got[(vid, c["url"])]} for c in cs if (vid, c["url"]) in got]
         if not cs:
             counts["no_candidate"] += 1
+            judged.append(vid)
             continue
         if len(checked) < len(cs):
             # (review of #108) the wall ran out before every candidate was fetched: a second passing domain could be
@@ -556,8 +569,13 @@ def find(con, rows: list[dict], city: str | None, wall_s: float = 1800.0, use_ov
             counts["incomplete"] += 1
             continue
         pick, why = choose(v, checked)
+        judged.append(vid)
         if not pick:
             counts[why] += 1
+            # (review of #367) a venue comes back as a whole, so not when any of its sites refused us
+            if not any(c["verdict"] == "fail:blocked" for c in checked) and any(
+                    c["verdict"] in ("fail:busy", "fail:unreached") for c in checked):
+                no_answer.append(vid)
             continue
         counts["found"] += 1
         counts[why] += 1
@@ -574,7 +592,7 @@ def find(con, rows: list[dict], city: str | None, wall_s: float = 1800.0, use_ov
                       (renames == "all" or pick.get("phone_ok")) else None,
                       "phone_ok": bool(pick.get("phone_ok"))})
     counts["wall_s"] = round(time.monotonic() - t0, 1)
-    return {"counts": counts, "found": found}
+    return {"counts": counts, "found": found, "judged": judged, "no_answer": no_answer}
 
 
 def apply(con, found: list[dict]) -> dict:
@@ -662,9 +680,11 @@ def rename(con, vid: str, name: str, ref: str, now: str) -> None:
 
 
 def pinned(con, ids=None) -> dict:
-    """{venue_id: {"website": (finder's, replaced), "name": (new, map's)}} for the venues whose website or name the
-    finder wrote (facts website / website_prev / name, layer 'sitefinder'); only `ids` when given."""
-    q = "SELECT venue_id, field, value, release FROM venue_facts WHERE layer=? AND field IN ('website','website_prev','name')"
+    """{venue_id: {"website": (finder's, replaced, written at), "name": (new, map's, written at)}} for the
+    venues whose website or name the finder wrote (facts website / website_prev / name, layer 'sitefinder'); only
+    `ids` when given."""
+    q = "SELECT venue_id, field, value, release, at FROM venue_facts WHERE layer=? AND " \
+        "field IN ('website','website_prev','name')"
     rows = []
     if ids is None:
         rows = con.execute(q, (LAYER,)).fetchall()
@@ -674,14 +694,20 @@ def pinned(con, ids=None) -> dict:
             c = ids[i:i + 500]
             rows += con.execute(q + f" AND venue_id IN ({','.join('?' * len(c))})", (LAYER, *c)).fetchall()
     out: dict = {}
-    for vid, field, value, release in rows:
-        out.setdefault(vid, {})[field] = (value, release)
+    for vid, field, value, release, at in rows:
+        out.setdefault(vid, {})[field] = (value, release, at)
     return out
 
 
 def _same_site(a: str | None, b: str | None) -> bool:
     k = lambda u: re.sub(r"^https?://(www\.)?", "", (u or "").strip().lower()).rstrip("/")  # noqa: E731
     return k(a) == k(b)
+
+
+def pinned_name(pin: dict | None, name: str | None) -> str | None:
+    """The name stored for a venue the map calls `name`: the finder's while the map still gives the one it replaced."""
+    nm = (pin or {}).get("name")
+    return nm[0] if nm and nm[0] and (name or "") == (nm[1] or "") else name
 
 
 def keep_pins(con, rows: list[dict]) -> int:
@@ -701,9 +727,9 @@ def keep_pins(con, rows: list[dict]) -> int:
                 not _same_site(r.get("website"), w):
             r["website"] = w
             n += 1
-        nm = p.get("name")
-        if nm and nm[0] and (r.get("name") or "") == (nm[1] or "") and r.get("name") != nm[0]:
-            r["name"], r["norm_name"], r["brand_key"] = nm[0], B.norm_name(nm[0]), V.brand_key_for(nm[0])
+        nm = pinned_name(p, r.get("name"))
+        if nm != r.get("name"):
+            r["name"], r["norm_name"], r["brand_key"] = nm, B.norm_name(nm), V.brand_key_for(nm)
             n += 1
     return n
 
@@ -830,7 +856,8 @@ def add_parser(sub) -> None:
     x.add_argument("--area", help="an onboarded area (as `jobs onboard`: 'New York, NY', a bbox s,w,n,e)")
     g = x.add_mutually_exclusive_group()
     g.add_argument("--apply", action="store_true", help="write venues.website + provenance (morning lock)")
-    g.add_argument("--undo", action="store_true", help="put back every address the finder wrote (morning lock)")
+    g.add_argument("--undo", action="store_true", help="put back the address before the finder's: --venue ID, "
+                                                     "or --all-areas for every find (morning lock)")
     x.add_argument("--limit", type=int, default=0, help="at most this many target venues (likeliest posters first)")
     x.add_argument("--enroll", action="store_true", help="(2026-12-15) put every site the finder wrote that no screen "
                                                           "has read into the rescreen pool (due at once, full cycle); "
@@ -838,8 +865,10 @@ def add_parser(sub) -> None:
     x.add_argument("--venue", default=None, help="(2026-12-14) with --undo: only this venue's find, whatever its "
                                                   "method; its site is refused for it from then on")
     x.add_argument("--all-areas", action="store_true", help="(2026-12-14) every onboarded area in turn, one --wall "
-                                                             "for all; with --stale, venues tried in the last "
-                                                             "TRY_GAP_D days are left for later runs (rotation)")
+                                                             "for all; venues tried in the last TRY_GAP_D days "
+                                                             "are left for later runs (rotation). With --stale the "
+                                                             "stale websites, without it the venues with none; with "
+                                                             "--area that onboarded area only")
     x.add_argument("--renames", choices=RENAMES, default="phone", help="(2026-12-14) when a site found under a new "
                                                                        "name renames the venue: off, phone (default: "
                                                                        "the site prints the venue's phone), all")
@@ -878,68 +907,78 @@ def _mark_tried(con, ids) -> None:
 
 def _cli_all_areas(con, a) -> int:
     """(2026-12-14, review of #256) `find-sites --stale --all-areas --apply --wall S`: the morning job's step. Every
-    onboarded area in turn under one wall (each area's share of what is left, at least 60 s), stale targets only,
-    likeliest deal posters first, venues tried in the last TRY_GAP_D days skipped (a venue whose candidates were all
-    fetched counts as tried; one cut by the wall does not). Writes as --apply does; renames per --renames."""
+    onboarded area in turn under one wall (each area's share of what is left, at least 60 s), stale targets only
+    (2026-12-22: without --stale the venues with no website only; --area NAME: that area alone, the whole wall), likeliest deal posters first, venues tried in the last TRY_GAP_D days skipped (a venue whose candidates were all
+    fetched counts as tried; one cut by the wall does not; one whose candidate gave no answer is parked and comes back
+    within days, steady.park). Writes as --apply does; renames per --renames."""
+    with steady.run("find-sites") as run:
+        _all_areas(con, a, run)
+    return run.code
+
+
+def _all_areas(con, a, run) -> None:
     import time as _t
     from . import onboard, refresh
     t0 = _t.monotonic()
     out: dict = {"areas": 0, "targets": 0, "found": 0, "written": 0, "renamed": 0, "skipped_recent": 0, "by_area": {}}
-    try:
-        with onboard.morning_lock(con), refresh.held_lock(con, by="find-sites") as ok:
-            if not ok:
-                print(json.dumps({"error": "a refresh is running (meta refresh:lock)"}))
-                return 1
-            areas = [dict(r) for r in con.execute("SELECT area_key, name FROM onboarded_area ORDER BY "
-                                                  "COALESCE(last_run_at, '') DESC")]
-            backed = False
-            for i, ar in enumerate(areas):
-                left = a.wall - (_t.monotonic() - t0)
-                if left < 60:
-                    out["stopped"] = "wall"
-                    break
-                try:
-                    area = onboard.resolve(ar["name"] or ar["area_key"], fetch=False)
-                except Exception:  # noqa: BLE001 - an area that no longer resolves offline: next one
-                    continue
-                rows = [r for r in targets(con, area) if r["why"] in UNREADABLE_TARGETS]
-                recent = _tried_recently(con, [r["venue_id"] for r in rows])
-                out["skipped_recent"] += len(recent)
-                rows = [r for r in rows if r["venue_id"] not in recent][:a.limit or None]
-                if not rows:
-                    continue
-                res = find(con, rows, area.name, wall_s=max(60.0, left / max(1, len(areas) - i)),
-                           renames=getattr(a, "renames", "phone"))
-                c = res["counts"]
-                out["areas"] += 1
-                out["targets"] += len(rows)
-                out["found"] += c["found"]
-                out["by_area"][area.name] = {"targets": len(rows), "found": c["found"], "incomplete": c["incomplete"]}
-                if a.apply:
-                    if res["found"] and not backed and not a.no_backup:
-                        from .jobs import backup_db
-                        out["backup"] = backup_db()
-                        backed = True
-                    if res["found"]:
-                        ap = apply(con, res["found"])
-                        out["written"] += ap["written"]
-                        out["renamed"] += ap["renamed"]
-                    # judged to the end (not cut by the wall): tried
-                    cut = c["incomplete"]
-                    _mark_tried(con, [r["venue_id"] for r in rows][:len(rows) - cut] if cut else [r["venue_id"] for r in rows])
-    except onboard.Busy as ex:
-        print(json.dumps({"error": f"busy: {ex}"}))
-        return 1
+    with onboard.morning_lock(con), refresh.held_lock(con, by="find-sites") as ok:
+        if not ok:
+            raise onboard.Busy("a refresh is running (meta refresh:lock)")
+        areas = [dict(r) for r in con.execute("SELECT area_key, name FROM onboarded_area ORDER BY "
+                                              "COALESCE(last_run_at, '') DESC") if a.area in (None, r["name"])]
+        if not areas:
+            raise steady.Ours(f"no onboarded area is named {a.area!r}")
+        backed, parked = False, steady.waiting("find-sites")
+        for i, ar in enumerate(areas):
+            left = a.wall - (_t.monotonic() - t0)
+            if left < 60:
+                out["stopped"] = "wall"
+                break
+            try:
+                area = onboard.resolve(ar["name"] or ar["area_key"], fetch=False)
+            except Exception:  # noqa: BLE001 - an area that no longer resolves offline: next one
+                continue
+            rows = [r for r in targets(con, area) if (r["why"] in UNREADABLE_TARGETS) == a.stale]
+            recent = _tried_recently(con, [r["venue_id"] for r in rows]) | (
+                parked & {r["venue_id"] for r in rows})
+            out["skipped_recent"] += len(recent)
+            rows = [r for r in rows if r["venue_id"] not in recent][:a.limit or None]
+            if not rows:
+                continue
+            res = find(con, rows, area.name, wall_s=max(60.0, left / max(1, len(areas) - i)),
+                       renames=getattr(a, "renames", "phone"), check_until=t0 + a.wall)
+            c = res["counts"]
+            out["areas"] += 1
+            out["targets"] += len(rows)
+            out["found"] += c["found"]
+            out["by_area"][area.name] = {"targets": len(rows), "found": c["found"], "incomplete": c["incomplete"]}
+            if a.apply:
+                if res["found"] and not backed and not a.no_backup:
+                    from .jobs import backup_db
+                    out["backup"] = backup_db()
+                    backed = True
+                if res["found"]:
+                    ap = apply(con, res["found"])
+                    out["written"] += ap["written"]
+                    out["renamed"] += ap["renamed"]
+                again = set(res["no_answer"])
+                given_up = steady.park("find-sites", again, "no answer from a candidate site")
+                settled = [v for v in res["judged"] if v not in again] + given_up
+                _mark_tried(con, settled)
+                steady.unpark("find-sites", settled)
+                run.note(judged=len(settled), parked=len(again) - len(given_up), cut_by_wall=c["incomplete"])
     out["mode"] = "apply" if a.apply else "dry-run"
     out["wall_s"] = round(_t.monotonic() - t0, 1)
     print(json.dumps(out, default=str))
-    return 0
 
 
 def cli(a) -> int:
     from . import onboard, refresh
     con = store.connect()
     if a.undo:
+        if a.area or not (a.venue or a.all_areas):
+            print(json.dumps({"error": "--undo takes --venue ID, or --all-areas for every find in every city; not --area"}))
+            return 2
         if not a.no_backup:
             from .jobs import backup_db
             print(json.dumps({"backup": backup_db()}))

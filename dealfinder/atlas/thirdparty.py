@@ -55,9 +55,10 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from .. import livefetch as lf
+from .. import webbotauth
 from . import netguard
 
-APP_UA = "dealfinder-atlas/0.1 (food-deal discovery research prototype; low volume)"
+APP_UA = webbotauth.user_agent("dealfinder-atlas/0.1 (Deals API; looks up public map and place data)")
 ROBOTS_TOKEN = "dealfinder-atlas"             # the product token robots.txt groups are matched on
 
 NOMINATIM_HOST = "nominatim.openstreetmap.org"

@@ -1,8 +1,10 @@
-"""What a row is FOR, for asks that name food or a meal (2026-12-21; docs/DECISIONS.md "Three classes of bad answer").
+"""What a row is FOR (2026-12-21; docs/DECISIONS.md "Three classes of bad answer").
 
-  event_only(deal)          the offer is entry or an activity and nothing to eat or drink: "Free pool, Sun", "No cover with
-                            guest list sign-up", "Free show ticket". It answers an event or nightlife ask, never a lunch or
-                            food one (`food_ask`). ATLAS_EVENT_NOT_FOOD=0 turns the rule off.
+  not_food(deal)            the offer is nothing to eat or drink: entry or an activity (event_only: "Free pool, Sun", "No
+                            cover with guest list sign-up"), or a service, a room or a thing (service_only: "15% off
+                            sessions with Chad", a hotel rate). It answers only an ask that names such a thing
+                            (`activity_ask`), never a plain, food or happy-hour one. ATLAS_EVENT_NOT_FOOD=0 turns the
+                            rule off.
   general_chain(deal, ...)  a chain offer that is not for the asked meal: it neither names the meal (in words, or by hours
                             set for it) nor is something one person eats as a meal ("20% off regular menu-price items",
                             "$6 take-home entree with any entree", a kids-eat-free night, a free drink). It is still served,
@@ -13,6 +15,7 @@ Pure functions; rank.py applies them. Neither hides a chain offer."""
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from ..switches import switch as _switch
 
@@ -27,16 +30,17 @@ def chain_rule_on() -> bool:
     return _switch("ATLAS_CHAIN_MEAL_FIT")
 
 
-def food_ask(intent: dict | None) -> bool:
-    """The ask names something to eat (a meal, a food item, a cuisine, or food / coffee / dessert) and no entry or
-    activity beside it ("wings and free pool", "dinner and live music")."""
-    from .intent import DRINK_ITEMS
-    i = intent or {}
-    if re.search(rf"\b(?:events?|nightlife|{_ACT})\b", str(i.get("leftover") or ""), re.I):
-        return False
-    return bool(i.get("meal") or i.get("cuisines") or set(i.get("categories") or ()) & {"food", "coffee", "dessert"}
-                or [a for a in i.get("items") or () if a not in DRINK_ITEMS])
+def activity_ask(intent: dict | None) -> bool:
+    """The ask's own words name entry, an activity, a service or a room ("free pool", "events tonight", "wings and free
+    pool"): the only asks a row of not_food answers."""
+    left = str((intent or {}).get("leftover") or "")
+    return bool(re.search(rf"\b(?:events?|nightlife|things|hotels?|rooms?|sessions?|{_THING}|{_ACT})\b", left, re.I) or _SERVICE.search(left))
 
+
+# a treatment, a pastime or a thing, by its one plain word: a row that offers it is no food (_SERVICE), an ask that says it
+# asks for it (activity_ask: "golf simulator", "mechanical bull")
+_THING = (r"massages?|reiki|acupuncture|readings?|hair ?cuts?|manicures?|pedicures?|tattoos?|simulators?|dances?|gift ?wrapping|"
+          r"shuttles?|parking|bull rid(?:es?|ing)|mechanical bulls?|board games?|tabletop games?|day pass(?:es)?")
 
 # ---- entry and activities
 _ACT = (r"(?:entry|entrance|admission|cover(?: charge)?|pool(?: tables?| games?)?|billiards|darts|bowling|lanes?|lane reservations?|"
@@ -59,24 +63,54 @@ def _names(deal: dict) -> list[str]:
     return [str(i.get("name") or "") for i in _jlist(deal.get("items")) if isinstance(i, dict)]
 
 
+# ---- a service, a room or a thing sold beside the food, said by the row's own item. "session" alone is also a beer
+# ("$4 Session IPA"), so it needs its person or length
+_SERVICE = re.compile(
+    r"\bsessions? (?:with|for)\b|\b(?:hour|minute|min)s?(?: long)? sessions?\b|"
+    rf"\b(?:{_THING})\b|"
+    r"\b(?:hotel|overnight) stays?\b|\broom (?:rates?|accommodations?)\b", re.I)
+
+
+def edible(s: str) -> bool:
+    from . import rank as R
+    return bool(R._ALCOHOL.search(s) or R._FOOD_WORDS.search(s) or R._OTHER_DISH.search(s) or
+                re.search(r"\bdrinks?\b|\bpopcorn\b|\bsnacks?\b|\bsoda\b|\bcoffee\b", s, re.I) or
+                any(r.search(s) for _c, r, _p, _k in R._ITEM_RX))
+
+
+def service_only(deal: dict) -> bool:
+    """True when every item the row offers is a service, a room or a thing that is no food or drink (_SERVICE), and its
+    title offers nothing to eat or drink beside it. A row that names no item is never judged. Pure."""
+    names = _names(deal)
+    if not names or not all(_SERVICE.search(n) for n in names):
+        return False
+    if re.search(r"\bmeals?\b|\beats?\b", " ".join([*names, str(deal.get("title") or "")]), re.I):
+        return False                                 # ("... eat free with a $20 day pass" is the meal)
+    return not edible(_COND.sub(" ", _SERVICE.sub(" ", str(deal.get("title") or ""))))
+
+
+def not_food(deal: dict) -> bool:
+    """The row offers entry, an activity, a service or a room, and nothing to eat or drink."""
+    return event_only(deal) or service_only(deal)
+
+
+@lru_cache(maxsize=65536)
+def _offers_event(title: str) -> bool:
+    return bool(_EVENT_OFFER.search(title))
+
+
 def event_only(deal: dict) -> bool:
     """True when what the row offers is entry or an activity and nothing to eat or drink. Conservative: a second offer
     beside it ("free pool and $5 Modelo"), any food or drink the row offers, or a meal it names ("Free pool with any lunch
     purchase") keeps the row for food asks. Pure."""
-    from . import rank as R
     title = str(deal.get("title") or "")
-    if not _EVENT_OFFER.search(title) or _MEAL_WORD.search(title):
+    if not _offers_event(title) or _MEAL_WORD.search(title) or re.search(r"\bdrink tickets?\b", title, re.I):
         return False
     rest = _EVENT_OFFER.sub(" ", title)
     # (the condition is cut only after an event offer opened the title: "Happy hour, with free pool" keeps "Happy hour")
     first = _EVENT_OFFER.search(title)
     head, tail = title[:first.start()], title[first.start():]
     rest = _EVENT_OFFER.sub(" ", head) + " " + _COND.sub(" ", _EVENT_OFFER.sub(" ", tail))
-
-    def edible(s: str) -> bool:
-        return bool(R._ALCOHOL.search(s) or R._FOOD_WORDS.search(s) or R._OTHER_DISH.search(s) or
-                    re.search(r"\bdrinks?\b|\bpopcorn\b|\bsnacks?\b|\bsoda\b|\bcoffee\b", s, re.I) or
-                    any(r.search(s) for _c, r, _p, _k in R._ITEM_RX))
     if _ELSE.search(rest) or edible(rest):
         return False
     return not any(edible(_EVENT_OFFER.sub(" ", n)) and not _EVENT_OFFER.search(n) and not re.search(rf"\b{_ACT}\b", n, re.I)

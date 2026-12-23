@@ -128,13 +128,13 @@ def test_reports_ask_for_few_rereads_and_change_no_deal():
     con.execute("UPDATE page_reread SET done_at=? WHERE url=(SELECT min(url) FROM page_reread WHERE asked_by=?)",
                 (now.isoformat(), feedback.ASKER))
     keep = timedelta(days=feedback.growth.KEEP_DAYS)
-    feedback.queue_rechecks(con, hdir=tempfile.mkdtemp(dir=TMP), now=now + keep)
+    feedback.queue_rechecks(con, hdir=tempfile.mkdtemp(dir=TMP), now=now + keep - timedelta(days=1))
     assert n() == held
-    feedback.queue_rechecks(con, hdir=tempfile.mkdtemp(dir=TMP), now=now + keep + timedelta(days=1))
+    feedback.queue_rechecks(con, hdir=tempfile.mkdtemp(dir=TMP), now=now + keep)
     assert n() == held - 1
     con.execute("UPDATE page_reread SET done_at=NULL, asked_at=? WHERE asked_by=?", (now.isoformat(), feedback.ASKER))
     policy.FEEDBACK_EFFECTIVE = ""
-    assert feedback.queue_rechecks(con, hdir=d, now=now + keep + timedelta(days=1)) == {} and n() == 0      # never read; switched off
+    assert feedback.queue_rechecks(con, hdir=d, now=now + keep) == {} and n() == 0      # never read; switched off
     # the privacy page: the note goes KEEP_DAYS after the page was read
 
 
@@ -146,6 +146,41 @@ def test_pages_say_what_is_kept():
     assert "from 2026-12-29" in devsite.page_privacy({})[4]
     policy.FEEDBACK_EFFECTIVE = "2026-01-01"
     assert "send_feedback" in guides._report_line() and "ask them first" in guides._report_line()
+
+
+def test_answers_invite_a_report():
+    from dealfinder import public, tools
+    real = tools.started
+    row = {"id": "deal000000000001"}
+    try:
+        tools.started = lambda name: False
+        assert feedback.invite({"deals": []}) is None
+        tools.started = lambda name: True
+        few, many = feedback.invite({"deals": []}), feedback.invite({"deals": [row] * feedback.FEW_ROWS})
+        assert "nothing_nearby" in few and "if they agree" in few and "by its `id`" in many and "if they agree" in many
+        assert feedback.invite({"deals": [row], "next": {"exclude": []}}) == many            # a short page of more
+        assert feedback.invite({"deals": [row], "match": {"venue": "X"}}) == many            # all the asked venue has
+        assert feedback.invite({"match": {"brand": "X", "offers": 0}}) == few
+        assert feedback.invite({"coverage": {"status": "out_of_scope"}}) is None
+        post = feedback.invite({"deals": [row] * 9}, "http://x/v2/tools/send_feedback")
+        assert "POST http://x/v2/tools/send_feedback" in post and all(k in post for k in feedback.DEAL_KINDS)
+        assert public.guidance({"deals": []})[-1] == few and few not in public.guidance({"deals": []}, first=False)
+    finally:
+        tools.started = real
+
+
+def test_reported_deals_and_their_pages():
+    con = seed()
+    con.execute("DELETE FROM page_reread")
+    con.commit()
+    d = on()
+    day = datetime.now(timezone.utc).date().isoformat()
+    Path(d, f"feedback-{day}.json").write_text(json.dumps({"ended|deal000000000002|mcp": 2, "wrong_price|deal000000000002|api": 1,
+                                                           "closed_venue|gone-deal|mcp": 1, "helped|deal000000000003|mcp": 9}))
+    feedback.queue_rechecks(con, hdir=d)
+    a, b = feedback.reported(con, d, [day])
+    assert (a["deal_id"], a["reports"], a["kinds"], a["page"]) == ("deal000000000002", 3, {"ended": 2, "wrong_price": 1}, "queued"), a
+    assert b["status"] == "gone" and b["page"] == "not queued", b
 
 
 CHILD = r"""
@@ -163,12 +198,20 @@ with TestClient(harden, raise_server_exceptions=False, base_url="http://127.0.0.
                                                                 "params": params or {}})).json()["result"]
     names = [t["name"] for t in rpc("tools/list")["tools"]]
     out = {"names": names, "said": "send_feedback" in M.INSTRUCTIONS,
+           "llms": "send_feedback" in c.get("/llms.txt").text, "rest": c.get("/v2/deals?lat=40.7&lon=-74").json(),
+           "next": c.get("/v2/deals?lat=40.7&lon=-74&exclude=abcd1234").json(),
            "json": [f["function"]["name"] for f in c.get("/tools.json").json()["tools"]]}
     if "send_feedback" in names:
         call = lambda a: rpc("tools/call", {"name": "send_feedback", "arguments": a})
         out["mcp"] = call({"kind": "helped"})["content"][0]["text"]
         out["words"] = call({"kind": "helped", "note": "secret words"})["content"][0]["text"]
         out["http"] = c.post("/v2/tools/send_feedback", json={"kind": "missing_feature"}).status_code
+        # another website must not make its visitors report: their browser marks such a request. Both doors
+        site = {**head, "sec-fetch-site": "cross-site"}
+        out["other_site"] = [
+            c.post("/v2/tools/send_feedback", headers=site, content='{"kind": "helped"}').text,
+            c.post("/mcp", headers=site, content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "send_feedback", "arguments": {"kind": "helped"}}})).text]
         out["plain"] = c.post("/v2/tools/send_feedback", content=b'{"kind": "helped"}',
                               headers={"content-type": "text/plain"}).status_code
     else:
@@ -189,10 +232,12 @@ def test_public_server_lists_it_only_from_its_date():
     d = tempfile.mkdtemp(dir=TMP)
     off = child("", d)
     assert "send_feedback" not in off["names"] + off["json"] and not off["said"] and off["http"] == 404, off
-    assert not list(Path(d).glob("feedback-*"))
+    assert not list(Path(d).glob("feedback-*")) and not off["llms"] and "feedback" not in off["rest"], off
     got = child("2026-01-01", d)
     assert "send_feedback" in got["names"] and "send_feedback" in got["json"] and got["said"], got
+    assert got["llms"] and "nothing_nearby" in got["rest"]["feedback"] and "feedback" not in got["next"], got
     assert '"recorded":true' in got["mcp"] and got["http"] == 200 and got["plain"] == 415, got
+    assert all("another website" in t for t in got["other_site"]), got["other_site"]      # and nothing counted below
     assert "does not take note" in got["words"] and "secret words" not in got["words"], got
     (doc,) = files(d).values()
     assert doc == {"helped||mcp": 1, "missing_feature||api": 1}, doc

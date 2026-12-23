@@ -22,6 +22,7 @@ from ..switches import switch as _switch
 import re
 import time
 import unicodedata
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -41,7 +42,7 @@ DIRECTORY_HOSTS = ("yelp.com", "tripadvisor.com", "opentable.com", "foursquare.c
                    "resy.com", "untappd.com", "singleplatform.com", "restaurantguru.com", "wanderlog.com",
                    "groupon.com", "5pm.nyc", "happy-hour.nyc", "drinkersedition.com", "thehappyhourfinder.com",
                    "ultimatehappyhours.com", "gotime.com", "hhrevolution.com", "happyhourcity.com", "menuwithprice.com",
-                   "menupages.com", "yellowpages.com", "roadtrippers.com", "tock.com", "exploretock.com",
+                   "menupages.com", "yellowpages.com", "local.yahoo.com", "roadtrippers.com", "tock.com", "exploretock.com",
                    "toasttab.com", "seated.com", "postcard.inc", "beermenus.com", "sandiegohappyhours.com",
                    "happyhours.com", "restaurant.com", "retailmenot.com", "coupons.com", "slickdeals.net",
                    "knoji.com", "dealspotr.com", "offers.com", "couponfollow.com", "wethrift.com", "simplycodes.com",
@@ -67,7 +68,8 @@ DEAL_LISTING_HOSTS = ("eatdrinkdeals.com", "atly.com", "happyhopper.app", "heave
                       "doctorofcredit.com", "groupon.com", "restaurant.com", "retailmenot.com", "coupons.com",
                       "slickdeals.net", "knoji.com", "dealspotr.com", "offers.com", "couponfollow.com", "wethrift.com",
                       "simplycodes.com", "hip2save.com", "dealnews.com",
-                      "sandiegoexplorer.com")    # (2026-11-18: neighbourhood happy-hour round-ups)
+                      "sandiegoexplorer.com",    # (2026-11-18: neighbourhood happy-hour round-ups)
+                      "thedrinknation.com")      # (2026-12-22) city bar directories; the map gave New York's as one bar's website
 
 
 def deal_listing(url: str | None) -> bool:
@@ -130,7 +132,39 @@ SHARED_HOSTS = ("square.site", "wixsite.com", "squarespace.com", "weebly.com", "
                 # (2026-12-16, NYC outreach review: Commonwealth's row came from commonwealth-bar.vercel.app, an
                 # unofficial redesign its own site never links) free app-hosting platforms: one tenant per subdomain
                 "vercel.app", "netlify.app", "pages.dev", "web.app", "firebaseapp.com", "herokuapp.com",
-                "onrender.com", "glitch.me", "framer.website", "framer.ai", "replit.app", "lovable.app")
+                "onrender.com", "glitch.me", "framer.website", "framer.ai", "replit.app", "lovable.app",
+                # (2026-12-22) ordering and page platforms found on the map: 5+ unrelated venues on subdomains, 8 in 10
+                # named for their venue, 2 in 10 at most for the domain (docs/DECISIONS.md "Ordering platforms ...")
+                "webs.com", "kwickmenu.com", "menufy.com", "toast.site", "dine.online", "food96.com", "wix.com",
+                "menu11.com", "restaurants-us.com", "cafe-inspector.com", "heartland.us", "getsauce.com", "canva.site",
+                "cafes-city.com", "cloveronline.com", "cafes-usa.com", "restaurant-facilities.com", "goodbistros.com",
+                "menu-res.com", "eatbu.com", "24cafes.com", "cafesplanet.com", "yolasite.com", "olo.com",
+                "mycloveronline.com", "millionsofcafes.com", "favorite-cafes.com", "s4shops.com", "local-cafes.com",
+                "edan.io", "food73.com", "vpweb.com", "food-ts.com", "res-menu.com", "ueniweb.com", "menutoeat.com",
+                "ambz.com", "cafes-nearby.com", "cafes-world.com", "food62.com", "bzlnk.com", "top-cafes.com",
+                "eatintakeout.net", "smartonlineorder.com", "tumblr.com", "food90.com", "food74.com", "amlnk.com",
+                "homestead.com", "tripod.com", "lbu.com", "hungerrush.com", "food93.com", "fronteats.com",
+                "t2-food.com", "webnode.com", "attractionsbook.com", "food87.com", "restaurants-info.com",
+                "advertory.com", "e-tab.com", "cafes-guide.com", "food83.com", "aiyaorder.us",
+                "restaurantwebexpert.com", "food-pi.com", "ewbz.net", "a-zcompanies.com", "menu-world.com",
+                "restaurants-world.com", "placestars.com", "weeblyte.com", "smiledining.com", "twupro.com", "hub.biz",
+                "ordersnapp.com", "uorder.io", "ebizz.net", "m988.com", "comcastbiz.net", "jeeq.io",
+                "orderexperience.net", "chinesemenu.com", "takeout7.com", "shopsettings.com", "restaurantsnapshot.com",
+                "res-nest.com", "res-menu.net", "mapforfood.com", "gotoeat.net", "company.site", "jimdo.com",
+                "webstarts.com", "as.me", "uk.com", "bite2go.com", "hey-restaurants.com", "blizzfull.com",
+                "samsbiz.com", "powersites.net", "negocio.site", "cafestation.space", "simplesite.com", "foodjoyy.com",
+                "berlindoener.info", "orengeo.com", "froogleorders.com", "food-24h.com", "mobile-webview2.com",
+                "foodtecsolutions.com", "ypguides.net", "site.mobi", "mobilebytes.com", "iposeats.com",
+                "goodbistro.space", "catertrax.com", "owst.jp", "bzzp.net", "bzfs.com", "applova.menu", "bobog.com",
+                "synthasite.com", "revelup.online", "resos.com", "pizzamico.com", "myrestaurantpage.website",
+                "muncho.io", "letseat.at", "jerseyshore.com", "hibustudio.com", "food95.com", "food61.com", "etsy.com",
+                "enjoyablecafes.space", "4-food.com", "tripleseat.com", "slue.io", "ecwid.com", "securetree.com",
+                "zenfoody.com", "vitrinevirtual.net", "pubconstructor.website", "peblla.com",
+                "onataste.fr", "netwaiter.com", "lunchroomusa.xyz", "jimdofree.com", "itemorder.com",
+                "hibuwebsites.com", "goto-restaurants.com", "eateryworld.website", "drinkandfood.website",
+                "cylex-usa.com", "carry-out.com", "bistrobiz.website", "bestbistrozone.website",
+                "bartgrocerybbq.com", "signonsandiego.com", "mobile-webview3.com", "hiraccoon.com", "withbites.com",
+                "hipierce.com", "activemenus.com")
 _TWO_PART_TLDS = ("co.uk", "com.au", "co.nz", "com.mx", "co.jp", "com.br", "co.za")
 _GENERIC = {"the", "a", "an", "and", "of", "bar", "grill", "restaurant", "cafe", "kitchen", "pub", "tavern", "co",
             "company", "inc", "llc", "house", "room", "eatery", "bistro", "lounge", "cantina", "taqueria", "sd", "nyc"}
@@ -748,12 +782,20 @@ class _P:  # the little a check needs from a fetched page
         self.throttled = False
         # (2026-12-15) the network failure behind an error (livefetch.net_error_kind: 'dns', 'connect_refused', ...)
         self.net = None
+        # (2026-12-22, docs/DECISIONS.md "No answer is not a dead site") the same for the page or its robots.txt: no
+        # HTTP answer came, and why. 'dns_unsure': the lookup failed on our side, so nothing is known about the site
+        self.unreached = None
+
+
+def _cap(lf, url: str, asked: int | None) -> int:
+    """Bytes read of one answer: MAX_BYTES or less; only a sitemap may be asked for up to SITEMAP_BYTES."""
+    return min(asked or lf.MAX_BYTES, lf.SITEMAP_BYTES if re.search(r"\.xml(\.\d+)?$", url) else lf.MAX_BYTES)
 
 
 async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = None, req_timeout_s: float | None = None,
                cache: bool = True, robots_timeout_s: float | None = None):
     """One polite GET, the one fetch every Atlas path makes (client: livefetch.client(), honest User-Agent, public
-    addresses only). On every hop (the page and up to 3 redirects, same host or not): livefetch.blocked, a host resting
+    addresses only). On every hop (the page and up to livefetch.MAX_REDIRECTS redirects, same host or not): livefetch.blocked, a host resting
     from a refusal (answered with that refusal, never sent), robots.txt, the host's pace (livefetch.turn: GAP_S or its
     Crawl-delay), the shared network's slot (net_slot). A 401 / 403 / 451, a bot-wall page or a robots.txt rule
     against the page rests the host (or the page) on the refusal ladder (livefetch.rest: 72 h, 30 days, then do not
@@ -762,7 +804,7 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
     from the rest for every later caller. max_bytes and req_timeout_s tighten the per-page caps (the site sweep reads at most
     SWEEP_PAGE_BYTES of a page); cache=False keeps the page out of the 15-minute in-memory cache."""
     from urllib.parse import urljoin
-    max_bytes = min(max_bytes or lf.MAX_BYTES, lf.MAX_BYTES)
+    max_bytes = _cap(lf, url, max_bytes)
     c = lf.CACHE.get(url)
     if c is not None and (c.ok or c.error):
         return _P(url, c.status, c.text, c.content_type, c.error)
@@ -805,7 +847,9 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
             pass
         return out
     try:
-        for _ in range(4):
+        asked: set = set()                  # (an address met twice is a loop: no more requests)
+        while len(asked) <= lf.MAX_REDIRECTS and cur not in asked:
+            asked.add(cur)
             why = lf.blocked(cur)
             if why:
                 return noted(_P(url, error=f"blocked: {why}"), "blocked_host")
@@ -845,7 +889,11 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                         whole = not (await lf._robots_ok(client, root, deadline, robots_timeout_s))[0]
                         lf.rest(cur, 0,"robots.txt disallows" + (" the site" if whole else " the page"),
                                 kind="robots", page=not whole)
+                    if lf.SG_CHALLENGE_WHY in (why or ""):        # an "are you human" page in place of robots.txt
+                        lf.rest(cur, 0, f"{lf.WALL_WHY} (sg-captcha)", kind="wall")
                     out = _P(url, error=why or "robots")
+                    if "unreachable" in (why or ""):
+                        out.unreached = getattr(lf, "ROBOTS_NET", {}).get(lf.host_of(cur))
                     out.own_wait = why == getattr(lf, "NET_BUSY_WHY", None)    # (our queue: robots.txt not asked)
                     out.throttled = lf.throttle_error(why)        # (robots.txt answered 429 / 503 Retry-After)
                     return noted(out, "robots")
@@ -877,7 +925,7 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                     out = _P(url, 429, error=f"{lf.THROTTLE_WHY}: HTTP 429")
                     out.throttled = True
                     return noted(out, "throttled", r)
-                if r.status_code in lf.REFUSED:
+                if r.status_code in lf.REFUSED:      # (at once: requests in flight must see it; its words are read below)
                     lf.rest(cur, r.status_code, f"HTTP {r.status_code}", lf.retry_after(r.headers.get("retry-after")))
                 if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
                     cur = urljoin(cur, r.headers["location"])
@@ -921,20 +969,26 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                         break
                 if len(buf) >= max_bytes and len(buf) != dropped_at:
                     buf = _drop_inline_code(buf)             # (what arrived since the last pass)
+                if buf[:2] == b"\x1f\x8b":       # gzip the headers do not name (or named once, packed twice)
+                    with contextlib.suppress(zlib.error):
+                        buf = zlib.decompressobj(31).decompress(buf, max_bytes)
                 text = buf.decode(r.encoding or "utf-8", "replace")
-                title = re.search(r"<title[^>]*>([^<]{0,300})</title>", text[:50_000], re.I)
-                # a challenge: refused (review of #57: also a 503 challenge, Cloudflare's "Just a moment..."; any other
-                # 5xx is the site's trouble, not a refusal)
-                if r.status_code in (200, 503) and title and lf.BOT_WALL.search(title.group(1)):
-                    lf.rest(cur, r.status_code, "blocked: bot wall")
-                    return noted(_P(url, r.status_code, error="blocked: bot wall"), "challenge", r, text=text,
-                                 ctype=ctype)
-                if r.status_code == 503 and lf.is_throttle(503, r.headers):
+                hold = lf.hold_of(r.status_code, r.headers, text, ctype)
+                if hold:
+                    lf.rest(cur, r.status_code, hold[1], kind=hold[0])
+                    if r.status_code not in lf.REFUSED:      # (a wall that answers 200, 202, 405 or 503)
+                        return noted(_P(url, r.status_code, error="blocked: bot wall"), "challenge", r, text=text, ctype=ctype,
+                                     **({"error": hold[1]} if hold[0] == "never" else {}))
+                if r.status_code == 503 and not hold and lf.is_throttle(503, r.headers):
                     # (2026-12-06) a 503 that names when to come back (Retry-After) and is no challenge: a throttle
                     lf.throttle(cur, 503, "HTTP 503 Retry-After", lf.retry_after_s(r.headers.get("retry-after")))
                     out = _P(url, 503, error=f"{lf.THROTTLE_WHY}: HTTP 503")
                     out.throttled = True
                     return noted(out, "throttled", r, text=text, ctype=ctype)
+                # (br, sent unasked: control characters; an old charset not named gives odd letters, never these)
+                if r.status_code == 200 and len(re.findall(r"[\x00-\x08\x0e-\x1f]", text[:2000])) > 0.02 * len(text[:2000]):
+                    enc = r.headers.get("content-encoding") or "no encoding named"
+                    return noted(_P(url, 200, "", ctype, error=f"unreadable body ({enc})"), "http", r)
                 p = lf.Page(url, r.status_code, cur, text, time.time(), 0.0, content_type=ctype,
                             error=None if r.status_code == 200 else f"HTTP {r.status_code}")
                 if cache:
@@ -946,12 +1000,13 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                 # (review of PR #46) a body cut off by our own deadline is not the whole page: the morning refresh
                 # never counts a deal missing from it as a miss
                 out.cut = cut
-                return noted(out, "http", r, text=text, ctype=ctype, cut=bool(cut) or None)
+                return noted(out, "http", r, text=text, ctype=ctype, cut=bool(cut) or None,
+                             **({"error": hold[1]} if hold and hold[0] == "never" else {}))
         return noted(_P(url, error="too many redirects"), "redirects")
     except Exception as e:  # noqa: BLE001 - DNS, TLS, timeouts
         out = _P(url, error="timeout" if "imeout" in type(e).__name__ else type(e).__name__)
         try:
-            out.net = lf.net_error_kind(e)
+            out.net = out.unreached = lf.net_error_kind(e)
         except Exception:  # noqa: BLE001
             pass
         return noted(out, "exception", exc=e)
@@ -1096,7 +1151,22 @@ def page_text(raw: str) -> str:
     return re.sub(r"([$£€] ?\d+)\. (\d{2})(?!\d)", r"\1.\2", _fold(_html.unescape(t)))
 
 
+# (2026-12-22) "mon ~ sat", "11:30am ~ 3pm": a tilde (or swung or wave dash; NFKC folds the full-width one) between two weekdays
+# or two clock times is a range, written as the dashes are. Not "~5:30pm" (about) or "monday ~ taco night"
+_FOLD_DAY = r"(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*"
+_TILDE = re.compile(rf"(\b{_FOLD_DAY}\.?\s*)[~\u2053\u301c\u223c](?=\s*{_FOLD_DAY}\b)|"
+                    r"((?<![$\d.])\d{1,2}(?::\d\d)?\s?(?:[ap]\.?m\b\.?)?\s*)[~\u2053\u301c\u223c]"
+                    r"(?=\s*(?:\d{1,2}(?::\d\d)?\s?[ap]\.?m\b|\d{1,2}:\d\d|noon|midnight|clos|late\b))")
+
+
 def _fold(s: str) -> str:
+    s = _fold_chars(s)
+    return _TILDE.sub(r"\1\2-", s) if re.search("[~\u2053\u301c\u223c]", s) else s
+
+
+def _fold_chars(s: str) -> str:
+    if s and s.isascii():        # (2026-12-21) nothing below but the case and the spaces changes an ASCII text
+        return " ".join(s.lower().split())
     s = unicodedata.normalize("NFKC", s or "").lower()
     s = s.translate({0x2018: "'", 0x2019: "'", 0x201c: '"', 0x201d: '"', 0x2013: "-", 0x2014: "-", 0x2212: "-",
                      0xa0: " ", 0xbd: " 1/2 ", 0x2044: "/"})     # NFKC has already made "½" into "1\u20442"

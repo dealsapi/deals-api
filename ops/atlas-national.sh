@@ -12,6 +12,10 @@
 #
 #   zsh ops/atlas-national.sh                         # one run
 #   ATLAS_NATIONAL_LOOP=1 zsh ops/atlas-national.sh   # run after run until the queue is done
+#   ATLAS_NATIONAL_PLIST=<installed plist> zsh ops/atlas-national.sh   # a scheduled run (ops/after-job.sh)
+# A scheduled run waits for the morning sequence to end instead of giving up its hours, and stops
+# ATLAS_NATIONAL_MARGIN_MIN (20) minutes before the plist's next start, which launchd would otherwise skip; with less
+# than ATLAS_NATIONAL_MIN_HOURS (0.5) left it leaves the work to that start.
 # In the loop a failed run (nonzero exit) is retried after ATLAS_NATIONAL_BACKOFF_S (60) seconds, doubling each time
 # up to an hour, and the loop ends after ATLAS_NATIONAL_MAX_RESTARTS (8) failures in a row.
 set -u
@@ -26,13 +30,9 @@ export ATLAS_NOMINATIM_RUN_CAP=0          # a scheduled job never asks Nominatim
 # (2026-12-21, dealfinder/usage.py) the call ledger's job label. The loop stops its Claude work once the week's use
 # passes ATLAS_NATIONAL_WEEKLY_SHARE (default 60%); ATLAS_LOCAL_FALLBACK=1 goes on with the local model instead
 export ATLAS_USAGE_JOB=national ATLAS_USAGE_STEP=national
-# (2026-12-15, review of #257) signed like the morning job (docs/VERIFIED-BOT.md): Web Bot Auth on with our key, the
-# User-Agent linking the bot page; without the key file the run is unsigned and the log says so
-# (2026-12-15, docs/DECISIONS.md "Signing off until our bot is verified") OFF by default until Cloudflare verifies our
-# signed agent: unverified signed agents get challenged. Of 190 venue hosts that had answered our unsigned fetch with
-# 200 hours before, 8 refused the signed fetch with 403 (7 of the 51 on Cloudflare); the unsigned morning refresh
-# had 15 refusals over 12,091 hosts. Export ATLAS_WEB_BOT_AUTH=1 to sign; flip this default back to 1 once verified
-export ATLAS_WEB_BOT_AUTH="${ATLAS_WEB_BOT_AUTH:-0}"
+# (2026-12-22, docs/DECISIONS.md "Signing on, with a stop") signed, until sites refuse more often than ATLAS_WBA_USUAL
+export ATLAS_WEB_BOT_AUTH="${ATLAS_WEB_BOT_AUTH:-1}" ATLAS_WBA_USUAL=0.04
+export ATLAS_WBA_GUARD="${TMPDIR:-/tmp}/atlas-signing-off.$$"; rm -f "$ATLAS_WBA_GUARD"
 export ATLAS_WBA_AGENT="${ATLAS_WBA_AGENT:-https://dealsapi.dev}"
 WBA_KEY="${ATLAS_WBA_KEY:-$HOME/Library/Application Support/deals-api-data/web-bot-auth/ed25519.pem}"
 say() { print -r -- "== $(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
@@ -41,23 +41,42 @@ if [[ "$ATLAS_WEB_BOT_AUTH" == 1 && ! -r "${~WBA_KEY}" ]]; then
   export ATLAS_WEB_BOT_AUTH=0
 fi
 HOURS="${ATLAS_NATIONAL_HOURS:-6}"
-ARGS=(--hours "$HOURS")
-[[ -n "${ATLAS_NATIONAL_PARALLEL:-}" ]] && ARGS+=(--parallel "$ATLAS_NATIONAL_PARALLEL")
-[[ -n "${ATLAS_NATIONAL_LANES:-}" ]] && ARGS+=(--lanes "$ATLAS_NATIONAL_LANES")
+PLIST="${ATLAS_NATIONAL_PLIST:-}"
+OPTS=()
+[[ -n "${ATLAS_NATIONAL_PARALLEL:-}" ]] && OPTS+=(--parallel "$ATLAS_NATIONAL_PARALLEL")
+[[ -n "${ATLAS_NATIONAL_LANES:-}" ]] && OPTS+=(--lanes "$ATLAS_NATIONAL_LANES")
+# the script itself, not a shell, editor or agent whose command line only names it: a scheduled run waits on this
+MORNING="${ATLAS_NATIONAL_MORNING_PATTERN:-^([^ ]*/)?zsh ([^ ]*/)?atlas-morning\.sh( |$)}"
 BACKOFF="${ATLAS_NATIONAL_BACKOFF_S:-60}"
 MAX_RESTARTS="${ATLAS_NATIONAL_MAX_RESTARTS:-8}"
 IDLE_S="${ATLAS_NATIONAL_IDLE_S:-1800}"
 fails=0
+waited=0
 cd "$REPO" || exit 1
 while true; do
   # the morning sequence's store-only steps after its fetching ones take the morning lock themselves: a national
   # batch holding it then would make them exit Busy. So no run while the sequence runs (it can run the loop itself
   # at its end, ATLAS_NATIONAL_HOURS)
-  if pgrep -f "${ATLAS_NATIONAL_MORNING_PATTERN:-ops/atlas-morning.sh}" >/dev/null; then
+  if pgrep -f "$MORNING" >/dev/null; then
+    if [[ -n "$PLIST" ]]; then
+      (( waited++ )) || say "the morning sequence is running: waiting for it to end"
+      sleep "${ATLAS_NATIONAL_POLL_S:-60}"; continue
+    fi
     say "the morning sequence is running: not starting"
     [[ "${ATLAS_NATIONAL_LOOP:-0}" == "1" ]] || exit 0
     sleep "$IDLE_S"; continue
   fi
+  hours="$HOURS"
+  if [[ -n "$PLIST" ]]; then
+    if ! hours=$("$PY" ops/next_start.py "$PLIST" "$HOURS" "${ATLAS_NATIONAL_MARGIN_MIN:-20}"); then
+      say "no start times in $PLIST: running $HOURS hours"
+      hours="$HOURS"
+    elif (( hours < ${ATLAS_NATIONAL_MIN_HOURS:-0.5} )); then
+      say "the next scheduled run starts shortly: leaving the work to it"
+      exit 0
+    fi
+  fi
+  ARGS=(--hours "$hours" $OPTS)
   say "national run start (${ARGS[*]})"
   out=$("$PY" -m dealfinder.atlas.jobs national run "${ARGS[@]}")
   rc=$?

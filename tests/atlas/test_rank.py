@@ -717,22 +717,22 @@ def test_rank_other_day_held_back_when_about_now():
 
 def test_rank_tiers_now_then_later_then_standing():
     """A 'right now' ask: on now and starting soon first, however good the later ones are; later today only fills a
-    list shorter than FILL_TO; a standing value menu never leads unless nothing else exists."""
+    list shorter than TODAY_TO; a standing value menu never leads unless nothing else exists."""
     now = [D(1, "$2 off drafts"), D(2, "$1 off wine")]                                  # weak, but on now
     soon = D(3, "$6 margaritas", start_time="18:00", end_time="20:00")
-    later = [D(10 + i, "$1 oysters", start_time="21:00", end_time="23:00") for i in range(6)]   # great, 4 hours away
-    out = R.rank(now + [soon] + later, CTX)
+    later = [D(10 + i, "$1 oysters", start_time="21:00", end_time="23:00") for i in range(9)]   # great, 4 hours away
+    out = R.rank(now + [soon] + later, {**CTX, "limit": 25})
     # (review of #79) inside a tier what is on comes before what starts soon (rank.ON_NOW_FIRST): the $1-off-wine row
     # on now (tier 1) now leads the $6 margaritas starting at 6pm (tier 1); the weak $2-off drafts stay in tier 2.
     # Before: starts_soon, on_now, on_now (by score)
-    assert [d["at_status"] for d in out] == ["on_now", "starts_soon", "on_now", "later_today", "later_today"], \
+    assert [d["at_status"] for d in out] == ["on_now", "starts_soon", "on_now"] + ["later_today"] * 7, \
         [d["at_status"] for d in out]
     assert [d["rank_tier"] for d in out[:3]] == [R.TIER_NOW_NEAR, R.TIER_NOW_NEAR, R.TIER_NOW], \
         [d["rank_tier"] for d in out[:3]]
-    assert len(out) == R.FILL_TO, "later-today deals fill to FILL_TO, no further"
-    many_now = [D(30 + i, "$5 drafts") for i in range(6)]
-    out = R.rank(many_now + later, CTX)
-    assert len(out) == 6 and all(d["at_status"] == "on_now" for d in out), "enough on now: nothing later is added"
+    assert len(out) == R.TODAY_TO, "later-today deals fill a whole answer, no further"
+    many_now = [D(30 + i, "$5 drafts") for i in range(R.TODAY_TO)]
+    out = R.rank(many_now + later, {**CTX, "limit": 25})
+    assert len(out) == R.TODAY_TO and all(d["at_status"] == "on_now" for d in out), "enough on now: nothing later is added"
     menu = D(50, "Luxe Value Menu items at $3 or less", start_time=None, end_time=None, scope="brand", brand_key="tb")
     assert R.is_standing(menu) and R.value_of(menu) <= R.STANDING_CAP
     assert not R.is_standing(D(51, "$3 tacos"))
@@ -741,6 +741,14 @@ def test_rank_tiers_now_then_later_then_standing():
     out = R.rank([menu, now[0], later[0]], CTX)
     assert [d["deal_id"] for d in out][-1] == menu["deal_id"] and out[-1]["standing"], "last, even behind 'later today'"
     assert [d["deal_id"] for d in R.rank([menu], CTX)] == [menu["deal_id"]], "unless nothing else exists"
+
+
+def test_2026_12_22_when_a_deal_is_off_is_not_its_condition():
+    for s in ("Mon-Fri 5-7pm; paused during special events and comedy shows.", "Not valid on Padres home game days.",
+              "3-6pm (Excludes all Seahawks home games)", "Features may not be available on game days"):
+        assert R.condition_of({"title": "Happy hour: $5 drafts", "summary": s}) is None, s
+    for s in ("$5 drafts during Padres games", "Not on holidays. $5 drafts on game days", "$5 wings with your show ticket"):
+        assert R.condition_of({"title": "$5 drafts", "summary": s}), s
 
 
 def test_never_serve_sweepstakes_and_points():
@@ -801,14 +809,17 @@ def test_daypart_match_and_also():
 
 
 def test_daypart_ask_keeps_the_clock_and_shows_the_next_occurrences():
-    """"happy hour" asked at 8:24pm: nothing is moved to 5pm; tomorrow's happy hours are listed with their real status."""
+    """"happy hour" asked at 8:24pm: nothing is moved to 5pm. (2026-12-22) While one is on, tomorrow's are set apart
+    (`other_day`), never rows of the answer; with none on that day they are the answer, with their real status."""
     ev = CTX["now"].replace(hour=20, minute=24)
     hhs = [D(i, "$5 drafts", days=[0, 1, 2, 3, 4]) for i in range(1, 12)]
     late = D(20, "$6 wells", start_time="15:00", end_time="22:00")
     r = R.rank_all(hhs + [late], {"now": ev, "intent": {"dayparts": ["happy_hour"], "daypart_source": "text"}})
     assert r["deals"][0]["deal_id"] == late["deal_id"] and r["deals"][0]["when"]["status"] == "on_now"
-    rest = r["deals"][1:]
-    assert len(rest) == 11 and {d["when"]["status"] for d in rest} == {"other_day"}
+    assert len(r["deals"]) == 1 and len(r["other_day"]) == 11
+    r = R.rank_all(hhs, {"now": ev, "intent": {"dayparts": ["happy_hour"], "daypart_source": "text"}})
+    rest = r["deals"]
+    assert r["other_day"] == [] and len(rest) == 11 and {d["when"]["status"] for d in rest} == {"other_day"}
     assert {d["when"]["text"] for d in rest} == {"tomorrow 4-7pm"}
     # at 9am the same ask lists today's, all of them (not five): "today 4-7pm"
     r = R.rank_all(hhs, {"now": CTX["now"].replace(hour=9), "intent": {"dayparts": ["happy_hour"], "daypart_source": "text"}})
@@ -1817,6 +1828,120 @@ def test_round7_mode_of_asks():
     assert R.find_mode({"items": ["pint"]}) is False and R.find_mode({"items": ["burrito"]}) is True
 
 
+def test_a_stretch_of_days_matches_what_is_on_within_it():
+    """(2026-12-22, second review) "brunch this weekend" was read as Saturday midday and lost Sunday's brunches; "happy
+    hour this week" as now, and lost Thursday's."""
+    from dealfinder.atlas import intent as I
+    now = datetime(2026, 11, 10, 13, 0, tzinfo=NY)                     # a Tuesday
+    ids = lambda r: {int(d["deal_id"], 16) for d in r["deals"]}  # noqa: E731
+    br = lambda i, day: D(i, "$15 brunch plate", days=[day], start_time="10:00", end_time="14:00",  # noqa: E731
+                          tags={"daypart": ["brunch"]})
+    r = R.rank_find([br(1, 5), br(2, 6), br(3, 2)], {"now": I.parse("brunch this weekend", now)["when"].replace(tzinfo=NY),
+                                                     "ref_now": now, "intent": I.parse("brunch this weekend", now)})
+    assert ids(r) == {1, 2}, ids(r)
+    assert {d["when"]["text"][:12] for d in r["deals"]} == {"on then, Sat", "on then, Sun"}, [d["when"] for d in r["deals"]]
+    allday = D(9, "$5 tacos", days=[6], start_time=None, end_time=None)
+    r = R.rank_all([allday], {"now": datetime(2026, 11, 14, 12, 30, tzinfo=NY), "ref_now": now, "intent": I.parse("deals this weekend", now)})
+    assert [d["at_status"] for d in r["deals"]] == ["on_now"] and r["deals"][0]["rank_tier"] < R.TIER_LATER, r["deals"]
+    hh = [D(i, "$5 drafts", days=[d]) for i, d in ((1, 1), (2, 3), (3, 6), (4, 0))]
+    for q, want in {"happy hour this week": {1, 2, 3}, "happy hour thursday or friday": {2}, "happy hour tomorrow": set(),
+                    "happy hour": {1}}.items():
+        p = I.parse(q, now)
+        r = R.rank_all(hh, {"now": (p["when"] or now).replace(tzinfo=NY), "ref_now": now, "intent": p})
+        got = {int(d["deal_id"], 16) for d in r["deals"] if d["at_status"] != "other_day"}
+        assert got == want, (q, got)
+    assert I.parse("happy hour thursday 5pm", now)["span"] is None and I.parse("thursday night", now)["span"] is None
+
+
+def test_tonight_is_the_evening_not_seven_oclock():
+    """(2026-12-22, third review) "tonight" was asked about at 19:00 and lost today's 4-7pm happy hours."""
+    from dealfinder.atlas import intent as I
+    rows = [D(1, "$5 drafts", days=[1], start_time="16:00", end_time="18:30"), D(2, "Happy hour: $4 drafts", days=[1], start_time="21:00", end_time="23:00"),
+            D(3, "$3 drafts", days=[1], start_time="14:00", end_time="17:00"), D(4, "$2 drafts", days=[2])]
+
+    def on(q, now):
+        p = I.parse(q, now)
+        r = R.rank_all(rows, {"now": (p["when"] or now).replace(tzinfo=NY), "ref_now": now, "intent": p})
+        return {int(d["deal_id"], 16): d["at_status"] for d in r["deals"] if d["at_status"] != "other_day"}
+    noon = datetime(2026, 11, 10, 13, 0, tzinfo=NY)                    # a Tuesday
+    assert on("happy hour tonight", noon) == {1: "on_now", 2: "on_now"}
+    assert 1 not in on("happy hour late tonight", noon)
+    for q, evening in (("small plates tonight", True), ("hot chocolate tonight", True), ("later tonight", False), ("late night food tonight", False)):
+        assert bool(I.parse(q, noon)["span"]) is evening, q
+    # said after midnight it is the night still going on: now, and nothing of the coming evening is said to be on
+    late = I.parse("happy hour tonight", datetime(2026, 11, 11, 0, 30, tzinfo=NY))
+    assert late["when"] is None and late["span"] is None
+    assert I.parse("tacos tonight", datetime(2026, 11, 10, 6, 0, tzinfo=NY))["when"].hour == 19
+
+
+def test_a_chain_happy_hour_without_hours_takes_no_slot():
+    """(2026-12-22) it is offered apart, so it leaves its slot to a chain deal that answers."""
+    now = datetime(2026, 11, 10, 17, 30, tzinfo=NY)
+    c = lambda i, t, **kw: D(i, t, scope="brand", brand=f"b{i}", days=None, start_time=None, end_time=None,  # noqa: E731
+                             venue_extra={"name": f"Chain {i}"}, dist=300 + i, deal_type="special", **kw)
+    rows = [c(i, f"$8 burger meal number {i}", hh_alt="a chain happy hour") for i in range(1, 9)] + \
+        [c(i, f"$9 burger meal number {i}") for i in range(20, 30)]
+    r = R.rank_all(rows, {"now": now, "intent": {}, "when_asked": True, "area_locals": 20})
+    assert len(r["deals"]) == R.CHAIN_FILL_TO and not any(d.get("hh_alt") for d in r["deals"]) and len(r["hh_vary"]) == 8
+
+
+def test_hours_that_start_again_the_same_day_count():
+    """(2026-12-22) "Mon-Fri 3-6pm and 9pm until close", stored 3-6pm: at 7pm it is on again at 9, not tomorrow."""
+    d = D(1, "Happy hour: $6 beer, $8 appetizers", start_time="15:00", end_time="18:00", summary="Mon–Fri 3–6pm and 9pm until close: $6 beer")
+    at7, at10 = (datetime(2026, 11, 10, h, 0, tzinfo=NY) for h in (19, 22))
+    assert R.time_status(d, None, at7)["status"] == "later_today" and "9pm" in R.time_status(d, None, at7)["text"]
+    assert R.time_status(d, None, at10)["status"] == "on_now"
+    for words in ("Mon-Thu 3-6pm, Fri-Sat 9pm-close", "Mon-Fri 3-6pm; kitchen open 9pm-close", "3-6pm"):
+        assert R.time_status({**d, "summary": words, "title": "$6 beer"}, None, at7)["status"] == "other_day", words
+    r = R.rank_all([d, D(2, "Happy hour: $5 wine", start_time="18:00", end_time="20:00")],
+                   {"now": at7, "intent": {"dayparts": ["happy_hour"], "daypart_source": "text"}})
+    assert len(r["deals"]) == 2 and r["other_day"] == []
+
+
+def test_a_short_happy_hour_page_offers_other_chain_deals_apart_and_more_of_later():
+    now = datetime(2026, 11, 10, 17, 30, tzinfo=NY)
+    hh = {"now": now, "intent": {"dayparts": ["happy_hour"], "daypart_source": "text"}, "area_locals": 400}
+    chain = lambda i, n, **kw: D(i, f"$7 burger and fries at {n}", scope="brand", brand=n.lower(), days=None, start_time=None,  # noqa: E731
+                                 end_time=None, venue_extra={"name": n}, dist=300 + i, **{"tags": {}, "deal_type": "special", **kw})
+    r = R.rank_all([D(1, "$5 drafts"), chain(20, "Sonic"), chain(21, "Wendys"), chain(22, "Appco", tags={"gate": ["app"]})], hh)
+    assert [int(d["deal_id"], 16) for d in r["deals"]] == [1]
+    assert {int(d["deal_id"], 16) for d in r["chain_other"]} == {20, 21}, "never one that needs an app"
+    late = [D(30 + i, f"$9 dinner plate number {i}", start_time="19:30", end_time="22:00", tags={"daypart": ["dinner"]}) for i in range(8)]
+    n = lambda **kw: len(R.rank_all(late, {"now": now, "intent": {}, **kw})["deals"])  # noqa: E731
+    assert n() == n(when_asked=True) == 8, "later today fills the answer, timed ask or not"
+
+
+def test_an_item_ask_drops_another_days_rows_only_when_it_names_a_time():
+    from dealfinder.atlas import intent as I
+    now = datetime(2026, 11, 10, 17, 30, tzinfo=NY)
+    rows = [D(1, "$5 tacos"), D(2, "$3 tacos", days=[3])]
+    ids = lambda r: [int(d["deal_id"], 16) for d in r["deals"]]  # noqa: E731
+    asks = {"tacos": False, "tacos tonight": True, "tacos open now": True, "tacos tuesday 6pm": True}
+    for q, timed in asks.items():
+        r = R.rank_find(rows, {"now": now, "intent": I.parse(q, now)})
+        assert ids(r) == ([1] if timed else [1, 2]) and len(r["other_day"]) == int(timed), (q, ids(r))
+    assert ids(R.rank_find(rows, {"now": now, "intent": I.parse("tacos", now), "when_asked": True})) == [1]
+
+
+def test_another_days_rows_leave_the_page_to_what_is_on_and_to_the_chain_fill():
+    """(2026-12-22) Tuesday 17:30, a sparse area: a happy hour on now, one over at 5pm, six on other days, chains on.
+    Only 3 of 10 rows of such a Salt Lake City answer were on, and the other seven, being local rows, kept the chain
+    fill out. Now: what is on, then what starts later, then labelled chain rows; the rest is returned apart."""
+    now = datetime(2026, 11, 10, 17, 30, tzinfo=NY)
+    hh = {"now": now, "intent": {"dayparts": ["happy_hour"], "daypart_source": "text"}, "local_supply": 9}
+    rows = [D(1, "$5 drafts and $6 wings"), D(2, "$4 wells and $5 sliders", start_time="15:00", end_time="17:00"),
+            D(3, "Late happy hour: $4 drafts and $6 nachos", start_time="21:00", end_time="23:00")]
+    rows += [D(10 + i, f"$5 tacos number {i}", days=[3]) for i in range(6)]
+    rows += [D(20, "$4 drafts and $5 fries", days=None, start_time="14:00", end_time="16:00")]     # days unlisted, over
+    r = R.rank_all(rows, hh)
+    assert [int(d["deal_id"], 16) for d in r["deals"]] == [1, 3], [(d["deal_id"][-2:], d["rank_tier"]) for d in r["deals"]]
+    assert {int(d["deal_id"], 16) for d in r["other_day"]} == {2, 20, *range(10, 16)}
+    assert {k for d in r["other_day"] for k in d if k[0] == "_"} <= {k for d in r["deals"] for k in d if k[0] == "_"}
+    # nothing on or coming that day: they are what is coming up, as before
+    r = R.rank_all(rows[3:9], hh)
+    assert len(r["deals"]) == 6 and r["other_day"] == []
+
+
 def test_round7_find_groups_order_and_labels():
     now = datetime(2026, 11, 10, 12, 30, tzinfo=NY)
     taq = {"cuisine": "mexican", "name": "Taqueria Uno"}
@@ -2750,8 +2875,8 @@ def test_truth_far_ring_answers_when_nothing_near_fits():
     res = R.rank_find([near, signup, luxe, other], {"now": sun, "ref_now": sun, "intent": q, "near_m": 1600})
     groups = [(d["title"][:12], d["group"]) for d in res["deals"]]
     assert ("Luxe Box $5 ", "farther") in groups, groups
-    order = [d["group"] for d in res["deals"]]
-    assert order.index("farther") < order.index("another_day"), order
+    assert other["deal_id"] not in {d["deal_id"] for d in res["deals"]}
+    assert [d["deal_id"] for d in res["other_day"]] == [other["deal_id"]]        # (2026-12-22) set apart, not a row
     # nothing near fits: the far ring row is served even when this client saw it for another ask
     seen = {luxe["deal_id"]: {"n": 1, "last_shown": (sun - timedelta(hours=6)).isoformat()}}
     res = R.rank_find([luxe, other], {"now": sun, "ref_now": sun, "intent": q, "near_m": 1600, "seen": seen})
@@ -3154,7 +3279,7 @@ def test_panel53_group_ask_puts_one_person_formats_last_and_says_so():
     raws = {"a": meal}
     said = S.group_note("Dinner deals on then: From $5 ... at McDonald's (2 min walk). Also: 1 more on then.", [{"id": "a"}],
                         raws, {"group": True})
-    assert said.startswith(S.GROUP_NOTE), said
+    assert said.startswith(S.GROUP_NOTE.format("group")), said
     assert S.group_note("x", [{"id": "a"}], {"a": large}, {"group": True}) == "x"
     assert S.group_note("x", [{"id": "a"}], raws, {"group": False}) == "x"
     # an offer made for a group further down (an everyday bundle, a third party's report) is named first, never "none"
@@ -3589,8 +3714,11 @@ def test_chain_fill_find_mode_sparse_fills_dense_keeps_the_cap():
     assert not {"appco", "laterco", "packco"} & set(keys), keys
     assert keys[:3] == ["wendys", "sonic", "arbys"], ("nearest first", keys)
     # dense: the same rows, the cap holds
+    res = R.rank_find(rows + [local], {"now": now, "intent": q, "near_m": 1600, "area_locals": 400})
+    assert len(res["deals"]) == R.CHAIN_FILL_TO, "(2026-12-22) an ask that names a time is filled there too"
+    untimed = {**q, "daypart_source": "clock"}
     for ctx in ({"now": now, "intent": q, "near_m": 1600},
-                {"now": now, "intent": q, "near_m": 1600, "area_locals": 400}):
+                {"now": now, "intent": untimed, "near_m": 1600, "area_locals": 400}):
         res = R.rank_find(rows + [local], ctx)
         assert sum(1 for d in res["deals"] if R.chain_key(d)) == R.CHAIN_ROWS_MAX, [d["title"] for d in res["deals"]]
     # the Jersey City sandwich fixture with a dense area count is unchanged

@@ -49,7 +49,8 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   rm -rf "$LOCK" && mkdir "$LOCK" || { say "cannot take the lock"; exit 1; }
 fi
 print -r -- $$ > "$LOCK/pid"
-trap 'rm -rf "$LOCK"' EXIT INT TERM
+trap 'rm -rf "$LOCK"' EXIT
+trap 'exit 130' INT; trap 'exit 143' TERM
 
 cd "$REPO" || exit 1
 if [[ "${1:-}" == rollback ]]; then

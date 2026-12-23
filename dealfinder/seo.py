@@ -39,7 +39,7 @@ ORG = "Creosote LLC"        # devsite.ORG (not imported: devsite imports this mo
 BRAND = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "site", "brand")
 OG_PATH = "/og.png"
 OG_W, OG_H = 1200, 630
-OG_ALT = "Deals API: happy hours and restaurant deals near you, free API and MCP server for AI agents"
+OG_ALT = "Deals API: restaurant and bar deals near you, food first. Free API and MCP server for AI agents"
 INDEXNOW = "https://api.indexnow.org/indexnow"
 INDEXNOW_MAX = 10_000             # URLs per request (IndexNow protocol)
 UA = "dealsapi-devsite-build/1 (+https://dealsapi.dev/)"
@@ -220,10 +220,13 @@ def render_og(svg: str = os.path.join(BRAND, "og.svg"), png: str = os.path.join(
     """Render og.svg to a 1200x630 PNG with headless Chrome (one-off; the PNG is committed, builds only copy it)."""
     with open(svg) as f:
         doc = f.read()
+    fonts = os.path.join(os.path.dirname(BRAND), "assets", "fonts")
+    face = "".join(f"@font-face{{font-family:Iosevka;font-weight:{w};src:url('file://{fonts}/{f}')}}"
+                   for w, f in ((400, "iosevka-latin.woff2"), (700, "iosevka-latin-700.woff2")))
     with tempfile.TemporaryDirectory() as d:
         page = os.path.join(d, "og.html")
         with open(page, "w") as f:
-            f.write(f"<!DOCTYPE html><html><body style='margin:0'>{doc}</body></html>")
+            f.write(f"<!DOCTYPE html><html><style>{face}</style><body style='margin:0'>{doc}</body></html>")
         subprocess.run([os.environ.get("CHROME", CHROME), "--headless", "--disable-gpu", "--hide-scrollbars",
                         f"--window-size={OG_W},{OG_H}", f"--screenshot={png}", "file://" + page],
                        check=True, capture_output=True, timeout=60)

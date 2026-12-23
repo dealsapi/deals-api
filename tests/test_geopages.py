@@ -42,11 +42,13 @@ def _areas():
 def _store():
     con = sqlite3.connect(":memory:")
     con.executescript("""
-    CREATE TABLE venues (venue_id TEXT PRIMARY KEY, name TEXT, lat REAL, lon REAL, addr TEXT, amenity TEXT, website TEXT);
+    CREATE TABLE venues (venue_id TEXT PRIMARY KEY, name TEXT, lat REAL, lon REAL, addr TEXT, amenity TEXT, website TEXT,
+      brand_key TEXT);
     CREATE TABLE deals (deal_id TEXT PRIMARY KEY, scope TEXT, venue_id TEXT, title TEXT, summary TEXT, items TEXT,
       deal_type TEXT, days TEXT, start_time TEXT, end_time TEXT, valid_from TEXT, valid_to TEXT, channel TEXT,
       price REAL, savings_abs REAL, savings_pct REAL, status TEXT, last_checked TEXT);
-    CREATE TABLE evidence (deal_id TEXT, url TEXT, kind TEXT, page_confirmed INTEGER, checked_at TEXT);
+    CREATE TABLE evidence (deal_id TEXT, url TEXT, kind TEXT, page_confirmed INTEGER, checked_at TEXT, quote TEXT);
+    CREATE TABLE tags (deal_id TEXT, dim TEXT, value TEXT);
     CREATE TABLE deal_condition (deal_id TEXT, ord INTEGER, kind TEXT, text TEXT);
     CREATE TABLE requests (id INTEGER, lat REAL, lon REAL);
     CREATE TABLE demand_cell (cell TEXT, n INTEGER);
@@ -54,7 +56,7 @@ def _store():
     served = {}
 
     def venue(vid, name, lat, lon, amenity="bar", addr="1 Test St"):
-        con.execute("INSERT INTO venues VALUES (?,?,?,?,?,?,?)", (vid, name, lat, lon, addr, amenity, f"https://{vid}.example"))
+        con.execute("INSERT INTO venues VALUES (?,?,?,?,?,?,?,NULL)", (vid, name, lat, lon, addr, amenity, f"https://{vid}.example"))
 
     def deal(did, vid, title, *, dtype="happy_hour", days=None, start="16:00", end="19:00", channel="in_store",
              price=7.0, serve=True, kind="venue_site", status="active", url=None):
@@ -62,7 +64,7 @@ def _store():
                     (did, "venue", vid, title, title, json.dumps([{"name": "beer", "price": price}]), dtype,
                      json.dumps(days) if days is not None else None, start, end, None, None, channel, price, None,
                      None, status, "2026-12-15T03:00:00+00:00"))
-        con.execute("INSERT INTO evidence VALUES (?,?,?,?,?)", (did, url or f"https://{vid}.example/happy-hour", kind, 1,
+        con.execute("INSERT INTO evidence (deal_id, url, kind, page_confirmed, checked_at) VALUES (?,?,?,?,?)", (did, url or f"https://{vid}.example/happy-hour", kind, 1,
                                                                  "2026-12-15T03:00:00+00:00"))
         served[did] = {"served": serve}
 
@@ -72,6 +74,7 @@ def _store():
     venue("s0", "South <Pub>", 40.71, -73.98, amenity="pub")          # Testville South: same page
     deal("ds0", "s0", "Late-night $5 shots", start="22:00", end="01:00", price=5.0)
     deal("ds1", "s0", "Half-price wings on Sunday", dtype="percent_off", days=[6], start=None, end=None, price=None)
+    deal("ds2", "s0", "$5 pierogi", dtype="special", start=None, end=None, price=5.0)
     con.execute("INSERT INTO deal_condition VALUES ('ds1', 0, 'dine_in_only', 'Dine-in only')")
     deal("held", "s0", "Held row", serve=False)                       # not served: never listed
     deal("web", "s0", "Online-only coupon", channel="online")         # off premises: not listed
@@ -87,10 +90,47 @@ def _store():
     return con, served
 
 
+def test_a_place_the_map_holds_twice_is_one_pin_with_both_records_deals():
+    con, served = _store()
+    G.MIN_VENUES, G.FLOOR = 2, 0
+    before = {r[0] for r in con.execute("SELECT deal_id || venue_id FROM deals")}
+    for vid, name, addr, site in (("node/7", "Quill St. Bar", None, "https://quill.example"),
+                                  ("geo/aa", "Quill Street Bar", "9 Quill Street", "http://www.quill.example/"),
+                                  ("node/8", "Quill Cafe", "9 Quill Street", "https://quill.example/cafe")):
+        con.execute("INSERT INTO venues VALUES (?,?,40.731,-73.981,?,'bar',?,NULL)", (vid, name, addr, site))
+        did = "q" + vid
+        con.execute("INSERT INTO deals SELECT ?, scope, ?, ?, summary, items, deal_type, days, start_time, end_time, "
+                    "valid_from, valid_to, channel, price, savings_abs, savings_pct, status, last_checked FROM deals "
+                    "WHERE deal_id='dn0'", (did, vid, f"Offer of {vid}"))
+        con.execute("INSERT INTO evidence (deal_id, url, kind, page_confirmed, checked_at) VALUES (?,'https://quill.example/deals','venue_site',1,'2026-12-15')", (did,))
+        served[did] = {"served": True}
+    m = G.collect(con, NOW, _areas(), serving=served, menu_kind=NOT_A_MENU)
+    quill = {v[0]: v for v in G.map_data(m)["venues"] if v[0].startswith("Quill")}
+    assert set(quill) == {"Quill St. Bar", "Quill Cafe"}, "the map's own entry stands for both; the cafe is its own"
+    assert [d["t"] for d in quill["Quill St. Bar"][5]] == ["Offer of geo/aa", "Offer of node/7"]
+    assert quill["Quill St. Bar"][3] == "9 Quill Street", "the address only the other record has"
+    assert before <= {r[0] for r in con.execute("SELECT deal_id || venue_id FROM deals")}, "the store is not rewritten"
+
+
+def test_a_listed_deal_only_some_can_get_says_so():
+    con, served = _store()
+    G.MIN_VENUES, G.FLOOR = 2, 0
+    con.execute("INSERT INTO tags VALUES ('dn0', 'gate', 'industry')")
+    con.execute("UPDATE deals SET title = '$7 drafts for teachers' WHERE deal_id = 'dn1'")
+    con.execute("INSERT INTO tags VALUES ('dn1', 'audience', 'teacher')")
+    m = G.collect(con, NOW, _areas(), serving=served, menu_kind=NOT_A_MENU)
+    rows = {d["t"]: d for v in G.map_data(m)["venues"] for d in v[5]}
+    assert "service-industry workers only" in rows["$7 drafts at North Bar 0"]["c"]
+    assert not rows["$7 drafts for teachers"].get("c"), "the title says it"
+
+
+NOT_A_MENU = lambda did: None                                     # noqa: E731  no plain menu prices in this store
+
+
 def _model(monkey_min=2):
     con, served = _store()
     G.MIN_VENUES, G.FLOOR = monkey_min, 0
-    return G.collect(con, NOW, _areas(), serving=served)
+    return G.collect(con, NOW, _areas(), serving=served, menu_kind=NOT_A_MENU)
 
 
 def _site(m):
@@ -109,6 +149,19 @@ def _site(m):
 def _read(out, name):
     with open(os.path.join(out, name)) as f:
         return f.read()
+
+
+def test_one_offer_in_two_wordings_is_listed_once():
+    base = {"source": "https://a.example/", "venue_name": "Cafe", "addr": "1 Test St", "days": [1], "start_time": "10:00",
+            "end_time": "14:00", "deal_type": "price_point"}
+    rows = [{**base, "venue_id": v, "deal_id": i, "title": t} for v, i, t in (
+        ("v1", "a", "Taco tuesday$2.99 single taco, carnitas, carne asada or chicken. dine-in only, Tue 10am-2pm"),
+        ("v1", "b", "$2.99 single tacos (carnitas, carne asada or chicken) on Tuesdays 10am-2pm, dine-in only"),
+        ("v1", "c", "$2.99 single fish taco, Tue 10am-2pm"),
+        ("v1", "d", "$5 beers, Tue 10am-2pm"), ("v1", "e", "$5 beers and $9 wine, Tue 10am-2pm"),
+        ("v2", "f", "$5 beers, Tue 10am-2pm (bar)"), ("v3", "g", "$4 wings, Tue 10am-2pm"),
+        ("v3", "h", "Tuesday happy hour 10am-2pm: $4 wings"))]           # (the happy hour is the row that stays)
+    assert [d["deal_id"] for d in G.dedupe(rows)] == ["b", "c", "e", "f", "h"], G.dedupe(rows)
 
 
 def test_formatting():
@@ -144,14 +197,14 @@ def test_parts_share_a_page_and_thin_areas_go_to_the_borough():
     assert p["borough"] == "Manhattan" and p["venues"] == 4 and len(p["ntas"]) == 2
     assert [d["deal_id"] for d in m["thin"]["Brooklyn"]] == ["db0"]
     m3 = _model(monkey_min=5)                               # below the bar: no neighbourhood page at all
-    assert m3["pages"] == {} and len(m3["thin"]["Manhattan"]) == 5
+    assert m3["pages"] == {} and len(m3["thin"]["Manhattan"]) == 6
 
 
 def test_floor_refuses_a_thin_store():
     con, served = _store()
     G.MIN_VENUES, G.FLOOR = 2, 1000
     try:
-        G.collect(con, NOW, _areas(), serving=served)
+        G.collect(con, NOW, _areas(), serving=served, menu_kind=NOT_A_MENU)
     except RuntimeError as ex:
         assert "floor" in str(ex)
     else:
@@ -165,7 +218,7 @@ def test_reads_no_request_or_demand_data():
     sql = []
     con.set_trace_callback(sql.append)
     G.MIN_VENUES, G.FLOOR = 2, 0
-    G.collect(con, NOW, _areas(), serving=served)
+    G.collect(con, NOW, _areas(), serving=served, menu_kind=NOT_A_MENU)
     text = " ".join(sql).lower()
     for t in ("requests", "demand", "seen", "outcome_log", "market"):
         assert not re.search(rf"\b{t}\b", text), t
@@ -181,20 +234,21 @@ def test_pages_are_written_linked_and_listed():
     for p in ("/nyc", "/nyc/manhattan", "/nyc/brooklyn", "/nyc/testville", "/quickstart"):
         assert f"<loc>{D.SITE}{p}</loc>" in sm, p
     llms = _read(out, "llms.txt")
-    assert "## NYC happy hours" in llms and f"{D.SITE}/nyc/testville" in llms
-    assert llms.index("## NYC happy hours") < llms.index("## Optional")
+    assert "## NYC food deals" in llms and f"{D.SITE}/nyc/testville" in llms
+    assert llms.index("## NYC food deals") < llms.index("## Optional")
     full = _read(out, "llms-full.txt")
     assert f"<!-- {D.SITE}/nyc -->" in full and f"<!-- {D.SITE}/nyc/manhattan -->" in full
     assert f"<!-- {D.SITE}/nyc/testville -->" not in full  # neighbourhood pages: listed in llms.txt, not copied
-    for name in ("index.html", "coverage.html"):
-        page = _read(out, name)
-        assert 'href="/nyc"' in page and 'href="/nyc/testville"' in page, name
+    assert 'href="/nyc/testville"' in _read(out, "coverage.html")
+    links = lambda t: set(re.findall(r'href="(/[^"]*)"', t))                          # noqa: E731
+    block, home, hub = links(G.links_html(_model())), links(_read(out, "index.html")), links(_read(out, "nyc.html"))
+    assert "/nyc" in home and not home & (block - {"/nyc"}) and block - {"/nyc"} <= hub     # the block is /nyc's own
 
 
 def test_area_page_content():
     m = _model()
     page = _read(_site(m), "nyc/testville.html")
-    assert "<h1>Happy hours and specials in Testville, Manhattan</h1>" in page
+    assert "<h1>Testville happy hours</h1>" in page
     assert '<link rel="canonical" href="https://dealsapi.dev/nyc/testville">' in page
     assert re.search(r'As of <time datetime="2026-12-15T06:05-05:00">Tuesday, December 15, 2026, 6:05 AM', page)
     for must in ("North Bar 1", "$7 drafts at North Bar 1", "Mon–Fri", "4 pm–7 pm", "2026-12-15",
@@ -214,12 +268,12 @@ def test_structured_data_is_valid_and_honest():
         scripts = re.findall(r"<script([^>]*)>(.*?)</script>", page, re.S)
         code = [a for a, _ in scripts if 'type="application/ld+json"' not in a]
         # the map page loads one module from this origin; every other page runs no script at all
-        assert code == ([' type="module" src="/assets/map.js"'] if name == "nyc.html" else []), (name, code)
+        assert code == ([' type="module" src="/assets/map.js" fetchpriority=low'] if name == "nyc.html" else []), (name, code)
         scripts = [(a, b) for a, b in scripts if 'type="application/ld+json"' in a]
         assert scripts, name
         docs = [json.loads(b) for _, b in scripts]
         types = {x["@type"] for x in docs}
-        assert {"CollectionPage", "BreadcrumbList", "FAQPage"} <= types, (name, types)
+        assert {"CollectionPage", "BreadcrumbList"} <= types and "FAQPage" not in types, (name, types)
         blob = json.dumps(docs)
         for bad in ("aggregateRating", "review", "Rating", "award", "sponsor"):
             assert bad not in blob, (name, bad)
@@ -236,28 +290,25 @@ def test_structured_data_is_valid_and_honest():
     assert "price" not in wings                             # no single price stated: none claimed
     crumbs = next(x for x in docs if x["@type"] == "BreadcrumbList")["itemListElement"]
     assert [c["item"] for c in crumbs] == [D.SITE + "/", D.SITE + "/nyc", D.SITE + "/nyc/manhattan", D.SITE + "/nyc/testville"]
-    faq = next(x for x in docs if x["@type"] == "FAQPage")
-    qs = [q["name"] for q in faq["mainEntity"]]
-    assert "What time is happy hour in Testville?" in qs and "Do I need to be 21?" in qs
     page = _read(out, "nyc/testville.html")
-    for q in faq["mainEntity"]:                              # the FAQ markup says what the page shows
-        assert D.e(q["acceptedAnswer"]["text"]) in page, q["name"]
+    assert "<h3>What time is happy hour in Testville?</h3>" in page
 
 
-def test_hub_lists_todays_happy_hours():
+def test_hub_lists_todays_food_deals():
     m = _model()
     page = _read(_site(m), "nyc.html")
-    assert '<h1 id=ptitle>NYC happy hours <span class=sub>Tuesday, December 15, 2026</span></h1>' in page
-    assert "Happy hours on today, Tuesday, by neighbourhood" in page
-    assert "$7 drafts at North Bar 1" in page               # Mon-Fri: on today
-    assert "Half-price wings" not in page                    # Sunday, and not a happy hour
+    assert '<h1 id=ptitle>NYC food deals <span class=sub>Tuesday, December 15, 2026</span></h1>' in page
+    assert "Deals on today, Tuesday, by neighborhood" in page
+    assert "$5 pierogi" in page                              # food, every day
+    assert "$7 drafts" in page and page.index("$5 pierogi</td>") < page.index("$7 drafts")      # happy hours too, after food
+    assert "Half-price wings" not in page                    # food, but on Sundays
     assert 'href="/nyc/testville"' in page and 'href="/nyc/brooklyn#elsewhere"' in page
 
 
 # ---- the map (/nyc) ---------------------------------------------------------------------------------------------
 
 DEAL_KEYS = {"t", "k", "d", "s", "e", "p", "pt", "h", "u", "ck", "c", "vf", "vt"}
-TOP_KEYS = {"v", "as_of", "tz", "boroughs", "areas", "venues", "counts", "note", "source"}
+TOP_KEYS = {"v", "as_of", "tz", "boroughs", "areas", "venues", "counts", "note", "source", "place"}
 
 
 def test_map_data_shape_and_only_venue_facts():
@@ -266,7 +317,7 @@ def test_map_data_shape_and_only_venue_facts():
     assert set(files) == {"nyc/deals.json", "nyc/areas.json", "nyc/landmarks.json"}
     d = json.loads(files["nyc/deals.json"])
     assert set(d) == TOP_KEYS and d["v"] == G.MAP_DATA_VERSION and d["as_of"] == "2026-12-15T06:05-05:00"
-    assert d["boroughs"] == list(G.BOROUGHS) and d["counts"] == {"deals": 6, "venues": 5}
+    assert d["boroughs"] == list(G.BOROUGHS) and d["counts"] == {"deals": 7, "venues": 5}
     names = [v[0] for v in d["venues"]]
     assert names == sorted(names, key=str.lower) and "North Bar Zero" not in names       # deduped, alphabetical
     for name, lat, lon, addr, area, deals in d["venues"]:
@@ -295,7 +346,7 @@ def test_map_data_holds_no_request_or_demand_data():
     sql = []
     con.set_trace_callback(sql.append)
     G.MIN_VENUES, G.FLOOR = 2, 0
-    m = G.collect(con, NOW, _areas(), serving=served)
+    m = G.collect(con, NOW, _areas(), serving=served, menu_kind=NOT_A_MENU)
     files = G.map_files(m)
     text = " ".join(sql).lower()
     for t in ("requests", "demand", "seen", "outcome_log", "market"):
@@ -354,20 +405,20 @@ def test_map_page_has_a_no_script_fallback():
     are hidden until /assets/map.js runs."""
     m = _model()
     page = _read(_site(m), "nyc.html")
-    assert '<body class="mapped">' in page and '<script type="module" src="/assets/map.js"></script>' in page
-    assert '<link rel="preload" href="/nyc/deals.json" as="fetch" crossorigin>' in page
-    assert "<input type=checkbox id=k-hh value=hh checked>" in page          # a happy-hour page opens on happy hours
+    assert '<body class="mapped cols">' in page and '<script type="module" src="/assets/map.js" fetchpriority=low></script>' in page
+    assert "deals.json" not in page and "maplibre" not in page                      # the script gets both, after the page is up
+    assert re.search(r"<input type=radio name=fd id=fd-b [^>]*checked>", page)          # Food and Drinks both start on
     assert "<input type=radio name=when id=w-now value=now checked>" in page
-    for el in ("map", "filters", "grab", "count", "list"):
+    for el in ("map", "tools", "filters", "count", "list"):
         assert re.search(rf'id={el}\b[^>]*\bhidden\b', page), el                # shown by the script only
-    fallback = page.split("<section class=fallback")[1]
-    for must in ('href="/nyc/manhattan"', 'href="/nyc/brooklyn"', 'href="/nyc/testville"', "$7 drafts at North Bar 1",
-                 'href="https://n1.example/happy-hour"', "<h2 id=faq>Questions</h2>", "21 or older"):
-        assert must in fallback, must
-    assert "hidden" not in fallback.split(">")[0]
-    head = page.split("<section class=fallback")[0]
-    assert "As of <time" in head and "drink responsibly" in head and 'href="/quickstart"' in head
-    assert "OpenFreeMap" in head and "openstreetmap.org/copyright" in head and "Wikidata" in head
+    shown = re.sub(r"<details class=tools.*?</details>", "", page, flags=re.S)      # the page less the map's own controls
+    for must in ('href="/nyc/manhattan"', 'href="/nyc/brooklyn"', 'href="/nyc/testville"', "$5 pierogi",
+                 'href="https://s0.example/happy-hour"', "<h2 id=faq>Questions</h2>", "21 or older"):
+        assert must in shown, must
+    hidden = re.findall(r"<(\w+)[^>]* hidden\b[^>]*>(.*?)</\1>", shown, re.S)
+    assert all(not text.strip() for _, text in hidden), hidden               # nothing with words in it is hidden
+    assert "As of <time" in shown and "drink responsibly" in shown and 'href="/quickstart"' in shown
+    assert "OpenFreeMap" in shown and "openstreetmap.org/copyright" in shown and "Wikidata" in shown
 
 
 def test_static_pages_link_into_the_map():
@@ -387,8 +438,8 @@ def test_map_script_keeps_the_position_in_the_browser():
     for bad in ("localStorage", "sessionStorage", "document.cookie", "sendBeacon", "XMLHttpRequest", "watchPosition"):
         assert bad not in js, bad
     fetches = re.findall(r'fetch\(([^)]*)\)', js)
-    assert sorted(fetches) == ['"/nyc/areas.json"', '"/nyc/deals.json"', '"/nyc/landmarks.json"', "STYLE_URL"], fetches
-    assert 'const STYLE_URL = "https://tiles.openfreemap.org/styles/dark"' in js
+    assert sorted(fetches) == ['BASE + "/areas.json"', 'BASE + "/landmarks.json"', "STYLE_URL", 'US || BASE + "/deals.json"'], fetches
+    assert 'const STYLE_URL = "https://tiles.openfreemap.org/styles/" + (DARK ? "dark" : "positron");' in js
     assert "prefers-reduced-motion" in js and "weakGPU" in js and "setThreeD(false)" in js
     assert "function rankKey" in js and "TIER_MI" in js                    # tiered order, not alphabetical
 
@@ -404,9 +455,9 @@ def _js_functions(js: str, names: list[str]) -> str:
     return "\n".join(out)
 
 
-def test_map_order_puts_happy_hours_on_now_first_and_last_call_below_them():
-    """Coordinator review 2026-12-15: no position -> happy hours on now (ending soonest; a stated, lower price first),
-    then those ending within 15 minutes ("last call"), then later today, then other specials on now, all-day last."""
+def test_map_order_goes_by_time_and_puts_last_call_below():
+    """No position -> on now (ending soonest; a stated, lower price first), then those ending within
+    15 minutes ("last call"), then later today, all-day last. Food or drink makes no difference: the switches do that."""
     import shutil
     import subprocess
     with open(os.path.join(REPO, "site", "assets", "map.js")) as f:
@@ -422,14 +473,14 @@ const S = { when: "now" };
 const now = { dow: 1, min: 16 * 60 + 50, date: "2026-12-15" };          // Tuesday 4:50 pm
 const D = [
   ["allday", { s: "", e: "", k: ["food"], p: 4 }, 3],
-  ["hh-ends-5", { s: "15:00", e: "17:00", k: ["hh", "drink"], p: 6 }, 3],   // 10 minutes left: last call
-  ["hh-ends-7-noprice", { s: "16:00", e: "19:00", k: ["hh"], p: null }, 3],
-  ["hh-ends-7-cheap", { s: "16:00", e: "19:00", k: ["hh"], p: 5 }, 3],
-  ["hh-ends-6", { s: "16:00", e: "18:00", k: ["hh"], p: 9 }, 3],
-  ["special-ends-6", { s: "12:00", e: "18:00", k: ["food"], p: 10 }, 3],
-  ["hh-later-9", { s: "21:00", e: "23:00", k: ["hh"], p: 5 }, 2],
-  ["hh-later-6", { s: "18:00", e: "20:00", k: ["hh"], p: 5 }, 2],
-  ["late-night", { s: "22:00", e: "01:00", k: ["hh"], p: 5 }, 2],
+  ["food-ends-5", { s: "15:00", e: "17:00", k: ["hh", "food"], p: 6 }, 3],   // 10 minutes left: last call
+  ["food-ends-7-noprice", { s: "16:00", e: "19:00", k: ["hh", "food"], p: null }, 3],
+  ["food-ends-7-cheap", { s: "16:00", e: "19:00", k: ["hh", "food"], p: 5 }, 3],
+  ["food-ends-6", { s: "16:00", e: "18:00", k: ["hh", "food"], p: 9 }, 3],
+  ["drinks-end-6", { s: "12:00", e: "18:00", k: ["hh", "drink"], p: 10 }, 3],
+  ["food-later-9", { s: "21:00", e: "23:00", k: ["hh", "food"], p: 5 }, 2],
+  ["food-later-6", { s: "18:00", e: "20:00", k: ["hh", "food"], p: 5 }, 2],
+  ["late-night", { s: "22:00", e: "01:00", k: ["hh", "food"], p: 5 }, 2],
 ];
 const order = D.map(([n, x, st]) => [n, rankKey(x, st, now)]).sort((a, b) => cmpKey(a[1], b[1])).map((x) => x[0]);
 console.log(JSON.stringify({ order, left: minsLeft({ s: "22:00", e: "01:00" }, { min: 23 * 60 + 50 }) }));
@@ -437,8 +488,8 @@ console.log(JSON.stringify({ order, left: minsLeft({ s: "22:00", e: "01:00" }, {
     r = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     got = json.loads(r.stdout)
-    assert got["order"] == ["hh-ends-6", "hh-ends-7-cheap", "hh-ends-7-noprice", "hh-ends-5", "hh-later-6",
-                            "hh-later-9", "late-night", "special-ends-6", "allday"], got["order"]
+    assert got["order"] == ["food-ends-6", "drinks-end-6", "food-ends-7-cheap", "food-ends-7-noprice", "food-ends-5",
+                            "food-later-6", "food-later-9", "late-night", "allday"], got["order"]
     assert got["left"] == 70                                    # 11:50 pm to 1 am, across midnight
 
 

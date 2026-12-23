@@ -118,11 +118,28 @@ def test_event_only():
     assert not ev("Free entry, Thu", "welcome drink")
 
 
-def test_food_ask():
-    ask = lambda q: F.food_ask(I.parse(q, NOON))  # noqa: E731
-    for q in ("lunch special", "food deals", "tacos", "cheap dinner", "free food"):
+def sv(title, *items):
+    return F.service_only({"title": title, "items": [{"name": n} for n in items]})
+
+
+def test_service_only():
+    """(2026-12-22) a healer above a cafe, a massage, a hotel rate: nothing to eat or drink, said by the row's items."""
+    for t, i in (("15% off sessions with Chad, Wed 8am-4pm", "session with chad"), ("15-minute massage for $20", "15-minute massage"),
+                 ("Free 1-hour session for two", "1-hour session for two"), ("Book early and save up to 20%", "best available room rates"),
+                 ("Free oracle reading with Sunday Reset session", "oracle reading"), ("Free gift wrapping", "gift wrapping")):
+        assert sv(t, i) and F.not_food({"title": t, "items": [{"name": i}]}), t
+    for t, *i in (("$4 Founders All Day session IPA", "session ipa"), ("$3 sessions on Mondays", "session"),
+                  ("Free parking and $5 burgers", "parking", "burger"), ("$5 burgers with free parking", "burger with free parking"),
+                  ("Students eat free with a $20 day pass", "meal with $20 day pass"), ("$20 off your visit",)):
+        assert not sv(t, *i), t
+    assert not ev("Two complimentary drink tickets, Thu", "two drink tickets")
+
+
+def test_activity_ask():
+    ask = lambda q: F.activity_ask(I.parse(q, NOON))  # noqa: E731
+    for q in ("free events tonight", "live music tonight", "wings and free pool", "bowling deals", "massage deals", "golf simulator", "mechanical bull"):
         assert ask(q), q
-    for q in ("free events tonight", "deals", "live music tonight", "wings and free pool", "drinks"):
+    for q in ("lunch special", "food deals", "tacos", "hot dogs", "red bull and vodka", "free food", "deals", "drinks", "happy hour"):
         assert not ask(q), q
 
 

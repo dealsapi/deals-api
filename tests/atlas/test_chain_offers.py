@@ -89,6 +89,35 @@ def test_recheck_confirms_on_page_and_ends_off_page():
     assert ch["verdict"] == "auto_applied" and "not_on_page" in ch["rule"]
 
 
+def test_an_offer_whose_only_page_is_gone_is_not_served():
+    """(2026-12-22) venue rows had the rule (doubt `dead_page`), the chain table did not: two offers read off a chain's
+    Thanksgiving page were served for weeks after it answered 404."""
+    from dealfinder.atlas import refresh as RF
+    con, gone, old = fresh_db(), "https://www.examplechain.test/thanksgiving", "2026-11-20T00:00:00+00:00"
+    brand_row(con, "a1", "$6 Meal Deal", 6.0, url=gone)
+    brand_row(con, "a2", "$5 Drinks", 5.0, url=gone)
+    C.migrate(con)
+    con.execute("UPDATE chain_offer SET checked_at=?", (old,))
+    ids = lambda: {d["deal_id"] for d in C.served(con, ["examplechain"])}  # noqa: E731
+    watch = lambda status, checks: con.execute(                             # noqa: E731
+        "INSERT OR REPLACE INTO page_watch (url, scope, owner, outcome, status, checks) VALUES (?,'brand','examplechain',?,?,?)",
+        (gone, "failed" if status != 200 else "unchanged_hash", status, checks))
+    assert ids() == {"a1", "a2"}
+    watch(404, RF.DEAD_READS - 1)
+    assert ids() == {"a1", "a2"}, "one or two 404s are not a dead page"
+    watch(0, 26)
+    assert ids() == {"a1", "a2"}, "a page our reader could not fetch is not a dead page"
+    watch(404, 26)
+    assert ids() == set()
+    con.execute("UPDATE chain_offer SET sources=? WHERE offer_id='a1'", (json.dumps(
+        [{"url": gone, "kind": "brand_site"}, {"url": URL, "kind": "brand_site"}]),))
+    con.execute("UPDATE chain_offer SET checked_at=? WHERE offer_id='a2'", (store.now_iso(),))
+    assert ids() == {"a1", "a2"}, "another own page, or a recent confirmation, keeps it"
+    con.execute("UPDATE chain_offer SET checked_at=? WHERE offer_id='a2'", (old,))
+    watch(200, 27)
+    assert ids() == {"a1", "a2"}, "the page answers again"
+
+
 def test_recheck_leaves_unread_offers_alone():
     con = fresh_db()
     brand_row(con, "a1", "$6 Meal Deal", 6.0)
@@ -1356,6 +1385,29 @@ def test_panel57_a_pin_carrying_another_branchs_store_page_is_a_ghost():
     assert set(g) == {"ghost"} and g["ghost"]["peer"] == "real" and g["ghost"]["m"] > 1500, g
 
 
+def test_a_foursquare_venue_with_only_the_chains_general_site_gets_no_chain_offers():
+    """(2026-12-22) Subway "1410 7th St, Oakland", known only from Foursquare with subway.com as its site, had closed: of
+    11 such places read against the chains' store lists 9 had. Its place stays; the chain's offers do not reach it. A store
+    page, another source holding the same place, another source alone, or another site than the chain's: as before."""
+    from dealfinder.atlas import brand_ask, search
+    con = fresh_db()
+    rows = [("fsq/old", "fsq", 0.0, "http://www.subway.com/"), ("fsq/page", "fsq", 0.01, "https://restaurants.subway.com/united-states/ca/oakland/1-a-st"),
+            ("fsq/both", "fsq", 0.02, "https://www.subway.com"), ("node/both", "osm", 0.0205, None),
+            ("overture/x", "overture", 0.03, "https://www.subway.com"), ("fsq/fb", "fsq", 0.04, "https://www.facebook.com/subwayoakland"),
+            ("fsq/town", "fsq", 0.045, "https://www.subway.com/oakland-ca"), ("fsq/sub", "fsq", 0.05, "http://oakland.subway.com"),
+            *((f"fsq/en{i}", "fsq", 0.052 + i / 1000, "https://www.subway.com/en-us") for i in range(3))]
+    for vid, src, d, site in rows:
+        con.execute("INSERT INTO venues (venue_id, name, norm_name, brand_key, lat, lon, cell, website, source) VALUES "
+                    "(?,?,?,?,?,?,?,?,?)", (vid, "Subway", "subway", "subway", 37.80 + d, -122.27, store.cell_of(37.80 + d, -122.27), site, src))
+    con.commit()
+    gone = {"fsq/old", "fsq/en0", "fsq/en1", "fsq/en2"}      # (one page for three places names none of them)
+    assert set(C.ghost_branches(con)) == gone, C.ghost_branches(con)
+    got = {v["venue_id"]: v["branch_of"] for v in search._nearby(37.82, -122.27, 5000)}
+    assert set(got) == {r[0] for r in rows}, "every place stays on the map"
+    assert {i for i, b in got.items() if b is None} == gone, got
+    assert brand_ask.nearest_branch(con, ["subway"], 37.80, -122.27, 500) is None, "nor is it named as the nearest branch"
+
+
 
 def test_unread_seed_lists_only_never_read_seed_chains_with_a_branch_in_an_onboarded_area():
     import importlib
@@ -1381,6 +1433,83 @@ def test_unread_seed_lists_only_never_read_seed_chains_with_a_branch_in_an_onboa
     assert got[0]["branches"] == 1 and got[0]["deals_page"] and "https://texasdebrazil.com/specials/" in got[0]["pages"]
     con.execute("INSERT INTO jobs (key, kind, status) VALUES ('brand:texas de brazil', 'upkeep', 'done')")
     assert real.unread_seed(con) == []
+
+
+def test_seed_chains_own_offer_pages_are_watched():
+    """(2026-12-22) The daily chain watch took the registry's 81 chains and those with an active row. A seed chain read
+    once on 11-20 (or never) fell out for good. Pages read by hand are watched; the probe's only with ATLAS_WATCH_SEED
+    (17 of 25 rows right on the 12-06 blind read)."""
+    import importlib
+    import dealfinder.atlas.chain_offers as real
+    from dealfinder.atlas import brand_policy, verify, watch
+    importlib.reload(real)
+    os.environ.pop("ATLAS_WATCH_SEED", None)
+    hand = {p["url"] for c in real.seed_chains().values() for p in c.get("pages") or []}
+    read = {u for us in real.seed_offer_pages().values() for u in us}
+    assert read and read <= hand, read - hand
+    os.environ["ATLAS_WATCH_SEED"] = "1"
+    try:
+        _seed_watch(real, brand_policy, verify, watch, read)
+    finally:
+        os.environ.pop("ATLAS_WATCH_SEED")
+
+
+def _seed_watch(real, brand_policy, verify, watch, read):
+    import re
+    pages = real.seed_offer_pages()
+    assert read < {u for us in pages.values() for u in us}
+    assert pages and not [k for k in pages if verify.brand_info(k)["known"]], "a registry chain has its own pages"
+    urls = [u for us in pages.values() for u in us]
+    assert "https://texasdebrazil.com/specials/" in urls
+    # an article about an offer, a sitemap, a home or rewards page is no offers page
+    assert not [u for u in urls if verify.RELEASE_URL.search(u) or u.endswith(".xml") or re.search(r"/20\d\d/", u)], urls
+    assert not any("celebrates-nurses" in u or "reward" in u for u in urls)
+    con = fresh_db()
+    got = {t["url"]: t for t in watch.chain_targets(con)}
+    assert set(urls) <= set(got) and got["https://texasdebrazil.com/specials/"]["owner"] == "texas de brazil"
+    assert {t["owner"] for t in watch.chain_targets(con, ["texas de brazil"])} == {"texas de brazil"}
+    # a chain whose last read was turned away is not asked again; one that refused the probe, or asked us to stop, has none
+    con.execute("INSERT INTO meta VALUES ('brandpages:texas de brazil', ?)",
+                (json.dumps({"pages": [{"url": "https://texasdebrazil.com/specials/", "outcome": "blocked:HTTP 403"}]}),))
+    assert not watch.chain_targets(con, ["texas de brazil"])
+    seed = real.seed_chains()
+    assert not [k for k in pages if (seed[verify.alias_key(k)].get("probe") or {}).get("refused")]
+    policy, brand_policy.policy = brand_policy.policy, lambda k: "stop" if k == "texas de brazil" else "ok"
+    try:
+        assert "texas de brazil" not in real.seed_offer_pages()
+    finally:
+        brand_policy.policy = policy
+
+
+def test_a_page_for_named_states_gives_its_rows_those_states():
+    """(2026-12-22) Razzoo's /tx-happy-hour/ is the Texas happy hour; it has places in other states. The seed page's
+    `regions` go to every row read from it that names none."""
+    import importlib
+    from datetime import datetime, timezone
+    import dealfinder.atlas.chain_offers as real
+    from dealfinder import llm
+    from dealfinder.atlas import discover as D
+    importlib.reload(real)
+    limited = [(c["brand_key"], p) for c in real.seed_chains().values() for p in c.get("pages") or [] if p.get("regions")]
+    assert limited and all(next(q for q in real.seed_pages(k)[1] if q["url"] == p["url"])["regions"] == p["regions"]
+                           for k, p in limited)
+    url = "https://chain.test/tx-happy-hour/"
+    row = {"title": "Happy hour: $10 wings, Mon-Fri 2-6pm", "summary": "$10 wings", "price": 10.0, "regions": None,
+           "evidence": [{"url": url, "quote": "$10 wings"}]}
+    snip = {"url": url, "kind": "brand_site", "page_kind": "happy_hour", "date": None, "text": "$10 wings", "channels": None,
+            "participating": False}
+    old = llm.extract
+    llm.extract = lambda *a, **k: {"deals": [json.loads(json.dumps(row))]}
+    try:
+        def read(**kw):
+            res = {"cost_usd": 0.0, "calls": 0}
+            return D._brand_extract([{**snip, **kw}], "Chain", datetime(2026, 12, 22, tzinfo=timezone.utc), "k", res)
+        assert [r["regions"] for r in read(regions=["TX"])] == [["TX"]]
+        assert [r["regions"] for r in read(regions=None)] == [None]
+        row["regions"] = ["OK"]
+        assert [r["regions"] for r in read(regions=["TX"])] == [["OK"]], "the offer's own words win"
+    finally:
+        llm.extract = old
 
 
 def test_every_chain_an_offer_is_stored_under_has_a_brands_row():

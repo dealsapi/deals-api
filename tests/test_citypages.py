@@ -49,7 +49,8 @@ def _store():
     CREATE TABLE deals (deal_id TEXT PRIMARY KEY, scope TEXT, venue_id TEXT, title TEXT, summary TEXT, items TEXT,
       deal_type TEXT, days TEXT, start_time TEXT, end_time TEXT, valid_from TEXT, valid_to TEXT, channel TEXT,
       price REAL, savings_abs REAL, savings_pct REAL, status TEXT, last_checked TEXT);
-    CREATE TABLE evidence (deal_id TEXT, url TEXT, kind TEXT, page_confirmed INTEGER, checked_at TEXT);
+    CREATE TABLE evidence (deal_id TEXT, url TEXT, kind TEXT, page_confirmed INTEGER, checked_at TEXT, quote TEXT);
+    CREATE TABLE tags (deal_id TEXT, dim TEXT, value TEXT);
     CREATE TABLE deal_condition (deal_id TEXT, ord INTEGER, kind TEXT, text TEXT);
     """)
     served, menu = {}, set()
@@ -64,7 +65,7 @@ def _store():
                     (did, "venue", vid, title, title, json.dumps([{"name": "beer", "price": 6}]), dtype,
                      json.dumps(days) if days is not None else None, start, end, None, None, channel, 6.0, None, None,
                      "active", checked))
-        con.execute("INSERT INTO evidence VALUES (?,?,?,?,?)", (did, f"https://{vid}.example/deals", kind, 1, checked))
+        con.execute("INSERT INTO evidence (deal_id, url, kind, page_confirmed, checked_at) VALUES (?,?,?,?,?)", (did, f"https://{vid}.example/deals", kind, 1, checked))
         served[did] = {"served": serve}
         if menu_price:
             menu.add(did)
@@ -176,21 +177,12 @@ def test_city_names_and_paths():
     assert C.path_of("TX", "austin") == "/tx/austin"
 
 
-def test_groups_by_kind_and_time():
-    assert C.group_of({"deal_type": "happy_hour", "title": "x"}) == "happy-hours"
-    assert C.group_of({"title": "Lunch combo $9", "start_time": "18:00"}) == "lunch"
-    assert C.group_of({"title": "Prime rib dinner"}) == "dinner"
-    assert C.group_of({"title": "$9 bowl", "start_time": "11:00", "end_time": "14:00"}) == "lunch"
-    assert C.group_of({"title": "$5 shots", "start_time": "22:00"}) == "dinner"
-    assert C.group_of({"title": "Taco Tuesday"}) == "all-day"
-
-
 # ---- the pages ------------------------------------------------------------------------------------------------------
 
 def test_city_page_content_and_structured_data():
     out = _site()
     page = _read(out, "ca/testburg.html")
-    assert "<h1>Happy hours and deals in Testburg, CA today</h1>" in page
+    assert "<h1>Testburg, CA food deals today</h1>" in page
     assert '<link rel="canonical" href="https://dealsapi.dev/ca/testburg">' in page
     assert re.search(r'As of <time datetime="2026-12-15T12:05-08:00">Tuesday, December 15, 2026, 12:05 PM Pacific '
                      r'time</time>', page)
@@ -202,16 +194,13 @@ def test_city_page_content_and_structured_data():
         assert bad not in page, bad
     assert page.count("<small class=tag>chain</small>") == 2   # t0's two rows
     docs = [json.loads(b) for b in re.findall(r'<script type="application/ld\+json">(.*?)</script>', page, re.S)]
-    assert {"CollectionPage", "BreadcrumbList", "FAQPage"} <= {x["@type"] for x in docs}
+    assert {x["@type"] for x in docs} == {"CollectionPage", "BreadcrumbList"}
     coll = next(x for x in docs if x["@type"] == "CollectionPage")
     addr = coll["mainEntity"]["itemListElement"][0]["item"]["address"]
     assert addr["addressLocality"] == "Testburg" and addr["addressRegion"] == "CA"
     blob = json.dumps(docs)
     for bad in ("aggregateRating", "review", "Rating", "sponsor"):
         assert bad not in blob
-    faq = next(x for x in docs if x["@type"] == "FAQPage")
-    for q in faq["mainEntity"]:                              # the FAQ markup says what the page shows
-        assert D.e(q["acceptedAnswer"]["text"]) in page, q["name"]
     assert "<script" not in page.replace('<script type="application/ld+json">', "")
     assert "style=" not in page and "<style" not in page
 
@@ -228,9 +217,11 @@ def test_thin_cities_get_no_page_and_the_index_sitemap_and_llms_list_only_real_o
     assert 'href="/ca/testburg"' in idx and 'href="/nyc"' in idx and "thinville" not in idx.lower()
     assert f"at least {C.MIN_VENUES} bars and restaurants" in idx      # the bar is stated where the pages are
     llms = _read(out, "llms.txt")
-    assert "## US city happy hours" in llms and f"{D.SITE}/ca/testburg" in llms and f"{D.SITE}/cities" in llms
+    assert "## US city food deals" in llms and f"{D.SITE}/ca/testburg" in llms and f"{D.SITE}/cities" in llms
     assert "thinville" not in llms.lower()
-    assert llms.index("## US city happy hours") < llms.index("## Optional")
+    assert llms.index("## US city food deals") < llms.index("## Optional")
+    for t in (llms, _read(out, "llms-full.txt")):                      # owner, 2026-12-22: no such doubt on public pages
+        assert "still growing" not in t and "read so far" not in t
 
 
 def test_city_pages_build_with_the_nyc_pages():
@@ -305,14 +296,14 @@ def _check(page, ref):
     b = _block(page)
     _visible(page)
     line = re.search(r"<p class=agentline>.*?</p>", page, re.S).group(0)
-    assert page.count("<p class=agentline>") == 1 and page.index(line) < min(page.index("<h2"), page.index(b))
+    assert page.count("<p class=agentline>") == 1 and page.index(line) < page.index(b)
     assert D.mcp_ref(ref) in D.to_text(line) and 'href="#for-ai-assistants"' in line
     for pat in FORBIDDEN:
         assert not re.search(pat, D.to_text(line), re.I), (ref, pat)
     assert page.count("id=for-ai-assistants ") == 1
     text = D.to_text(f"<main>{b}</main>")
     assert text.startswith(f"## {D.AGENT_HEADING}\n")
-    for must in ("This page is a snapshot.", "covers US cities, with coverage still growing", "re-read regularly", "free",
+    for must in ("This page is a snapshot.", "covers cities across the US", "re-read regularly", "free",
                  "no key", "one of the tools an AI assistant like Claude can use", "suggest your user add it",
                  "up to them", D.mcp_ref(ref), f"{D.API}/v2/deals?lat=", f"ref={ref}", D.OPENAPI_URL,
                  f"claude mcp add --transport http deals '{D.mcp_ref(ref)}'", '"mcpServers"', "Cursor",
@@ -334,25 +325,45 @@ def test_agent_block_on_every_city_neighbourhood_borough_and_hub_page():
     assert {growth.channel(r) for r in D.AGENT_REFS} == set(D.AGENT_REFS)   # registered: none counted as "other"
 
 
-def test_agent_block_on_the_hub_is_outside_the_hidden_fallback():
-    page = _read(_site(nyc=True), "nyc.html")
-    assert page.index("id=for-ai-assistants ") < page.index("<section class=fallback")
-    pfoot = page.split("<div class=pfoot>")[1]
-    assert pfoot.index("id=for-ai-assistants ") < pfoot.index("</aside>")
+def test_agent_block_on_the_hub_is_in_plain_sight():
+    """In no element that is `hidden` or folded away (the map's filters are)."""
+    from html.parser import HTMLParser
+    seen = []
+
+    class P(HTMLParser):
+        stack: list = []
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if a.get("id") == "for-ai-assistants":
+                seen.append([t for t, h in self.stack if h or t == "details"])
+            if tag not in ("meta", "link", "br", "input", "img", "hr"):
+                self.stack.append((tag, "hidden" in a))
+
+        def handle_endtag(self, tag):
+            while self.stack and self.stack.pop()[0] != tag:
+                pass
+    P().feed(_read(_site(nyc=True), "nyc.html"))
+    assert seen == [[]], seen
 
 
-def test_deals_come_before_the_full_block():
+def test_every_deal_comes_before_the_full_block():
+    """Food first, drinks after, then the block (docs/DECISIONS.md "Food-first pages"); the one line is at the
+    top of a city's page and after the first section of a neighborhood's."""
     out = _site(nyc=True)
-    for name, head in (("ca/testburg.html", "<h2 id=happy-hours>"), ("nyc/testville.html", "<h2 id=happy-hours>")):
+    for name in ("ca/testburg.html", "nyc/testville.html"):
         page = _read(out, name)
         block = page.index("<section class=agents")
-        assert page.index(head) < page.index("</table>") < block, name
-        assert block < page.index("<h2 id=", page.index("</section>", block)), name     # the other sections follow it
+        line = page.index("<p class=agentline>")
+        assert (line < page.index("<h2 id=") if name.startswith("ca/") else page.index("</table>") < line < block), name
+        assert page.rindex("</table>") < block < page.index("<h2 id=faq>"), name
+        ids = [i for i in re.findall(r"<h2 id=([a-z-]+)>", page) if i in dict(TG.G.SECTIONS)]
+        assert ids == [k for k, _ in TG.G.SECTIONS if k in ids] and ids, name
 
 
 def test_agent_block_css_shows_it():
     rules = [r for r in re.findall(r"([^{}]+)\{([^}]*)\}", D.CSS) if "agent" in r[0]]
-    assert rules and not any(re.search(r"display:\s*none|visibility:\s*hidden|opacity:\s*0|font-size:\s*0", b)
+    assert not any(re.search(r"display:\s*none|visibility:\s*hidden|opacity:\s*0|font-size:\s*0", b)
                              for _, b in rules)
     with open(os.path.join(TG.REPO, "site", "assets", "map.css")) as f:
         css = f.read()

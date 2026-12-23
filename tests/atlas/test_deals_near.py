@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_search as T  # noqa: E402  (its stubs and helpers; registers the temp DB before atlas is imported)
 
 from dealfinder import public as V  # noqa: E402
+from dealfinder.atlas import intent  # noqa: E402
 
 S = T.S
 HERE = (37.2000, -93.3000)           # an area of this file's own
@@ -52,6 +53,34 @@ for did in (ID_BURG, ID_THAI, ID_NOC, ID_MIN, ID_HH, ID_SOCIAL, ID_LATEPP, ID_LU
     T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
                   (did, T.store.now_iso(), T.store.now_iso()))
 T.con.commit()
+
+
+def test_filter_audience_is_the_group_ask():
+    here = (37.9000, -94.6000)
+    v = [T.venue(here, 100 * i, 50, f"Group Place {i}", amenity="restaurant", website=f"https://g{i}.example") for i in range(4)]
+    mil = {T.deal(v[0], "20% off for military members", gates=("military",), cats=("food",), start="11:00", end="22:00"),
+           T.deal(v[1], "10% off for veterans on Sundays", gates=("military",), cats=("food",), days=[6], start="11:00", end="22:00")}
+    teach = T.deal(v[2], "15% off for teachers", gates=("teacher",), cats=("food",), start="11:00", end="22:00")
+    T.deal(v[3], "$9 cheeseburger", cats=("food",), start="11:00", end="22:00")
+    for did in (*mil, teach):
+        g = "teacher" if did == teach else "military"
+        T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
+                      (did, T.store.now_iso(), T.store.now_iso()))
+        T.con.executemany("INSERT OR IGNORE INTO tags VALUES (?,?,?)", [(did, "audience", g), (did, "onto", "1")])
+    T.con.commit()
+    at = {"near": {"lat": here[0], "lon": here[1]}, "at": T.on_weekday(here, 1, 17)}
+    q, f = V.deals_near_v2(q="military discount", **at), V.deals_near_v2(filter={"audience": ["military"]}, **at)
+    assert set(ids(q)) == set(ids(f)) == mil, (ids(q), ids(f))
+    assert set(ids(V.deals_near_v2(filter={"audience": ["military", "teacher"]}, **at))) == mil | {teach}
+    assert all("military only" in d["when"]["text"] for d in q["deals"])
+    assert "app or rewards" not in q["say"] and "military" in q["say"].lower(), q["say"]
+    # what is logged about the asks above names no group
+    from dealfinder.atlas import search as S
+    S.flush_writes()
+    kept = " ".join(str(tuple(r)) for t in ("requests", "demand_cell", "seen") for r in T.con.execute(f"SELECT * FROM {t}")).lower()
+    assert "milit" not in kept and "teacher" not in kept, kept
+    msg = err(filter={"audience": ["plumbers"]}, **at)
+    assert "plumbers" in msg and "first_responder" in msg, msg
 
 
 def near(**kw):
@@ -130,8 +159,9 @@ def test_words_the_engine_reads_are_not_filler():
     assert r["trace"]["query"]["category"] == ["drinks"] and r["trace"]["query"]["style"] == ["offers_only"]
     assert ID_HH in ids(r) and ID_BURG not in ids(r) and ID_THAI not in ids(r), ids(r)
     # "tonight" is 19:00 on the place's clock; said from 17:00 (intent.MOMENT_NOW_WITHIN before it, 2026-12-14) up to
-    # 6 h after it means now, so no `at` is read
-    evening = int(V.deals_near(lat=HERE[0], lon=HERE[1], limit=1)["location"]["local_time"][11:13]) >= 17
+    # 6 h after it means now, so no `at` is read; so does "tonight" before the night ends (intent.NIGHT_ENDS_H)
+    hour = int(V.deals_near(lat=HERE[0], lon=HERE[1], limit=1)["location"]["local_time"][11:13])
+    evening = hour >= 17 or hour < intent.NIGHT_ENDS_H
     for q, cat in (("deals tonight", None), ("food deals tonight", ["food"])):
         for flt in (None, {"deal_kind": ["happy_hour"]}):
             r = V.deals_near_v2(near=NEAR, q=q, filter=flt)
@@ -258,6 +288,20 @@ def test_words_and_filter_together_and_paging():
     assert first["next"]["near"] == NEAR
 
 
+def test_alternatives_come_only_when_the_website_asks():
+    """(2026-12-22) the website draws the alternatives `say` names; an agent's answer does not change."""
+    ask = {"near": NEAR, "q": "sushi", "at": AT}
+    plain = V.deals_near_v2(**ask)
+    tok = V.WITH_ALTERNATIVES.set(True)
+    try:
+        web = V.deals_near_v2(**ask)
+    finally:
+        V.WITH_ALTERNATIVES.reset(tok)
+    assert "alternatives" not in plain and web["alternatives"][0]["alt"], web.get("alternatives")
+    same = lambda r: {k: v for k, v in r.items() if k not in ("alternatives", "trace")}  # noqa: E731
+    assert same(web) == same(plain)
+
+
 def test_radius_is_the_callers():
     r = near(radius_mi=0.5)
     assert r["trace"]["radius"]["asked_mi"] == 0.5 and r["trace"]["radius"]["used_m"] == 805
@@ -354,6 +398,33 @@ def test_mcp_tool_old_arguments_and_alias():
     assert not tl.is_error and "food read as filter" in json.loads(tl.content[0].text)["trace"]["read_as"]
     miss = asyncio.run(M.mcp.call_tool("deals_near", {}))
     assert miss.is_error and "Ask the user" in miss.content[0].text
+
+
+def test_an_ask_for_chains_is_not_a_venue_name():
+    """(2026-12-22, live in 85004) "chain deals" was answered "No venue called 'chain deals' is known near here", 0 rows."""
+    here = (41.3000, -101.7000)
+    ids = {}
+    for name, dx, kw in (("Maple Diner", 60, {}), ("Burger King", -60, {"brand": "burgerking"}), ("Ball & Chain", 120, {}), ("The Independent", 180, {})):
+        v = T.venue(here, dx, 0, name, amenity="restaurant", website=f"https://{name.split()[0].lower()}.example", **kw)
+        ids[name] = T.deal(v, f"$9 {name.split()[0].lower()} dinner plate", dayparts=("dinner",), cats=("food",), deal_type="price_point",
+                           start="11:00", end="23:00")
+    def ask(q):
+        r = V.deals_near_v2(near={"lat": here[0], "lon": here[1]}, at=T.on_weekday(here, 1, 18), radius_mi=1, q=q)
+        assert "No venue called" not in r["say"], (q, r["say"])
+        return {d["id"] for d in r.get("deals") or []}, r["trace"].get("query") or {}
+    for q in ("chain deals", "chain restaurant deals", "national chain deals", "big chains", "dinner at chain restaurants"):
+        got, query = ask(q)
+        assert query.get("chain") == "chain" and got == {ids["Burger King"]}, (q, got, query)
+        assert "local" not in V.deals_near_v2(near={"lat": here[0], "lon": here[1]}, at=T.on_weekday(here, 1, 18), q=q)["say"], q
+    for q in ("no chains", "independent restaurants", "dinner, not a chain", "deals not at chains"):
+        got, query = ask(q)
+        assert query.get("chain") == "local" and got == set(ids.values()) - {ids["Burger King"]}, (q, got, query)
+    for q in ("drive-thru deals", "local deals", "restaurant deals"):
+        assert len(ask(q)[0]) == 4, q
+    for q, name in (("Ball & Chain", "Ball & Chain"), ("ball and chain deals", "Ball & Chain"), ("the independent", "The Independent"),
+                    ("independent happy hour", "The Independent")):         # a place of that name is found by name
+        got, query = ask(q)
+        assert (ids[name] in got or query.get("venue")) and "chain" not in query, (q, got, query)
 
 
 if __name__ == "__main__":

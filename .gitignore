@@ -23,6 +23,7 @@ data/bot-site/
 data/bot-site.directory-headers.*
 # dealfinder/seo.py's state beside it: page hashes and lastmod days, the IndexNow key and queue
 data/bot-site.seo.json*
+data/bot-site.ten.json*
 # a Web Bot Auth private key must never be committed (the default lives outside the repo)
 *.pem
 # atlas/thirdparty.py's pace + request log (by default outside the repo, beside the rest file; wherever it is put)
@@ -38,3 +39,4 @@ tests/live_acceptance_holdout/
 deploy/hf/
 .swarm/
 data/bot-site.directory-headers.txt
+data/.morning.lock.want

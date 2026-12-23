@@ -102,6 +102,25 @@ def test_a_squeezed_row_gains_its_second_window_and_answers_change_only_there():
     assert R.daypart_match(new, ["happy_hour"], sat.date(), venue)
 
 
+def test_2026_12_22_a_window_the_words_call_all_day_is_not_given_the_other_days_hours():
+    """The answer said "Mon-Fri 3-6pm; Sun 3-6pm" for "Mon-Fri 3-6pm, Sun all day"."""
+    venue = {"name": "Bar", "amenity": "bar"}
+    for note in ("", " (not valid at the airport)"):
+        reset()
+        d = served(put(f"Happy hour $4 beers, Mon-Fri 3-6pm, Sun all day{note}", [0, 1, 2, 3, 4], "15:00", "18:00"))
+        d["windows"] = [d["windows"][0], {**d["windows"][0], "ord": 1, "days": [6], "start_time": None, "end_time": None,
+                                          "hours_basis": "all_day", "source_text": "page_set: $4 beers"}]
+        assert R.schedule_text(d) == "Mon-Fri 3-6pm; Sun all day", R.schedule_text(d)
+        assert R.time_status(d, venue, at(6, 20))["status"] != "other_day" and R.time_status(d, venue, at(5, 16))["status"] == "other_day"
+        same = {**d, "windows": [d["windows"][0], {**d["windows"][1], "days": d["windows"][0]["days"]}]}
+        assert "all day" not in R.schedule_text(same), "days with hours of their own keep them"
+        for ws in ([d["windows"][1]], [d["windows"][0], {**d["windows"][1], "source_text": "weekend off right, all day this"}]):
+            # its words call Sunday all day (rank._all_day_then); with an exception in them they are not read
+            assert ("Sun all day" in R.schedule_text({**d, "windows": ws})) == (not note), (note, R.schedule_text({**d, "windows": ws}))
+        d["title"] = d["summary"] = "Happy hour $4 beers, Mon-Fri 3-6pm and Sunday"
+        assert R.schedule_text(d) == "Mon-Fri 3-6pm; Sun all day", "the page read said it, whatever our words say"
+
+
 def test_siblings_and_unmatched_rows_get_nothing_added():
     reset()
     t = "Happy hour: $7 draft pints, $8 well drinks; weekdays 4-7pm, weekends noon-7pm"
@@ -295,6 +314,40 @@ def test_now_is_the_venues_local_clock_across_us_time_zones_and_dst():
     assert ask("2026-03-08T07:30") != "on_now", "3:30am EDT: 2am has passed on the wall clock"
     assert ask("2026-11-01T05:30") == "on_now" and ask("2026-11-01T06:30") == "on_now", "1:30am twice in the fall"
     assert ask("2026-11-01T07:30") != "on_now", "2:30am EST: over"
+
+
+def test_an_all_day_day_does_not_take_the_other_days_hours():
+    """"4-6pm, all day Monday", stored as a Monday row with no hours, took 4-6pm from its title at the write."""
+    reset()
+    hh = "Happy hour $5 drafts"
+    for title, summary, days, want in (
+            (f"{hh}, Tue-Fri 4-6pm, all day Monday", None, [0], (None, None, "all_day")),
+            (hh, "Happy hour every day 5-6pm, and all day Sunday.", [6], (None, None, "all_day")),
+            (hh, "Monday-Friday 3pm-7pm and all day Saturday and Sunday.", [5, 6], (None, None, "all_day")),
+            (f"{hh}, all day Tuesday, 11am-9pm", None, [1], ("11:00", "21:00", "stated")),
+            (f"{hh}, all day Monday, Tue-Fri 4-6pm", None, [1, 2, 3, 4], ("16:00", "18:00", "stated")),
+            (hh, "Happy hour Monday 4-6pm.", [0], ("16:00", "18:00", "stated"))):
+        did = put(title, days, vid="node/ad", summary=summary)
+        w = W.load(store.connect(), [did])[did][0]
+        assert (w["start_time"], w["end_time"], w["hours_basis"]) == want, (title, summary, dict(w))
+        full = R.with_text_schedule(row(did))
+        assert (full["start_time"], full["end_time"]) == want[:2], (title, summary)
+
+
+def test_the_all_day_repair_derives_again_and_undoes():
+    from dealfinder.atlas import window_fixes as F
+    reset()
+    con = store.connect()
+    did = put("Happy hour $5 drafts, Tue-Fri 4-6pm, all day Monday", [0], vid="node/ad")
+    put("Happy hour $5 drafts, Tue-Fri 4-6pm, all day Monday", [1, 2, 3, 4], "16:00", "18:00", vid="node/ad")
+    con.execute("UPDATE time_window SET start_time='16:00', end_time='18:00', hours_basis='stated', source='text' WHERE deal_id=?", (did,))
+    con.commit()
+    before, log = table(), str(TMP / "allday.jsonl")
+    assert [d["deal_id"] for d in F.run(con, "all-day", "dry-run")["decisions"]] == [did]
+    F.run(con, "all-day", "apply", log=log)
+    assert [r[3:6] for r in table() if r[0] == did][0][:2] != ("16:00", "18:00")
+    assert W.load(con, [did])[did][0]["hours_basis"] == "all_day" and F.run(con, "all-day", "dry-run")["fill"] == 0
+    assert F.run(con, "all-day", "undo", log=log)["undone"] == 1 and table() == before
 
 
 def test_unknown_rows_are_hedged_not_hidden_and_words_complete_the_row():

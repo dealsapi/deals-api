@@ -211,6 +211,12 @@ def home_url(site: str, website: str | None, cited: str) -> str:
 def enrol(con, dry_run: bool = False) -> dict:
     """Enrol the home page of every tier site with no home or contact page saved, enrolled or watched. Writes; the
     caller commits. Returns counts."""
+    from . import tiers, verify
+    if not dry_run:                      # rows stored before their platform was in SHARED_HOSTS: one site per tenant
+        q = ",".join("?" * len(verify.SHARED_HOSTS))
+        con.executemany("UPDATE site_page SET site=? WHERE url=?", [(tiers.site_key(u), u) for (u,) in con.execute(
+            f"SELECT url FROM site_page WHERE site IN ({q})", verify.SHARED_HOSTS).fetchall()])
+        con.execute(f"DELETE FROM venue_site_identity WHERE site IN ({q})", verify.SHARED_HOSTS)
     ts = tier_sites(con)
     have = {r[0] for r in con.execute("SELECT DISTINCT site FROM site_page WHERE role IN ('home','contact')")}
     watched = _watched(con)

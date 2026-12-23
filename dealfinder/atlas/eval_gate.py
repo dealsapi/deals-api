@@ -76,7 +76,6 @@ LABELS = {
 COVER = ("yes", "partly", "no")
 # v1 (judging/morning-2026-11-29/QUESTIONS.md) spellings read by --legacy-v1
 V1_LABEL = {"wrong_to_hold_real_offer_not_covered": "wrong_to_hold"}
-GROUP_NAME = {"S": "served rows", "C": "changed rows", "H": "newly held rows", "T": "retirements", "R": "recall pages"}
 DEFAULTS = dict(s_per_city=50, c_per_kind=25, c_held=25, t_quota="pageset_second_absence:70,parser:50,past_end:15,"
                 "duplicate:15,other:10", r_per_city=20, readers=12, seed=None, sibling_max=8, sibling_days=7,
                 allow_late_copy=False)

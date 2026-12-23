@@ -357,9 +357,9 @@ class _NetLookup:
             async def one(h):
                 async with sem:
                     return h, await lf._net_key(h)
-            return await asyncio.gather(*(one(h) for h in hosts))
+            return dict(await asyncio.gather(*(one(h) for h in hosts)))
         try:
-            self.keys.update(lf.run(go()))
+            self.keys.update({h: None if k == lf.UNKNOWN_NET else k for h, k in lf.run(go()).items()})
         except Exception:  # noqa: BLE001 - no lookup: planned without networks
             self.keys.update({h: None for h in hosts})
         # (review) a failed lookup is cached as None for NET_KEY_TTL_S, and watch.fetch gives a None network no
@@ -1133,7 +1133,7 @@ def _sweep(con, escalate: list[tuple[dict, dict]], res: dict, deadline: float, m
     has no room left in this run's per-/24 count (the refresh's and this run's together) waits for a later run, and
     the screen's requests are added to that count per network as livefetch counted them."""
     from .. import livefetch as lf
-    from . import discover, jobs, screen
+    from . import discover, jobs, layers, screen
     from .screen import _area_key
     nets = nets or _NetCount(NET_CAP, own_caps=NET_CAPS)
     groups: dict[tuple, list] = {}
@@ -1281,12 +1281,19 @@ def _sweep(con, escalate: list[tuple[dict, dict]], res: dict, deadline: float, m
                                 "z.field='site_check' AND z.release=venues.website ORDER BY z.at DESC LIMIT 1) "
                                 "FROM venues WHERE venue_id=?", (p["owner"],)).fetchone()
                 reason = screen._VERDICT_REASON.get((v[0] if v else None) or "")
-                if not reason and v and v[0] == "fail:busy" and screen.check_throttled(con, p["owner"]):
-                    # (2026-12-06, "A throttle is not a refusal"; review) the website check was throttled (429,
-                    # robots.txt 429, 503 Retry-After): no verdict, no failure counted (a timeout still counts)
+                if not reason and v and v[0] == "fail:busy":
+                    # (2026-12-06, "A throttle is not a refusal") the website check was throttled or slow: no verdict, no
+                    # failure counted, as in the screen
                     res["escalated"] -= 1
                     _note(con, p["url"], p["owner"], now, "deferred:throttled")
                     res["deferred"]["throttled"] = res["deferred"].get("throttled", 0) + 1
+                    continue
+                if not reason and p["owner"] in layers.OWN_WAITS:
+                    # (2026-12-22) its website check was never sent (our own queue, or our name lookup failed)
+                    layers.OWN_WAITS.discard(p["owner"])
+                    res["escalated"] -= 1
+                    _note(con, p["url"], p["owner"], now, "deferred:own_wait")
+                    res["deferred"]["own_wait"] = res["deferred"].get("own_wait", 0) + 1
                     continue
                 if reason:
                     _out(con, prev, reason, now, p["city"])
@@ -1312,10 +1319,17 @@ def _sweep(con, escalate: list[tuple[dict, dict]], res: dict, deadline: float, m
                 _note(con, p["url"], p["owner"], now, "deferred:throttled")
                 res["deferred"]["throttled"] = res["deferred"].get("throttled", 0) + 1
                 continue
-            if reason is None or (reason == "dead" and int((a.get("rs") or {}).get("fails") or 0) + 1 < MAX_FAILS):
+            if reason is None and s.get("own_wait"):
+                # (2026-12-22) our own queue, or our name lookup, kept the site from being asked: nothing counted
+                res["escalated"] -= 1
+                _note(con, p["url"], p["owner"], now, "deferred:own_wait")
+                res["deferred"]["own_wait"] = res["deferred"].get("own_wait", 0) + 1
+                continue
+            if reason is None or (reason in ("dead", "unreached") and
+                                  int((a.get("rs") or {}).get("fails") or 0) + 1 < MAX_FAILS):
                 # (a dead domain is a verdict only on the second failed read in a row: one night's name-lookup trouble
                 # must not drop a site from the pool)
-                _failed(con, p, prev, res, now, s, dead=reason == "dead")
+                _failed(con, p, prev, res, now, s, why=reason)
                 continue
             same = discover._site_key(s["url"]) == discover._site_key(p["url"])
             if same:
@@ -1601,9 +1615,13 @@ def reread(con=None, sites: int = 0, days: float = 30.0, max_requests: int | Non
                  "skipped_resting": 0, "deferred": {}, "failures": 0, "requests": 0, "calls": 0, "cost_usd": 0.0,
                  "n_stored": 0, "deal_ids": [], "stopped": None, "by_city": {}}
     skip = skip or (_dry_skip if dry_run else watch.rest_skip(con))
+    if urls is not None:                # (2026-12-22) a named list keeps its own order: it may be ranked
+        from .discover import _site_key
+        at = {_site_key(u): i for i, u in reversed(list(enumerate(urls)))}
+        cands.sort(key=lambda c: at[_site_key(c["url"])])
     picked, hosts = [], {}
     for c in cands:
-        if len(picked) >= (sites if urls is None else len(cands)):
+        if len(picked) >= (sites if urls is None or sites else len(cands)):
             break
         if skip(c["url"]):
             res["skipped_resting"] += 1
@@ -1642,16 +1660,17 @@ def reread(con=None, sites: int = 0, days: float = 30.0, max_requests: int | Non
     return res
 
 
-def _failed(con, p: dict, prev: dict, res: dict, now: str, s: dict | None = None, dead: bool = False) -> None:
+def _failed(con, p: dict, prev: dict, res: dict, now: str, s: dict | None = None,
+            why: str | None = None) -> None:
     """A read that failed for no verdict (time ran out, a timeout, a 5xx, no such domain): counted; the MAX_FAILS-th in
-    a row records the site `failed` (out of the pool, as onboarding's second failure), or `dead` when this read found
-    no such domain."""
+    a row records the site `failed` (out of the pool, as onboarding's second failure), or `why` when this read says
+    (dead, unreached: no such domain or no connection)."""
     from . import screen
     r = con.execute("SELECT fails FROM rescreen_site WHERE url=?", (p["url"],)).fetchone()
     fails = int((r[0] if r else 0) or 0) + 1
     res["failures"] += 1
     if fails >= MAX_FAILS:
-        why = "dead" if dead else "failed"
+        why = why or "failed"
         if s is not None:
             screen._write(con, p["city"] or "", {**s, "url": p["url"]}, why, {}, now)
         else:

@@ -192,23 +192,34 @@ def test_export_suppresses_small_cells():
 
 
 def test_cli_market_export():
-    d = bank()
-    mon = datetime(2026, 12, 21, 9, tzinfo=timezone.utc)
-    _fill(d, 11, *NYC, {"categories": ["drinks"]}, mon)
-    _fill(d, 4, *NYC, None, mon)
+    """No row from before the effective date leaves the bank, whichever policy version is named (/privacy)."""
+    cut = M.datetime.fromisoformat(policy.POLICY_EFFECTIVE).replace(tzinfo=timezone.utc)
+    before, after = cut - timedelta(days=3), cut + timedelta(days=4)
+    d = bank(version="2026-12-15")
+    _fill(d, 30, *NYC, {"categories": ["food"]}, before)       # an earlier policy
+    M.POLICY_VERSION = policy.POLICY_VERSION
+    _fill(d, 20, *NYC, {"categories": ["food"]}, before)       # the version in force, but too early
+    _fill(d, 11, *NYC, {"categories": ["drinks"]}, after)
+    _fill(d, 4, *NYC, None, after)
     out = TMP / "export.csv"
-    env = {**os.environ}
-    p = subprocess.run([sys.executable, "-m", "dealfinder.atlas.jobs", "market-export", "--bank", str(d), "--out",
-                        str(out)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
-    assert p.returncode == 0, p.stderr[-2000:]
-    summary = json.loads(p.stdout.strip().splitlines()[-1])
-    assert summary == {"k": 10, "cells": 1, "suppressed_cells": 1, "suppressed_asks": 4, "out": str(out)}, summary
-    rows = list(csv.DictReader(out.open()))
-    assert [(r["kind"], r["asks"], r["hour_of_week_utc"]) for r in rows] == [("drinks", "11", "9")], rows
-    p = subprocess.run([sys.executable, "-m", "dealfinder.atlas.jobs", "market-export", "--bank", str(d), "--k", "4",
-                        "--format", "json"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
-    assert p.returncode == 0, p.stderr[-2000:]
-    assert len(json.loads(p.stdout)["cells"]) == 2
+
+    def run(*a):
+        p = subprocess.run([sys.executable, "-m", "dealfinder.atlas.jobs", "market-export", "--bank", str(d), *a], cwd=ROOT,
+                           env={**os.environ}, capture_output=True, text=True, timeout=120)
+        assert p.returncode == 0, p.stderr[-2000:]
+        return p.stdout
+    summary = json.loads(run("--out", str(out)).strip().splitlines()[-1])
+    assert summary == {"k": 10, "cells": 1, "suppressed_cells": 1, "suppressed_asks": 4, "refused_before_effective": 20,
+                       "out": str(out)}, summary
+    assert [(r["kind"], r["asks"]) for r in csv.DictReader(out.open())] == [("drinks", "11")]
+    assert len(json.loads(run("--k", "4", "--format", "json"))["cells"]) == 2
+    assert json.loads(run("--k", "1", "--format", "json", "--policy-version", "2026-12-15"))["cells"] == []
+    M.POLICY_EFFECTIVE = ""
+    try:
+        M.export(str(d))
+        raise AssertionError("exported with no effective date")
+    except ValueError:
+        pass
 
 
 def test_an_ask_is_banked_through_search():
@@ -306,7 +317,7 @@ def test_check_script_sends_the_header():
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            seen.append(self.headers.get("X-Dealsapi-Internal"))
+            seen.append((self.path.split("?")[0], self.headers.get("X-Dealsapi-Internal")))
             self.send_response(200)
             self.end_headers()
 
@@ -314,14 +325,101 @@ def test_check_script_sends_the_header():
             pass
 
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.handle_request, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     env = {**os.environ, "ATLAS_CHECK_URL": f"http://127.0.0.1:{srv.server_port}/v2/deals?lat=1&lon=1",
            "ATLAS_INTERNAL_KEYCHAIN_SERVICE": "dealsapi-test-no-such-item"}
     p = subprocess.run(["zsh", str(ROOT / "ops/atlas-public-check.sh")], env=env, capture_output=True, text=True,
                        timeout=30)
+    srv.shutdown()
     srv.server_close()
     assert p.returncode == 0 and p.stdout.strip() == "200", (p.returncode, p.stdout, p.stderr)
-    assert seen == ["1"], seen
+    assert seen == [("/robots.txt", None), ("/v2/deals", "1")], seen
+
+
+def test_every_link_for_assistants_is_tagged_and_next_keeps_the_tag():
+    """(2026-12-22, /privacy) the API's llms.txt and "For AI assistants" blocks: each search link carries an assistant tag. The
+    next page of a tagged ask is tagged too, so it stays out of the bank; without a tag, `next` is as before."""
+    import re
+    from starlette.testclient import TestClient
+    from dealfinder import devsite, growth, web
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from dealfinder import serve
+    growth.channel_tags()
+    link = re.compile(r"https?://[^\s<>\"'`)]+/(?:v2/deals\?|mcp\b)[^\s<>\"'`)]*")
+
+    def tagged(text, least):
+        found = [u.replace("&amp;", "&") for u in link.findall(text)]
+        assert len(found) >= least, found
+        for u in found:
+            assert growth.carried_ref(u.partition("?")[2].rstrip(".,;")) in growth._CH["assistants"], u
+    app = Starlette(routes=[Route("/llms.txt", web.llms_txt), Route("/", web.page_home), Route("/v2/deals", web.api_v2_deals)])
+    c = TestClient(serve.Harden(app, public=True))
+    old, web._areas = web._areas, lambda *a: [{"label": "Testville", "n": 3, "lat": 40.7, "lon": -73.9}]
+    try:
+        tagged(c.get("/llms.txt").text, 3)
+        tagged(c.get("/").text.split("<h2>For AI assistants</h2>")[1], 4)
+    finally:
+        web._areas = old
+    tagged(devsite.agent_block("site-city", 40.7, -73.9), 2)
+    tagged(devsite.llms_txt("2026-12-22"), 2)
+    nxt = {"lat": 40.7, "lon": -73.9, "limit": 10, "exclude": ["a1", "b2"]}
+    plain = web._next_url(dict(nxt), q="tacos")
+    assert "ref=" not in plain and web._next_url(dict(nxt), q="tacos", ref="llms-txt") == plain + "&ref=llms-txt"
+    # end to end: page one and its `next`, tagged and not
+    real = web.V.deals_near
+    seen = []
+
+    def fake(**kw):
+        seen.append(M.VIA_MCP.get())
+        return {"say": "x", "deals": [], "next": dict(nxt)}
+    web.V.deals_near = fake
+    try:
+        for ref, marked in (("&ref=llms-txt", True), ("&src=site-city", True), ("", False), ("&ref=reddit", False)):
+            seen.clear()
+            r = c.get("/v2/deals?lat=40.7&lon=-73.9&q=tacos" + ref).json()
+            assert c.get("/v2/deals?" + r["next"].partition("?")[2]).status_code == 200
+            assert seen == [marked, marked], (ref, seen, r["next"])
+    finally:
+        web.V.deals_near = real
+
+
+def test_an_assistant_on_the_http_api_is_not_banked():
+    """(2026-12-22, /privacy) a request whose user agent names an AI assistant is marked by serve.Harden like an MCP
+    call; a browser or a script is not, and the mark does not outlive the request."""
+    import asyncio
+    from dealfinder import growth, serve
+    assert growth.ASSISTANTS <= {f for f, _rx in growth._UA_FAMILIES}
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(M.VIA_MCP.get())
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def one(ua, query=b""):
+        async def send(_msg):
+            pass
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await serve.Harden(app, public=True)({"type": "http", "path": "/v2/deals", "method": "GET", "query_string": query,
+                                              "headers": [(b"user-agent", ua)], "client": ("203.0.113.5", 1)}, receive, send)
+        return M.VIA_MCP.get()
+    for ua, marked in ((b"Claude-User/1.0", True), (b"Mozilla/5.0 (compatible; ChatGPT-User/1.0)", True),
+                       (b"Mozilla/5.0 (compatible; MistralAI-User/1.0)", True), (b"DuckAssistBot/1.2", True),
+                       (b"meta-externalfetcher/1.1", True), (b"meta-webindexer/1.1", True), (b"codex_cli_rs/0.9", True),
+                       (b"Mozilla/5.0 (Macintosh)", False), (b"curl/8.7", False), (b"DuckDuckBot/1.1", False)):
+        assert asyncio.run(one(ua)) is False and seen[-1] is marked, ua
+    from dealfinder import devsite
+    growth.channel_tags()
+    assert set(devsite.AGENT_REFS) <= growth._CH["assistants"], "every link in a For AI assistants block is marked"
+    people = {"site", "github", "devto", "bluesky", "hn", "reddit", "x", "producthunt", "outreach"}
+    assert growth.channel_tags() - growth._CH["assistants"] == people, "a new tag is an assistant's until it is marked for people"
+    for q, marked in ((b"ref=llms-txt", True), (b"lat=1&ref=site-city", True), (b"src=GLAMA", True), (b"ref=reddit", False),
+                      (b"ref=site", False), (b"q=llms-txt", False),
+                      (b"ref=llms-txt&ref=reddit", True), (b"ref=no-such-tag", False)):
+        assert asyncio.run(one(b"curl/8.7", q)) is False and seen[-1] is marked, q
 
 
 if __name__ == "__main__":

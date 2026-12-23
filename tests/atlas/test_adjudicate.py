@@ -85,7 +85,7 @@ def ask_a(verdict="pass"):
     def ask(prompt, schema, model):
         ok = verdict == "pass"
         return ({"stated": ok, "class": "deal" if ok else "menu_price", "prices_right": True, "days_right": True,
-                 "hours_right": True, "missing_condition": None, "note": "ok"}, {})
+                 "hours_right": True, "missing_condition": None, "foreign_condition": None, "current": True, "real": True, "note": "ok"}, {})
     return ask
 
 
@@ -145,6 +145,15 @@ def test_reader_b_is_another_framing_than_the_checker():
     from dealfinder.atlas import unit_check
     assert A.PROMPT_B != unit_check.PROMPT and "Today is" in A.PROMPT_B
     assert A.MEASURE_PROMPT not in (A.PROMPT_B, unit_check.PROMPT)
+
+
+def test_2026_12_22_reader_b_rejects_a_left_out_limit_only_when_it_is_for_a_group():
+    """5 of 10 good rows stayed held because reader B called "dine-in only" or "no holidays" left out a wrong term."""
+    from dealfinder.atlas import unit_check
+    assert A.LEFT_OUT in A.PROMPT_B
+    # reader A only reports it: row_check._groups then adds the group to the row, or fails the row
+    assert "A limit left out is not wrong: report it in 6." in unit_check.PROMPT
+    assert "leaving out a limit" not in A.PROMPT_B and 'a missing "dine-in only"' not in A.PROMPT_B
 
 
 def test_reader_b_is_not_asked_when_a_fails_and_the_row_stays_held():

@@ -9,6 +9,7 @@ Each test runs on its own temporary atlas DB; data/atlas.db is never touched.
 import _nomodel  # noqa: F401  (review of #81) first: no test reaches a model (tests/atlas/_nomodel.py)
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -1124,6 +1125,7 @@ def test_jobs_refresh_backs_up_and_expires_past_end_first():
     bdir = store.DB.parent / "backups"
     bdir.mkdir(exist_ok=True)
     (bdir / "atlas-2000-01-01.db").write_text("old")
+    os.utime(bdir / "atlas-2000-01-01.db", (0, 0))
     seen = []
     real = refresh.run
 
@@ -1182,10 +1184,7 @@ def test_jobs_refresh_backs_up_and_expires_past_end_first():
         st_mod.connect = real_c
     assert not list(bdir.glob("*.part")), list(bdir.glob("*"))
     assert sqlite3.connect(dest).execute("SELECT status FROM deals WHERE deal_id='past'").fetchone()[0] == "active"
-    # only the dated daily copies rotate: an operator's named copy is never deleted
-    (bdir / "atlas-pre-tiers-2000-01-01.db").write_text("named")
     jobs.backup_db()
-    assert (bdir / "atlas-pre-tiers-2000-01-01.db").exists()
     # (2026-12-06, board #241) the first copy of a UTC day is never replaced: a later job's backup that day gets a
     # time suffix (before, brand-site's backup overwrote the morning's pre-refresh copy the daily gate reads)
     first = bdir / f"atlas-{today}.db"
@@ -1205,36 +1204,58 @@ def test_jobs_refresh_backs_up_and_expires_past_end_first():
     assert title(first) == "future" and title(dest) == "future", (title(first), title(dest))
     assert all(os.path.basename(x).startswith(f"atlas-{today}T2350") for x in later), later
     assert title(later[-1]) == "changed after the first copy"
-    kept = sorted(f.name for f in bdir.glob(f"atlas-{today}T*.db"))
-    assert kept == [os.path.basename(x) for x in later[-jobs.BACKUP_LATER_KEEP:]], kept     # the newest later copies only
+    assert all(os.path.exists(x) for x in later), "copies of today are never rotated"
     assert os.path.basename(again).startswith(f"atlas-pre-refresh-{today}T") and os.path.exists(again), again
-    # (review of #137) the two new names rotate only from the day they became the job's: an operator's
-    # atlas-pre-refresh-<date>.db or atlas-<date>T<time>Z.db from before is never deleted; a name that is no date
-    # ("atlas-2026-02-30.db") is skipped, not an error
-    for name in ("atlas-2000-01-01T101010Z.db", "atlas-pre-refresh-2000-01-01.db", "atlas-2026-02-30.db",
-                 "atlas-pre-refresh-2026-02-30.db"):
-        (bdir / name).write_text("an operator's copy")
-    jobs.backup_db()
-    assert all((bdir / n).exists() for n in ("atlas-2000-01-01T101010Z.db", "atlas-pre-refresh-2000-01-01.db",
-                                              "atlas-2026-02-30.db", "atlas-pre-refresh-2026-02-30.db"))
-    real_since = jobs.BACKUP_NEW_NAMES_SINCE
-    jobs.BACKUP_NEW_NAMES_SINCE = "1999-01-01"            # as on a day long after the change shipped
-    two_ago = (datetime.now(timezone.utc).date() - timedelta(days=2)).isoformat()
-    (bdir / f"atlas-{two_ago}T101010Z.db").write_text("a later copy two days old")
-    (bdir / f"atlas-{two_ago}.db").write_text("that day's first copy")
-    try:
-        jobs.backup_db()
-    finally:
-        jobs.BACKUP_NEW_NAMES_SINCE = real_since
-    assert not (bdir / "atlas-2000-01-01T101010Z.db").exists() and not (bdir / "atlas-pre-refresh-2000-01-01.db").exists()
-    assert not (bdir / f"atlas-{two_ago}T101010Z.db").exists()          # later copies: today and BACKUP_LATER_DAYS back
-    assert (bdir / f"atlas-{two_ago}.db").exists() and (bdir / "atlas-2026-02-30.db").exists()
     try:
         jobs.backup_db(tag="../x")
         raise AssertionError("an unknown tag was accepted")
     except ValueError:
         pass
 
+
+def test_every_backup_copy_rotates():
+    """(2026-12-22) Every atlas-*.db copy with its -shm and -wal: the 3 newest daily (pre-refresh) ones and the 2 newest
+    others stay, nothing past 7 days but the newest daily; never an open file or one younger than a day."""
+    from dealfinder.atlas import jobs
+    con = fresh_db()
+    con.commit()
+    bdir = store.DB.parent / "backups"
+
+    def put(*files):
+        shutil.rmtree(bdir, ignore_errors=True)
+        bdir.mkdir()
+        for name, days in files:
+            (bdir / name).write_text("x")
+            os.utime(bdir / name, (time.time() - days * 86400,) * 2)
+
+    def gone():
+        return sorted(f.name for f in jobs.old_backups(bdir))
+    day = "atlas-pre-refresh-2026-12-%02d.db"
+    put((day % 1, 2), (day % 2, 3), (day % 3, 4), (day % 4, 5), (day % 4 + "-wal", 5),           # daily: 3 stay
+        ("atlas-2026-12-05.db", 2), ("atlas-pre-tiers-2026-12-04.db", 3), ("atlas-2026-12-03T101010Z.db", 4),
+        ("atlas-2026-02-30.db", 9), ("atlas-s8.db-shm", 9), ("rests-pre-x.json", 99), ("atlas-x.db.part", 99))
+    want = ["atlas-2026-02-30.db", "atlas-2026-12-03T101010Z.db", day % 4, day % 4 + "-wal", "atlas-s8.db-shm"]
+    assert gone() == want, gone()
+    with open(bdir / (day % 4 + "-wal")):                                       # one of its files is open: all stay
+        assert day % 4 not in gone() and day % 4 + "-wal" not in gone() and "atlas-2026-02-30.db" in gone()
+    assert len(list(bdir.iterdir())) == 12, "a listing deletes nothing"
+    (bdir / (day % 4 + "-shm")).symlink_to(bdir / "vanished")                   # listed, then gone before it is looked at
+    assert day % 4 not in gone() and "atlas-2026-02-30.db" in gone(), "in use a moment ago: its copy stays"
+    (bdir / (day % 4 + "-shm")).unlink()
+    (bdir / (day % 9)).symlink_to(bdir / "vanished")                             # a copy another run just deleted
+    assert gone() == want, "it takes no other copy's place"
+    (bdir / (day % 9)).unlink()
+    new = jobs.backup_db()
+    left = {f.name for f in bdir.iterdir()}
+    assert os.path.basename(new) in left and not left & set(want), left
+    assert "atlas-2026-12-05.db" in left and "atlas-pre-tiers-2026-12-04.db" not in left, "2 others with the new one"
+    put((day % 1, 20), (day % 2, 30), ("atlas-pre-x.db", 8), *[("atlas-young%d.db" % k, 0.5) for k in range(5)])
+    assert gone() == [day % 2, "atlas-pre-x.db"], gone()
+    real, jobs.LSOF = jobs.LSOF, "/no/lsof"                                     # cannot tell what is open: all stay
+    try:
+        assert gone() == []
+    finally:
+        jobs.LSOF = real
 
 
 def test_review58_refresh_reeval_apply_never_reactivates_a_rejected_deal():

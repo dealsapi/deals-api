@@ -99,7 +99,8 @@ def test_the_gate_rows_get_their_condition():
                                              "excludes specials and happy hour items)"),
                  ["senior discount for 55+. get 10% off minimum purchase of $11.50 for lunch. get 10% off minimum "
                   "purchase of $12.50 for dinner. excludes any specials happy hour"])
-    assert kinds(c) == [("min_spend", None, 11.5), ("min_spend", None, 12.5), ("audience", "seniors", None)], c
+    assert kinds(c) == [("min_spend", None, 11.5), ("min_spend", None, 12.5), ("audience", "seniors", None),
+                        ("limit", None, None)], c             # (2026-12-22) "excludes specials and happy hour items"
     assert discounts(c) == [("percent", 10.0, None)], c
     assert next(x for x in c if x["kind"] == "min_spend")["text"] == "get 10% off minimum purchase of $11.50 for lunch", c
     # ("$11.50": the dot is no sentence break)
@@ -156,7 +157,6 @@ def test_nothing_is_guessed():
         (row("$1 wings, minimum 6 per order"), ["$1 wings 5-8 pm, minimum of 6 per order"]),
         (row("Burger with fries and a drink $12"), ["burger served with a drink $12"]),
         (row("Happy hour at the bar and in the dining room: $5 drafts", st="16:00", en="18:00"), []),
-        (row("$5 wings", "Not valid during football games"), []),
         (row("$29.99 per person bottomless brunch", st="11:00", en="15:00"), ["$29.99 per person"]),
         # a quote line of another offer on the page (it names a price the row does not state) is not read
         (row("Drink specials starting at $3, daily", st="15:00", en="18:00"),
@@ -204,6 +204,20 @@ def test_nothing_is_guessed():
                            "with a $10 minimum purchase during bingo"), [])):
         assert set(c) == {"kind", "value", "amount", "applies_to", "text", "source"} and c["text"] and \
             c["kind"] in C.KINDS, c
+
+
+def test_the_readers_own_note_is_a_condition():
+    """(2026-12-22) the closing parenthesis ingest keeps: limits are told, descriptions and remarks are not."""
+    c = C.derive(row("$25 bottomless brunch", "$25 bottomless brunch (Requires any entrée; 90 minutes; includes soup)",
+                     st="10:00", en="14:00"), [])
+    assert [(x["kind"], x["text"]) for x in c] == [("limit", "Requires any entrée"), ("limit", "90 minutes")], c
+    # one a typed rule reads is said once
+    assert kinds(C.derive(row("$5 wings", "$5 wings (Dine-in only)", st="10:00", en="14:00"), [])) == \
+        [("dine_in_only", None, None)]
+    for note in ("Includes soup or salad", "the page lists this price for members only", "Day taken from the heading"):
+        assert C.note_of(f"$5 wings ({note})") == [], note
+    r = C.with_note(row("$5 wings", "$5 wings (cash only)"), "bar only")
+    assert C.note_of(r["summary"]) == ["cash only", "bar only"], r
 
 
 def test_discount_is_a_structured_term():
@@ -612,6 +626,15 @@ def test_heading_backfill_job_fills_logs_and_undoes():
     assert tuple(con.execute("SELECT start_time, end_time FROM deals WHERE deal_id='h1'").fetchone()) == (None, None)
     assert tuple(con.execute("SELECT COUNT(*), GROUP_CONCAT(sig) FROM deal_condition").fetchone()) == tuple(n_cond)
     assert [c["value"] for c in C.of(con, "h1")] == ["happy_hour"]
+
+
+def test_2026_12_22_when_a_deal_is_off_is_shown():
+    def limits(summary):
+        return [c["text"] for c in C.derive({"title": "Happy hour: $5 drafts", "summary": summary}) if c["kind"] == "limit"]
+    assert limits("$5 drafts, Mon-Fri 5-7pm; paused during special events and comedy shows.") == [
+        "paused during special events and comedy shows"]
+    assert limits("$5 drafts 3-6pm. Not valid on Padres home game days.") == ["Not valid on Padres home game days"]
+    assert limits("$5 drafts during Padres games") == []
 
 
 if __name__ == "__main__":

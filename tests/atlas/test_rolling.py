@@ -187,6 +187,10 @@ def test_titles_are_written_from_the_rows_own_fields():
     assert rolling.days_text([0, 2, 4]) == "Mon, Wed & Fri" and rolling.days_text([1, 3]) == "Tue & Thu"
     assert rolling.days_text([0, 1, 3, 4]) == "Mon, Tue, Thu & Fri" and rolling.days_text([0, 1, 2, 4]) == "Mon-Wed & Fri"
     assert rolling.label_of("$2 off drafts until 3pm - 6pm", None) == "$2 off drafts"
+    # a title cut at its length never leaves "$1" out of "$1 off"
+    long = "kettle apps $8 all day every sunday and $1 off soups when ordered"
+    assert [rolling._cut(long, n) for n in (42, 45)] == ["kettle apps $8 all day every sunday"] * 2
+    assert rolling._cut(long, 47).endswith("and $1 off")
     assert rolling.days_text(None) == "daily" and rolling.window_text("16:00", None) == "from 4pm"
     # day words in the entry that the row's days contradict leave the title; a named day special that agrees stays
     fri = {"days": [4], "start_time": "16:00", "end_time": "19:00"}

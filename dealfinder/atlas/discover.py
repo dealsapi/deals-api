@@ -53,6 +53,7 @@ from __future__ import annotations
 import contextvars
 import copy
 import functools
+import hashlib
 import json
 import os
 from ..switches import switch as _switch
@@ -61,11 +62,13 @@ import sys
 import threading
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import chain_offers, layers, ontology, still_on_page, store, verify, window_twins, writer
+from .doubt import hours_trusted, said_closed
 
 MODEL_BRAND = "sonnet"
 EFFORT_CELL = None                   # claude effort level; None = the model's default
@@ -296,6 +299,8 @@ def onto_tags(text: str, summary: str, d: dict, venue_cuisine: str | None, food:
         f = {"items": "item", "deal_types": "deal_type"}.get(f, f)
         for i in ontology.valid(f, ids if isinstance(ids, list) else []) if f in ("item", "diet", "deal_type", "audience") else []:
             said.append(f"{f}:{i}")
+            if f == "audience" and ontology.restricted(i) and ontology.names_group(i, f"{text} {summary}", proof=False):
+                continue                     # the words name the group and are no offer for it ("$15 adults, $12 seniors")
             if empty[f] and i not in out[f] and (f != "deal_type" or i in SPECIFIC_KIND - {"everyday"}):
                 out[f].append(i)
     return {**out, "onto_llm": said, "onto": [ontology.VERSION]}
@@ -354,14 +359,22 @@ _DAY_TOKEN = re.compile(rf"\b{_DAY_RX}\b\.?(?:\s*(-|\u2013|\u2014|to|through|thr
 # a bare day abbreviation that names a product ("$5 Sun Cruiser", "High Noon or Sun Cruiser buckets", but not "Sun
 # Brunch" or "Sat & Sun Happy Hour"), and the menu's one- and two-letter day ranges ("M-F", "Su-Th"): one definition,
 # windows.py's, shared with the typed windows (code audit 2026-11-19: ingest stored "Sat & Sun Happy Hour" as Saturday)
-from .windows import _ABBR as _DAY_ABBR, _ABBR_RX as _DAY_ABBR_RX, _NAME_AFTER, _PRODUCT_LEAD  # noqa: E402
+from .rank import BUT_RX as _BUT_RX, NOT_RX as _NOT_RX  # noqa: E402
+from .windows import _A_DATE, _ABBR as _DAY_ABBR, _ABBR_RX as _DAY_ABBR_RX, _NAME_AFTER, _PRODUCT_LEAD  # noqa: E402
+
+
+# days a text says the offer is not on ("(not Tuesdays)", "every day but Monday", "not valid Fri-Sun"). No range after
+# "closed": "sunday closed monday - friday 11-3" is open all week
+_BUT_DAYS = re.compile(rf"\b(?:{_BUT_RX}(?: on)?|other than|except(?:\s+on)?|excluding|excl\.?|{_NOT_RX}(?: on| for)?|(?P<shut>closed)(?: on)?|"
+                       r"no (?:specials? )?on)\s*\b((?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?|week(?:end|day|night)s?|"
+                       r"holidays?|and|or|&|,|\s|(?(shut)(?!)|(?:to|through|thru|-|–)))+)", re.I)
 
 
 def days_from_text(text: str) -> list[int] | None:
     """Weekdays a title names outright ('Taco Tuesday' -> [1], 'Mon-Thu 4-8pm' -> [0,1,2,3], 'Sat & Sun' -> [5,6],
     'weekdays' / 'weeknights' -> Mon-Fri, 'menu from 3-5pm M-F' -> Mon-Fri, 'Mon.-Fri.' -> Mon-Fri). None when it
     names none. Agents miscount Mon=0 often enough that the words win."""
-    raw = _DAYS_INCLUDED.sub(" ", text or "")
+    raw = _HOLIDAY_WEEKEND.sub(" ", _DAYS_INCLUDED.sub(" ", text or ""))
     t = raw.lower()
     # (local precision, 2026-11-20) "monday- closed tuesday-sunday 2pm-12am happy hours 2pm-5pm" was read as Monday and
     # Sunday ("closed tuesday" taken as the exception): a weekday followed by "closed" is the closed day
@@ -375,13 +388,13 @@ def days_from_text(text: str) -> list[int] | None:
     # (round 8) "11:30am-4pm except Sundays and holidays" was stored Sunday only: days after except / excluding / not
     # on / closed come off the stated days, or off every day when no other day is named (La Dinastia)
     # (2026-11-24, op59) "except weekends" / "excluding weekdays" too: they were read as the weekend / weekday days
-    ex = re.search(r"\b(?:except(?:\s+on)?|excluding|excl\.?|not (?:on|valid on|available on)|closed(?: on)?|"
-                   r"no (?:specials? )?on)\s+((?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?|week(?:end|day|night)s?|"
-                   r"holidays?|and|or|&|,|\s)+)", t)
-    if ex and days_from_text_plain(ex.group(1)):
-        minus = set(days_from_text_plain(ex.group(1)))
-        rest = days_from_text_plain(raw[:ex.start()] + " " + raw[ex.end():])
-        base = set(rest) if rest else set(range(7))
+    exs = [(m, days_from_text_plain(m.group(2))) for m in _BUT_DAYS.finditer(t)]
+    exs = [(m, ds) for m, ds in exs if ds]
+    if exs:
+        minus = {d for m, ds in exs if not _A_DATE.match(t, m.end()) for d in ds}     # "Thursday, December 24" is one day off
+        rest = days_from_text_plain(" ".join(raw[a:b] for a, b in zip([0] + [m.end() for m, _ in exs],
+                                                                      [m.start() for m, _ in exs] + [len(raw)])))
+        base = set(rest) if rest else set(range(7)) if minus else set()
         out_ = sorted(base - minus)
         return out_ or None
     return days_from_text_plain(raw)
@@ -389,6 +402,7 @@ def days_from_text(text: str) -> list[int] | None:
 
 # (2026-11-24, op59) "every single day (yes, even weekends!)" was stored Saturday-Sunday: weekends named only to
 # stress that an every-day offer includes them are not its days
+_HOLIDAY_WEEKEND = re.compile(r"\bholiday weekends?\b|\bsun\W?dried\b", re.I)       # not a weekday
 _DAYS_INCLUDED = re.compile(r"\b(?:yes,?\s+)?(?:even|including|incl\.?|plus|also)\s+(?:on\s+)?(?:the\s+)?weekends?\b|"
                             r"\bweekends?\s+(?:too|included|as well)\b", re.I)
 # (2026-11-24, op59) a lower-cased "sun" naming a product ("sun cruiser vodka iced tea $7"): the cased rule above
@@ -2383,7 +2397,7 @@ def normalize(raw: dict, today: str, split: bool = False) -> dict | None:
     if note and note.lower().rstrip(".") not in summary.lower():
         # (2026-11-18) a brand page's own words on where the price holds ("prices higher in AK and HI", "at
         # participating locations") are kept with the row, so serving can say them (search.area_note)
-        summary = _trim(f"{summary.rstrip('. ')}. {note}" if summary else note, 240)
+        summary = _trim(f"{_trim(summary, 238 - len(note)).rstrip('. ')}. {note}" if summary else note, 240)
     if len(re.sub(r"[^a-z]", "", title.lower())) < 5 and \
             sum(1 for ch in title if ch.isalpha() and ord(ch) > 0x2E7F) < 2:      # (a title in Chinese or Korean is a title)
         return None
@@ -3438,6 +3452,8 @@ def assign_id(d: dict, scope: str, owner: str, existing: list[dict], taken: set[
         if scope == "brand" and other_offer(d, old):
             continue        # (2026-11-19) a chain's "$6 two chili dogs" coupon is not its "$8 All-American meal"
         s = same_slot(d, old)
+        if s >= 0.4 and _groups(old) == _groups(d):
+            s += 1              # a stored row for the same people first
         if s > score:
             best, score = old, s
     if best is not None and score >= 0.4:
@@ -3645,12 +3661,44 @@ _SIG_WHEN = re.compile(r"\b(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day
                        r"\b(?:daily|every ?day|weekdays?|weekends?|nightly|all day)\b|\b\d{1,2}(?::\d{2})?\s?[ap]\.?m\b|"
                        r"\b\d{1,2}(?::\d{2})?\s?(?:-|to|til|till|until)\s?\d{1,2}(?::\d{2})?\b", re.I)
 _SIG_CLOCK = re.compile(r"\b\d{1,2}(?::\d{2})?\s?[ap]\.?m\b|\b\d{1,2}(?::\d{2})?\s?(?:-|to|til|till|until)\s?\d{1,2}(?::\d{2})?\b", re.I)
+_SIG_MONEY = re.compile(r"[$£€]\s?\d")
 _SIG_STRONG = ("happy hour", "oyster hour", "industry night", "taco tuesday", "wing night", "lunch special", "burger night",
                "kids eat free", "late night", "prix fixe", "breakfast special", "bottomless", "weekly specials")
 _SIG_PRICED = ("lunch special", "breakfast special", "meal combo")   # round 7: a price nearby is enough
 SNIPPET_CHARS = 6500   # page text per page sent to extraction (never stored)
 
 SNIP_BEFORE, SNIP_AFTER = 700, 800   # characters of page sent around each offer word
+LIST_GAP = 400               # characters between two prices of one list, at most
+_DAY_LISTS = re.compile(r"taco tuesday|wing night|burger night", re.I)
+_PRICE_OF = re.compile(r"\$\s?(\d+(?:\.\d+)?)")
+_LIST_HEAD = ("happy hour", "oyster hour", "lunch special", "breakfast special", "industry night", "taco tuesday",
+              "wing night", "burger night")         # a section of a menu; "bottomless refills", "prix fixe" are items
+_LIST_END = re.compile(r"\b(?:breakfast|brunch|lunch(?! special)|dinner|desserts?|kids|wine list|by the (?:glass|bottle)|menus?|"
+                       r"catering|gift ?cards?|private (?:events?|dining)|order online|reserv\w+|back to top (?=\S+ (?:&|menu)))\b", re.I)
+_LIST_NOT = re.compile(r"\b(?:for|during|not valid) (?:a |the |our )?(?:happy|oyster) hour|\bhour (?:platter|tray|package|cocktail mix)|"
+                       r"\bminimum \d|\bpoints at\b|\bhour too\b", re.I)      # "$1 upcharge for happy hour", a catering platter,
+                       # a mix on a shelf, "2x points at happy hour", "available off of happy hour too"
+LIST_DEAR = 20               # dollars: two first prices this high are the ordinary menu under a tab named "happy hour" (waterbarsf.com)
+SNIP_LIST, SNIP_LIST_MAX = 90, 500           # an offer's own price list: a price this close before its heading (inside a priced menu, not
+                         # in the menu bar) and this close after it, and three before the next section
+
+
+def offer_list(text: str, at: int, end: int) -> tuple[int, int] | None:
+    """(start, end) of the priced lines under a named offer's heading inside a menu, cut at the next section's name;
+    None in a menu bar ("dinner drinks happy hour kids") or where another section follows at once."""
+    if text[max(0, at - 1):at].isalnum():
+        return None             # "brewing night swim"
+    if not _SIG_MONEY.search(text, max(0, at - SNIP_LIST), at) or _LIST_NOT.search(text, max(0, at - 12), end + 30):
+        return None
+    stop = _LIST_END.search(text, end, end + SNIP_LIST_MAX)
+    hi = stop.start() if stop else min(len(text), end + SNIP_LIST_MAX)
+    prices = [m.start() for m in _SIG_MONEY.finditer(text, end, hi)]
+    if len(prices) < 3 or prices[0] - end > SNIP_LIST:
+        return None
+    dear = [float(m.group(1)) for p in prices[:2] if (m := re.match(r"\D*(\d+(?:\.\d+)?)", text[p:p + 12]))]
+    return None if len(dear) == 2 and min(dear) >= LIST_DEAR else (at, hi)
+
+
 SWEEP_CONCURRENCY = 32    # sites in flight (one request at a time per host)
 SWEEP_PAGE_BYTES = 1_500_000     # read at most this much of a page (was 600 kB: draught55.com is 1.2 MB and the cut-off
                                  # page failed the "is this the venue's site" check; thefishshops.com is 1.05 MB)
@@ -3736,11 +3784,22 @@ def bare_priced(text: str) -> str:
         marks := {m.start() - 1 for m in _BARE_PRICE.finditer(text or "")}) else (text or "")
 
 
+def _merge_spans(spans: list) -> list[list[int]]:
+    """(start, end) windows in order, the overlapping ones joined."""
+    merged: list[list[int]] = []
+    for lo, hi in sorted(map(list, spans)):
+        if merged and lo <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    return merged
+
+
 def deal_signal(text: str, cap: int | None = None, max_spans: int = 14, judge: str | None = None) -> str | None:
     """The part of a page's visible text that states a deal (windows around each offer word that has a price or
     discount and a day or time near it; a named offer such as "happy hour" or "oyster hour" needs only a clock time),
     cut to SNIPPET_CHARS; None when the page states none (a menu link that says "Taco Tuesday" is not a deal)."""
-    spans = []
+    spans, listed = [], []
     strong_at: list[int] = []
     jt = judge if judge is not None and len(judge) == len(text) else text    # (finder) judged on, cut from text
     for word, (rx, _) in _HINT_C.items():
@@ -3758,17 +3817,13 @@ def deal_signal(text: str, cap: int | None = None, max_spans: int = 14, judge: s
                 spans.append((lo, hi))
                 if word in _SIG_STRONG or word in ("free with", "free every", "half off", "2 for 1", "oyster hour", "day price"):
                     strong_at.append(m.start())
+            elif word in _LIST_HEAD and jt.startswith(word, m.start()) and (own := offer_list(jt, m.start(), m.end())):
+                listed.append(own)
             if len(spans) >= max_spans:
                 break
     if not spans:
         return None
-    spans.sort()
-    merged = [list(spans[0])]
-    for lo, hi in spans[1:]:
-        if lo <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], hi)
-        else:
-            merged.append([lo, hi])
+    merged = _merge_spans(spans)
     # whole windows up to the cap: a cut in the middle of "04:00 pm - 07:00 pm" stored half a range
     SNIPPET_CHARS = cap or globals()["SNIPPET_CHARS"]
     if sum(hi - lo for lo, hi in merged) > SNIPPET_CHARS and len(merged) > 1:
@@ -3783,6 +3838,26 @@ def deal_signal(text: str, cap: int | None = None, max_spans: int = 14, judge: s
                 pick.append(w)
                 used_ += w[1] - w[0] + 5
         merged = sorted(pick)
+    # (2026-12-22) a named offer's price list with no hours beside it (they are on another page: Marche, Waters) goes
+    # along where room is left on a page that is sent anyway. Never a reason to send one, and nothing above gives way
+    # to it: a menu bar's "happy hour" over a plain dinner menu looks the same
+    room = SNIPPET_CHARS - sum(hi - lo + 5 for lo, hi in merged)
+    fits = listed[:max(0, room // (SNIP_BEFORE + SNIP_AFTER + 40))]
+    if fits:
+        merged = _merge_spans(merged + fits)
+        room = SNIPPET_CHARS - sum(hi - lo + 5 for lo, hi in merged)
+    # (2026-12-22) a named day's priced list goes on to its last price where room is left (Fuzzy's: "Taco Tuesday", the
+    # $3.50 tacos first, the $2.50 ones past the window): from the day word, while the next price stands within LIST_GAP
+    # and is no dearer than the list's dearest so far (a dearer one is the next section)
+    for m in _DAY_LISTS.finditer(jt):
+        end, dear = m.end(), 0.0
+        while (p := _PRICE_OF.search(jt, end, end + LIST_GAP)) and (not dear or float(p[1]) <= dear):
+            end, dear = p.end(), max(dear, float(p[1]))
+        for i, (lo, hi) in enumerate(merged):
+            if dear and lo <= m.start() < hi < end + 40 <= hi + room:
+                room -= end + 40 - hi
+                merged[i] = (lo, min(end + 40, len(text)))
+    merged = _merge_spans(merged)
     out, used = [], 0
     for lo, hi in merged:
         part = text[lo:hi]
@@ -3837,6 +3912,106 @@ def _venue_tokens(v: dict, extra: list[str] | None = None) -> set[str]:
 def urlparse_path(u: str) -> str:
     from urllib.parse import urlparse
     return urlparse(u).path
+
+
+# (2026-12-22) an address said in full: the state, a ZIP or a phone number follows ("1815 wyandotte st kansas city mo
+# 64108"), so "8 11 22 mother road" on a wine list is none
+_ADDR_FULL = re.compile(r"^(?!\.? (?:francis|helena|michelle|sup[eé]ry)).{0,60}?(?:,\s*[a-z]{2}\b(?!\.|\s+(?:19|20)\d\d)|\b[a-z]{2}\.?\s+\d{5}\b|\(?\b\d{3}\)?[-. ]\s?\d{3}[-. ]\d{4})", re.I | re.S)
+_WEB_NAMED = re.compile(r"(?<![@\w.-])(?:https?://)?(?:www\.)?([a-z0-9-]{4,}\.(?:com|net|org|us|bar|pizza|restaurant))\b", re.I)
+_BRANCH_PAGE = re.compile(r"/(?:locations?(?:-pages)?|restaurants?|dining|stores?|eat[\w-]*|venues?|outlets?|listings?)/+([^/?#]+)", re.I)
+
+
+_FILE_ID = re.compile(r"^(?:(?:[0-9a-f]{24}|[A-Za-z0-9]{20})_)+")       # the host's own id before the file's name
+_FILE_NOTE = frozenset(("HH", "NYE", "WEB", "FINAL", "PROOF", "LTO"))        # an editor's note, not a name
+
+
+def file_says(text: str, url: str, venue: dict) -> str:
+    """Whose a file on a site builder's host is, by what it prints: "ours" (this venue's street address and no other,
+    or the branch its own web page is for), "other" (another street address in full, another business's web address at
+    the top, or a file name led by another's initials), else "" (it names nobody, or lists several places). The host
+    is every customer's, and a venue's page links its neighbour's pizza menu and its sister branches' files too
+    (Ricochet, Pluckers)."""
+    from urllib.parse import unquote
+    k, t = addr_key(venue), text or ""
+    full = [m for m in _ADDR_ANY.finditer(t) if _ADDR_FULL.search(t[m.end():m.end() + 90])]
+    mine = [m for m in full if k and re.search(rf"\b{re.escape(k[0])}\b", m.group(), re.I)]
+    if len(mine) < len(full):
+        return "" if mine or not k else "other"
+    label = _site_label(venue)
+    # at the top a web address is the business's own; further down also its menu designer's ("softcafe.com")
+    webs = {_own_label("https://" + m.group(1)) for m in _WEB_NAMED.finditer(t[:300])
+            if not verify._in(m.group(1).lower(), verify.SHARED_HOSTS + verify.SOCIAL_HOSTS + verify.DIRECTORY_HOSTS)}
+    if webs and not any(w in label or label in w for w in webs):
+        return "other"
+    if mine or (k and _addr_rx(*k).search(t)):
+        return "ours"
+    name = _FILE_ID.sub("", unquote(url).rsplit("/", 1)[-1])
+    if _others_initials(name, label + " " + re.sub(r"[^a-z]", "", str(venue.get("name") or "").lower())):
+        return "other"
+    if k and len(k[1]) >= 6 and k[1] not in ("center", "centre", "central", "market") and k[1] not in label and \
+            k[1] in name.lower():
+        return "ours"           # the branch's street ("Dinner-Menu-Stonelake", "LUNCH-MENU-LAURENS")
+    web = venue.get("website") or ""
+    page = _BRANCH_PAGE.search(web)
+    part = page.group(1) if page else ([x for x in urlparse_path(web).split("/") if x] or [""])[-1]
+    ws = [w for w in re.findall(r"[a-z]{4,}", part.lower()) if w not in label and w not in ("html", "index", "home", "restaurant") and
+          not (_DEALISH_SLUG.search(w) or _NOT_PLACE.search(w) or _NOT_BRANCH.search(w))]
+    if not ws and (first := _first_word(venue)) not in label:
+        ws = [first]            # an outlet on its hotel's site: the file must name it (Toujouse, Nido)
+    said = name.lower() + " " + t[:200].lower()
+    # one long word of the branch in the file's own name will do ("CoupaCafe-Colonnade-Menu" for /Los-Altos-Colonnade/)
+    return "ours" if ws and (all(w in said for w in ws) or any(
+        len(w) >= 7 and w != "downtown" and w in name.lower() for w in ws)) else ""
+
+
+def _others_initials(name: str, own: str) -> bool:
+    """The file name is led by initials that are not the venue's ("ADC_CoreMenu"). A word is not initials: a menu or
+    calendar word ("HAPPY Hour"), or one of 4 or 5 letters with a vowel in a name written all in capitals. A doubled
+    letter counts once ("JJJ Lunch Menu" for Triple J)."""
+    m = re.match(r"([A-Z]{2,5})[ _-]+([A-Za-z]*)", name)
+    if not m or m.group(1) in _FILE_NOTE:
+        return False
+    lead, after = m.groups()
+    if _DEALISH_SLUG.match(f"{lead}-{after}") or _NOT_PLACE.match(lead) or (
+            len(lead) >= 4 and re.search("[AEIOUY]", lead) and len(after) >= 3 and after.isupper()):
+        return False
+    return not re.search(".*".join(re.sub(r"(.)\1+", r"\1", lead).lower()), own)
+
+
+def _site_label(venue: dict) -> str:
+    """_own_label of the venue's website; on a host many businesses share, its own subdomain ("legacypublafayette")."""
+    h = verify.host_of(venue.get("website") or "")
+    return re.sub(r"[^a-z0-9]", "", h.split(".")[0]) if verify._in(h, verify.SHARED_HOSTS) else _own_label("https://" + h)
+
+
+def _first_word(venue: dict) -> str:
+    """The first word of a venue's name, "the" and a final 's left out: "toujouse" for "Toujouse Bar At The Tremont"."""
+    name = re.sub(r"['\u2019]s?\b|^the ", "", str(venue.get("name") or "").lower())
+    return next(iter(re.findall(r"[a-z0-9]{3,}|\d\d", name)), "")
+
+
+def file_is_own(con, says: str, venue: dict) -> bool:
+    """A linked file that names nobody is the venue's only where the site is this one place's: named for it, no other
+    on our map uses it (the same address twice is one place), and the venue's own address there is no branch or outlet
+    page ("/locations/kc")."""
+    first = _first_word(venue)
+    return says == "ours" or (
+        not says and bool(first) and first in _site_label(venue) and
+        not _BRANCH_PAGE.search(venue.get("website") or "") and
+        not (_has_other_branch(con, venue) and _other_address(con, venue)))
+
+
+def _other_address(con, venue: dict) -> bool:
+    """A venue on the same website that is not this one again: its address is another, or not known."""
+    k, host = addr_key(venue), verify.reg_domain(verify.host_of(venue.get("website") or ""))
+    return any(verify.reg_domain(verify.host_of(w)) == host and (not k or addr_key({"addr": a}) != k)     # not yakosushi.com
+               for a, w in con.execute("SELECT addr, website FROM venues WHERE website LIKE ? AND venue_id != ?",
+                                       (f"%{host}%", venue["venue_id"])))
+
+
+def _own_label(base: str) -> str:
+    """The name part of a site's own domain: "themermaidnyc" for https://www.themermaidnyc.com/menus."""
+    return re.sub(r"[^a-z0-9]", "", verify.reg_domain(verify.host_of(base)).split(".")[0].lower())
 
 
 def _builder_host(full: str, own_label: str, is_pdf: bool) -> bool:
@@ -4241,7 +4416,7 @@ def deal_links(raw: str, base: str, tokens: set[str] | None = None, scored: bool
     names the branch or its slug names the venue ("/menus/ragtrader/" beside "/menus/bo-peep/" for The Ragtrader)."""
     from urllib.parse import urljoin, urlparse
     host = verify.reg_domain(verify.host_of(base))
-    own_label = re.sub(r"[^a-z0-9]", "", host.split(".")[0].lower())
+    own_label = _own_label(base)
     pages, unread = [], []
     place = set((branch or {}).get("place") or ())
     named = (branch or {}).get("named") or {}       # (2026-12-06) {venue_id: its name's branch words}
@@ -4957,7 +5132,7 @@ async def _fetch_factory():
     async with lf.client(limits) as client:
         async def get(url: str, deadline: float):
             return await verify._get(client, lf, url, deadline, max_bytes=SWEEP_PAGE_BYTES,
-                                     req_timeout_s=SWEEP_PAGE_S, cache=False)
+                                     req_timeout_s=SWEEP_PAGE_S, cache=False, robots_timeout_s=SWEEP_PAGE_S)
         yield get
 
 
@@ -5139,6 +5314,10 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
     sitemap lists."""
     import asyncio
     from .. import livefetch as lf
+    # (2026-12-21) a page's text and its offer excerpt are asked for after every further page and again at the end:
+    # worked out once per page, kept only while this site is read
+    visible = functools.lru_cache(maxsize=None)(_visible)
+    signal = functools.lru_cache(maxsize=None)(lambda raw_: deal_signal(visible(raw_)))
     out = {"site": site, "code": "f", "snips": [], "unread": [], "error": None, "requests": 0}
     try:
         async with sem:
@@ -5160,7 +5339,7 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                 t_site = time.monotonic()
                 deadline = min(t_end, t_site + SWEEP_SITE_S)
                 if deadline - time.monotonic() < 1.0:
-                    out["error"] = "sweep time ran out"
+                    out["error"], out["own_wait"] = "sweep time ran out", True
                     return out
 
                 async def fetch(u, _deadline=None):     # (pace and stop-on-refusal: verify._get, every path)
@@ -5178,28 +5357,26 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                 if home.error or not home.text:
                     err = str(home.error or "empty")
                     out["error"] = err
-                    # (2026-11-19) robots.txt not read because OUR queue for its shared network was full (or the
-                    # network rests after a burst of 429s) is a failed fetch, not the site refusing us
-                    busy = err == lf.NET_BUSY_WHY
-                    # (2026-12-06, docs/DECISIONS.md "A throttle is not a refusal") a 429 / 503 Retry-After on the
-                    # page or its robots.txt, or a rest one set: "not now", a failed fetch ('f'), never 'x'
-                    busy = busy or getattr(home, "throttled", False) or lf.throttle_error(err)
-                    out["code"] = "u" if err in ("pdf", "image") else "x" if not busy and (err.startswith("blocked") or
-                        home.status in (401, 403, 451) or "robots.txt" in err and "unreachable" not in err) else "f"
-                    if out["code"] == "f" and "ConnectError" in err and "imeout" not in err:
-                        out["unusable"] = "fail:dead"   # no DNS / refused at every address (not a slow one)
+                    # 'x' only on the site's own word (livefetch.said); a throttle, a robots.txt that could not be
+                    # fetched, a 5xx or no answer is a failed read ('f'), and our own queue or lookup no read at all
+                    out["code"] = "u" if err in ("pdf", "image") else \
+                        "x" if lf.said(home.status, err, getattr(home, "throttled", False)) == "stop" else "f"
+                    if getattr(home, "own_wait", False) or getattr(home, "unreached", None) == "dns_unsure":
+                        out["own_wait"] = True
+                    elif out["code"] == "f" and "ConnectError" in err and "imeout" not in err:
+                        out["unusable"] = "fail:unreached"       # no DNS / refused at every address (not a slow one)
                     return out
                 base = getattr(home, "final_url", None) or alt or site["url"]
                 # (2026-11-19) a parked or for-sale domain, a closing notice, spam, a bot wall or a blank page with
                 # no links is no usable website, not "read, nothing posted": recorded as such
                 bad = layers.unusable(home, base)
-                vis = _visible(home.text)
-                if bad == "fail:excluded_host" or (bad and bad != "fail:blocked" and deal_signal(vis)) or \
+                vis = visible(home.text)
+                if bad == "fail:excluded_host" or (bad and bad != "fail:blocked" and signal(home.text)) or \
                         (bad == "fail:empty" and (len(vis.strip()) >= 20 or re.search(r"<a\s[^>]*href", home.text, re.I))):
                     bad = None                  # a page stating an offer, a short page, a splash page with a link
                 if bad == "fail:blocked":       # a bot wall or CAPTCHA: refused, never worked around
                     out["error"], out["code"] = "bot wall", "x"
-                    lf.rest(base, home.status, "blocked: bot wall")
+                    lf.rest(base, home.status, f"{lf.WALL_WHY} (unclear)", kind="wall")
                     return out
                 if bad and bad != "fail:busy":
                     out["error"], out["code"], out["unusable"] = bad[5:], "z", bad
@@ -5260,7 +5437,7 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                 while queue and time.monotonic() < deadline - 0.5:
                     if len(tier_of) >= budget + extra:      # (review of PR #39) a site whose pages state an offer:
                         if not light and budget < SWEEP_SUBPAGES_OFFER and \
-                                any(deal_signal(_visible(raw_)) for _, raw_ in pages):    # two more
+                                any(signal(raw_) for _, raw_ in pages):    # two more
                             budget = SWEEP_SUBPAGES_OFFER
                         elif deep and extra < SWEEP_DEEP_EXTRA and (must := next(
                                 (x for x in queue if _site_key(x[1]) not in have and
@@ -5333,7 +5510,7 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                     else:
                         queue = sorted(queue + more, key=lambda x: -page_rank(x))     # (stable: the home page's links first)
                 out["read_order"] = list(tier_of.items())     # (2026-12-11) pages asked, in order, with link tier
-                has_deal = any(deal_signal(_visible(raw_)) for _, raw_ in pages)
+                has_deal = any(signal(raw_) for _, raw_ in pages)
                 try:        # opening hours, closed weekdays, an announced closure: read off the same pages
                     out["facts"] = site_facts(pages, site["venues"])
                     v_only = site["venues"][0] if len(site["venues"]) == 1 else None
@@ -5362,8 +5539,8 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                 out["pages_seen"] = [(u, _watch.page_hash(b), sum(len(x) for x in b), [_watch.block_hash(x) for x in b])
                                      for u, b in blocks_of.items()]
                 for u, raw in pages[1:] + pages[:1]:              # deal pages before the home page
-                    text = _visible(raw)
-                    sig = (site.get("signal") or deal_signal)(text)     # (round 7: a targeted re-read passes its own)
+                    text = visible(raw)
+                    sig = site["signal"](text) if site.get("signal") else signal(raw)     # (round 7: a targeted re-read passes its own)
                     if not sig and find and not site.get("signal") and re.search(r"\.pdf(?:\?|$)", u, re.I):
                         sig = deal_signal(text, judge=bare_priced(text))   # (finder) "Early Bird ... 11.99"
                     if not sig and tier_of.get(u) == 3 and not site.get("signal"):
@@ -5392,8 +5569,13 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                         verify.host_of(base)) != verify.reg_domain(verify.host_of(site["url"])) else None
                     if not fwd and u in toast_own:
                         fwd = verify.host_of(u)     # (2026-12-14) a file page its own Toast site serves from its CDN
+                    # (2026-12-22) a file on the site builder's host, linked by the venue's own page (deal_links):
+                    # what it says of whose it is goes with it, and ingest decides (file_is_own)
+                    says = file_says(text, u, v) if not fwd and _builder_host(
+                        u, _own_label(base), bool(re.search(r"\.pdf(?:\?|$)", u, re.I))) else None
                     out["snips"].append({"venue": v, "venue_id": v["venue_id"], "url": u, "text": sig, "_raw": raw,
-                                         "menu_page": tier_of.get(u) == 1, "owned": fwd, "blocks": blocks_of.get(u)})
+                                         "menu_page": tier_of.get(u) == 1, "owned": fwd, "file_says": says,
+                                         "blocks": blocks_of.get(u)})
                 out["unread"] = list(dict.fromkeys(unread))[:3]
                 out["pages_read"] = len(pages)
                 out["code"] = "l" if out.get("deeper_left") else "d" if out["snips"] else "u" if out["unread"] else "n"
@@ -5472,6 +5654,8 @@ def site_facts(pages: list[tuple[str, str]], venues_: list[dict], today: str | N
             said = set()
             for _, raw in pages:
                 said.update(_v.closed_days_from_page(raw))
+            for _, raw in pages:
+                said -= _v.open_days_from_page(raw)     # (2026-12-22) another place's "closed", or not every week
             wk = _v._week(best[0]) or [[1]] * 7
             f["hours"] = (best[0], best[2], best[1], sorted(d for d in said if not wk[d]))
         if single and "hours" not in f:
@@ -5513,6 +5697,19 @@ def apply_closure(con, venue_id: str, today: str) -> int:
     return cur.rowcount
 
 
+def store_closure(con, venue_id: str, closure: tuple, today: str) -> int:
+    """(from, to, quote, url) in place of what was stored, whose hold is undone first; the number of deals held by the
+    new one. Caller commits."""
+    a, b, quote, u = closure
+    r = con.execute("SELECT v FROM meta WHERE k=?", (CLOSURE_META + venue_id,)).fetchone()
+    if r and json.loads(r["v"])["from"] <= today:       # (one still ahead held nothing: that start is the deal's own)
+        back = (datetime.strptime(json.loads(r["v"])["to"], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        con.execute("UPDATE deals SET valid_from=NULL WHERE venue_id=? AND scope='venue' AND valid_from=?", (venue_id, back))
+    con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (CLOSURE_META + venue_id, json.dumps(
+        {"from": a, "to": b, "quote": quote[:120], "url": u[:300], "at": store.now_iso()})))
+    return apply_closure(con, venue_id, today)
+
+
 def store_site_facts(con, facts: dict, today: str | None = None) -> dict:
     """Write site_facts: hours into venues.opening_hours (only where the map has none; marked meta
     'hours:<venue_id>'), a closure into meta 'closure:<venue_id>' and onto the venue's deals (apply_closure), closed
@@ -5531,11 +5728,8 @@ def store_site_facts(con, facts: dict, today: str | None = None) -> dict:
             except Exception:  # noqa: BLE001
                 pass
         if f.get("closure"):
-            a, b, quote, u = f["closure"]
-            con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (CLOSURE_META + vid, json.dumps(
-                {"from": a, "to": b, "quote": quote[:120], "url": u[:300], "at": store.now_iso()})))
             res["closures"] += 1
-            res["held"] += apply_closure(con, vid, today)
+            res["held"] += store_closure(con, vid, f["closure"], today)
         if f.get("closed_days") and not f.get("hours"):
             row = con.execute("SELECT opening_hours FROM venues WHERE venue_id=?", (vid,)).fetchone()
             if row and not (row["opening_hours"] or "").strip():
@@ -5558,14 +5752,6 @@ def _every_day_window(d) -> bool:
     return not d["days"] and bool(d["start_time"] or d["end_time"]) and not (d["valid_to"] and d["valid_from"] == d["valid_to"])
 
 
-def _hours_trusted(info: dict) -> bool:
-    """Stored hours (meta 'hours:<venue_id>' = `info`) read off the venue's own site, or the map's that its site
-    agrees with, and not in doubt. The map's alone often leave a day out (Wynkoop: no Saturday; its site says "open
-    daily"), so they never decide a deal's days."""
-    src = str(info.get("src") or ("site" if info else "osm"))
-    return (src == "site" or (src == "osm" and bool(info.get("agree")))) and not info.get("doubt")
-
-
 def hours_vs_deals(con, venue_ids: list[str] | None = None, dry_run: bool = False) -> dict:
     """A venue's stored opening hours against the deals its OWN page confirms. Two kinds of contradiction, settled
     differently (round 6; rounds 4-5 only hedged them at serve time):
@@ -5581,11 +5767,11 @@ def hours_vs_deals(con, venue_ids: list[str] | None = None, dry_run: bool = Fals
               leaves out is weaker (of six such cases checked, three were a misread block), as are the map's hours:
               when they leave a deal no day at all, the hours are marked doubtful instead.
       daily   a deal of any tier stored as running every day at set hours, at a venue whose hours (read off its
-              own site or agreed by it, not in doubt: _hours_trusted) show a closed day, runs on the open days: they are stored as its days (Rondo, closed Tuesdays: its
+              own site or agreed by it, not in doubt: doubt.hours_trusted) show a closed day, runs on the open days: they are stored as its days (Rondo, closed Tuesdays: its
               "happy hour 2-5:30pm daily" is Wed-Mon), as ingest stores them (rank.open_weekdays).
     Doubts of this kind are cleared when the contradiction is gone. Returns counts and rows; caller commits."""
     from . import venues as _v
-    from . import rank
+    from . import rank, windows
     out = {"venues": 0, "doubt_set": 0, "doubt_cleared": 0, "days_trimmed": 0, "expired": 0, "daily_to_open_days": 0,
            "rows": []}
     q = ("SELECT venue_id, name, opening_hours FROM venues WHERE opening_hours IS NOT NULL AND opening_hours != '' AND "
@@ -5599,8 +5785,8 @@ def hours_vs_deals(con, venue_ids: list[str] | None = None, dry_run: bool = Fals
         out["venues"] += 1
         info = _v.hours_mark(con, v["venue_id"])
         src = str(info.get("src") or ("site" if info else "osm"))
-        trusted = _hours_trusted(info)
-        said_closed = {int(x) for x in info.get("closed") or [] if not week[int(x)]}
+        trusted = hours_trusted(info)
+        shut = {x for x in said_closed(info) if not week[x]}
         rows = con.execute(
             "SELECT d.*, trust='confirmed' AND EXISTS (SELECT 1 FROM evidence e WHERE e.deal_id=d.deal_id AND "
             "e.kind='venue_site' AND e.page_confirmed=1) AS own, EXISTS (SELECT 1 FROM tags t WHERE t.deal_id=d.deal_id "
@@ -5616,7 +5802,7 @@ def hours_vs_deals(con, venue_ids: list[str] | None = None, dry_run: bool = Fals
             span = _deal_span(d)
             early = span is not None and span[0] < 300       # an after-midnight window rides on the evening before
             open_days = [x for x in days if week[x] or (early and any(e > 1440 for _, e in week[(x - 1) % 7]))]
-            said_open = [x for x in days if x not in said_closed]
+            said_open = [x for x in days if x not in shut]
             if span and open_days and not why:
                 for x in open_days:
                     if not week[x]:
@@ -5663,14 +5849,14 @@ def hours_vs_deals(con, venue_ids: list[str] | None = None, dry_run: bool = Fals
                 out["days_trimmed"] += 1
                 out["rows"].append(f"trim {v['name']}: {d['title'][:60]!r} days {days} -> {open_days} (hours {v['opening_hours']!r})")
                 if not dry_run:
-                    con.execute("UPDATE deals SET days=? WHERE deal_id=?", (json.dumps(open_days), d["deal_id"]))
+                    windows.set_row(con, d["deal_id"], {"days": open_days})
         for d in rows if trusted else []:
             open_days = rank.open_weekdays(dict(v), d["start_time"]) if _every_day_window(d) and not d["nodays"] else None
             if open_days:
                 out["daily_to_open_days"] += 1
                 out["rows"].append(f"daily {v['name']}: {d['title'][:60]!r} -> {open_days} (hours {v['opening_hours']!r})")
                 if not dry_run:
-                    con.execute("UPDATE deals SET days=? WHERE deal_id=?", (json.dumps(open_days), d["deal_id"]))
+                    windows.set_row(con, d["deal_id"], {"days": open_days})
     return out
 
 
@@ -5699,7 +5885,8 @@ def _sweep_run(sites: list[dict], on_result, wall_s: float, focus, names: list[s
                               {"site": tasks[t], "code": "f", "snips": [], "unread": [], "error": "error"})
                 for t in pending:
                     t.cancel()
-                    q.put({"site": tasks[t], "code": "f", "snips": [], "unread": [], "error": "sweep time ran out"})
+                    q.put({"site": tasks[t], "code": "f", "snips": [], "unread": [], "error": "sweep time ran out",
+                           "own_wait": True})
         try:
             lf.run(go())
         except Exception as ex:  # noqa: BLE001
@@ -5986,6 +6173,47 @@ def statement_covered(st: dict, rows: list[dict]) -> bool:
     return False
 
 
+# (2026-12-22) a page's one line for all it offers. The venue prompt asks for each offer's own terms, so this line is
+# lost there (Texas de Brazil: "menu selection, hours of operation and pricing may vary by location"); read by code
+_PLACE_WORD = r"\b(?<!in-)(?<!in )(?:location|restaurant|store|market)s?\b"
+_VARIES = r"\b(?:var(?:y|ies)|differs?)\b"
+_FINE_PRINT = re.compile(
+    # participation is an offer's word by itself; a price, offer or special only when the line says where it varies
+    r"(?:\bparticipation\b[^.!?|\n•*]{0,50}?" + _VARIES + r"(?:[^.!?|\n]{0,30}?" + _PLACE_WORD + r")?"
+    r"|\b(?:prices?|pricing)\b[^.!?|\n•*]{0,50}?" + _VARIES + r"[^.!?|\n]{0,30}?" + _PLACE_WORD +
+    r"|\b(?:offers?|offerings|specials?|happy hour)\b"
+    r"(?:(?!\b(?:items?|selections?|flavou?rs?|ingredients?|[ap]m)\b|\b(?:times?|hours)\b(?!\s*(?:&|and|,)))[^.!?|\n•*]){0,50}?"
+    + _VARIES + r"[^.!?|\n]{0,30}?" + _PLACE_WORD +
+    r"|\bat participating (?:location|restaurant|store)s?\b)", re.I)
+_NOT_ITS_LINE = re.compile(r"alcohol|birthday|catering|part(?:y|ies)|add-on", re.I)      # (a line about another thing)
+# words that name no offer: "offers valid at participating locations" holds for the page, "ribs for $25 at ..." does not
+_ANY_OFFER = frozenset("all our these offers specials deals prices are is available valid good only dine in and takeout "
+                       "at".split())
+
+
+def page_lines(text: str) -> list[tuple[str, str | None]]:
+    """An excerpt's lines on where its prices or offers hold, each (the line itself, at most 120 characters; None, or for
+    a "participating" line with words of its own before it, those words: it names one offer). The words before a line are
+    never part of it (menu scraps). A line on opening hours, menu items or a price alone is none (no condition of an
+    offer), nor one on alcohol, parties, catering or add-ons."""
+    out = []
+    for m in _FINE_PRINT.finditer(text or ""):
+        head = re.split(r"[.!?|\n•*]", text[max(0, m.start() - 80):m.start()])[-1]       # (its sentence's start)
+        if _NOT_ITS_LINE.search(head + m.group(0)):
+            continue
+        one = m.group(0).lower().startswith("at participating") and \
+            not set(re.findall(r"[a-z0-9$]+", head.lower())) <= _ANY_OFFER
+        out.append((m.group(0).strip(" -:;,")[-120:], head if one else None))
+    return out
+
+
+def _line_names(words: str, row: dict) -> bool:
+    """The words before a line are this row's own: they state a price its title or quote states."""
+    said = " ".join([row.get("title") or ""] + [e.get("quote") or "" for e in row.get("evidence") or []])
+    price = re.compile(r"\$\s?(\d+(?:\.\d\d)?)")
+    return bool(set(price.findall(words)) & set(price.findall(said)))
+
+
 def _extract_rows(snips: list[dict], label: str, now: datetime, key: str) -> tuple[list[dict], dict]:
     """One no-web extraction call over a few page excerpts -> rows in CELL_SCHEMA's shape, each tied to the page and
     venue it came from (venue name, address, website and evidence URL are forced; a row citing none of our pages is
@@ -6053,6 +6281,7 @@ def _extract_rows(snips: list[dict], label: str, now: datetime, key: str) -> tup
                      evidence=[dict(e, kind="venue_site", source_date=None) for e in ev[:2]],
                      ended_or_uncertain=False, prev_ref=None, _from_page=True, _venue_id=v["venue_id"],
                      _cdn_hosts=[x["owned"]] if x.get("owned") else [],
+                     _file=(verify.host_of(x["url"]), x["file_says"]) if x.get("file_says") is not None else None,
                      _extractor=extractor_for(got.get("_by")))
             if got.get("_by"):
                 d["_by"] = got["_by"]
@@ -6080,6 +6309,13 @@ def _extract_rows(snips: list[dict], label: str, now: datetime, key: str) -> tup
     except Exception as ex:  # noqa: BLE001 - one failed batch loses its pages, not the pass
         meta["error"] = f"{type(ex).__name__}: {str(ex)[:120]}"
         print(f"  ! page extraction {key}: {meta['error']}", flush=True)
+    for x in snips:
+        lines = page_lines(x.get("text"))
+        for r in rows if lines else []:
+            if any(_url_key(e.get("url")) == _url_key(x["url"]) for e in r.get("evidence") or []):
+                said = next((line for line, of in lines if of is None or _line_names(of, r)), None)
+                if said:
+                    r.setdefault("price_note", said)
     return rows, meta
 
 
@@ -6310,6 +6546,9 @@ def _read_venue_sites(venue_ids: list[str], key: str, today: str, now: datetime,
                 for sn in part:     # (review) rows read but not written: no verdict on their pages either
                     sn.setdefault("_model_error", f"ingest_error: {type(ex).__name__}")
                 break
+        with_rows = [sn for sn in part if sn.get("_rows_final")]
+        if len({sn.get("venue_id") for sn in with_rows}) == 1:      # (site_reason) the rules' drops are this site's
+            with_rows[0]["_dropped"] = ing.get("dropped")
         return rows_, meta, ing
 
     with ThreadPoolExecutor(max(1, parallel)) as ex:
@@ -6353,7 +6592,7 @@ def _read_venue_sites(venue_ids: list[str], key: str, today: str, now: datetime,
             s["pages"] = [{"url": sn["url"], "venue_id": sn.get("venue_id"),
                            "stated": sn.get("_stated"), "covered_first": sn.get("_covered_first"),
                            "covered": sn.get("_covered"), "rows_first": sn.get("_rows_first"),
-                           "rows_final": sn.get("_rows_final"), "model_error": sn.get("_model_error"),
+                           "rows_final": sn.get("_rows_final"), "dropped": sn.get("_dropped"), "model_error": sn.get("_model_error"),
                            **({"known": True} if sn.get("_known") else {})}
                           for sn in s.pop("snips")]
             sites_out.append(s)
@@ -6752,6 +6991,7 @@ def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[f
                 # (round 8) a menu PDF the venue's own page links, stored on its site builder's file host
                 # (images.getbento.com, static1.squarespace.com): the menu reader passes that host as the venue's own
                 v["_owned_hosts"] = ([own] if own else []) + [h for h in raw.get("_cdn_hosts") or [] if h] + \
+                    ([raw["_file"][0]] if raw.get("_file") and file_is_own(con, raw["_file"][1], v) else []) + \
                     premises_hosts(con, v, [e.get("url") for e in d["_evidence"]])
                 if is_national(v.get("brand_key")) and not (ps_admit_of(key, raw).get("rewrite") and
                                                             "chain" in ps_admit_of(key, raw).get("lift", ["chain"])):
@@ -6982,7 +7222,7 @@ def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[f
             if want_prices:
                 to_capture[want_prices["url"]] = want_prices
             if scope == "venue" and _every_day_window(d) and not d.get("_menu_class") and not d.get("_fixed") and \
-                    "days_unstated" not in d["_basis"] and _hours_trusted(venues_mod.hours_mark(con, venue["venue_id"])):
+                    "days_unstated" not in d["_basis"] and hours_trusted(venues_mod.hours_mark(con, venue["venue_id"])):
                 from . import rank
                 d["days"] = rank.open_weekdays(venue, d.get("start_time"))   # "daily" at a venue shut on Tuesdays
             owner = d["venue_id"] if scope == "venue" else brand_key
@@ -7001,7 +7241,7 @@ def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[f
                 # the same offer twice in one run (the agent's row and our page read, or one offer split in two)
                 # (a high bar: two different offers worded alike, "buy a Sapporo, get sake for $2" and "buy a nigori,
                 # get a Sapporo half off", score 0.75 and must stay two; two happy hours in one window are one slot)
-                dup = max([o for o in this_run.get(owner, []) if scope != "brand" or not other_offer(d, o)],
+                dup = max([o for o in this_run.get(owner, []) if _groups(o) == _groups(d) and (scope != "brand" or not other_offer(d, o))],
                           key=lambda o: same_slot(d, o), default=None)
                 sc = same_slot(d, dup) if dup is not None else 0.0
                 both_hh = dup is not None and d.get("deal_type") == "happy_hour" == dup.get("deal_type")
@@ -7049,6 +7289,10 @@ def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[f
                 # rows on 2026-12-07, all but 6 from the screen path). Row-level test: its items and title count too
                 _bump(drops, "no_stated_offer")
                 continue
+            # (2026-12-23) a group's offer is no part of the offer for everyone: folded, its limit and price landed on that
+            # one (Chuck E. Cheese's military bundles on the family bundle). Another group than the row's: a row apart
+            if did in taken and any(o["deal_id"] == did and _groups(o) != _groups(d) for o in this_run.get(owner, [])):
+                did = hashlib.sha1(f"{did}:{sorted(_groups(d))}".encode()).hexdigest()[:16]
             if did in taken:            # the same slot twice in one run: one offer the agent split; fold it in
                 _merge_into(con, did, d, ev, trust, key)
                 _bump(drops, "merged")
@@ -7190,6 +7434,12 @@ def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[f
                        today) if expire else {"expired": 0, "rechecked": 0, "missed": 0}
     out.update(after)
     return out
+
+
+def _groups(d: dict) -> set[str]:
+    """The only people who can get this row (students, military ...); none when anyone can."""
+    t = d.get("_tags") or d.get("_onto") or onto_tags(d["title"], d.get("summary") or "", d, None, True, d.get("_basis") or ())
+    return {a for a in t.get("audience") or [] if ontology.restricted(a)}
 
 
 def _merge_into(con, did: str, d: dict, ev: list[dict], trust: str, key: str | None = None) -> None:
@@ -7561,16 +7811,10 @@ def page_repair(dry_run: bool = False, limit: int = 20000, budget_s: float = 360
                 con.execute("UPDATE deals SET status='expired', last_checked=? WHERE deal_id=?", (store.now_iso(), r["deal_id"]))
                 con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"rej:{r['deal_id']}", why[:200]))
             else:
-                con.execute("UPDATE deals SET days=?, start_time=?, end_time=?, valid_from=?, valid_to=?, last_checked=? "
-                            "WHERE deal_id=?", (json.dumps(after["days"]) if after["days"] else None, after["start_time"],
-                                                after["end_time"], after["valid_from"], after["valid_to"], store.now_iso(),
-                                                r["deal_id"]))
-                for m in markers:
-                    if m not in d["_markers"]:
-                        con.execute("DELETE FROM tags WHERE deal_id=? AND dim='basis' AND value=?", (r["deal_id"], m))
-                if windowed:
-                    from . import windows as _windows
-                    _windows.write_windows(con, r["deal_id"])
+                from . import windows as _windows
+                _windows.set_row(con, r["deal_id"], {
+                    "days": after["days"] or None, **{k: after[k] for k in ("start_time", "end_time", "valid_from", "valid_to")},
+                    "last_checked": store.now_iso()}, basis={m: False for m in markers if m not in d["_markers"]})
     if not dry_run:
         # every row whose page was read gets its serving tier again on today's page (atlas/tiers.py)
         from . import tiers as _tiers
@@ -7699,14 +7943,15 @@ def tags_for_stored(r: dict) -> dict[str, list[str]]:
             "country": country, "currency": currency, "origin": origin}
 
 
-def retag(dry_run: bool = False, dims: list[str] | None = None, add_only: bool = False) -> dict:
+def retag(dry_run: bool = False, dims: list[str] | None = None, add_only: bool = False, log: str = "") -> dict:
     """Re-tag every active deal deterministically (tags_for_stored). Returns {"deals": n, "deals_changed": n,
     "tags_added": n, "tags_removed": n, "by_dim": {dim: {"added": n, "removed": n}}, "examples": [...]}.
     dims: only these dimensions (["item"] after new ontology items; review of #23: a full retag of the live graph
     also re-derived 172 dayparts, 150 categories and 107 bases that ingest or the facet backfill had set). add_only:
     add what the tagger now finds and remove nothing (48 stored item tags, wine / beer / appetizer among them, are not
-    re-derived by today's tagger)."""
+    re-derived by today's tagger). log: a file that gets one JSON line per change, old and new (a dry run's too)."""
     con = store.connect()
+    lines = []
     rows = _stored_rows(con)
     added = removed = changed = 0
     by: dict[str, dict] = {}
@@ -7728,6 +7973,7 @@ def retag(dry_run: bool = False, dims: list[str] | None = None, add_only: bool =
             if not plus and not minus:
                 continue
             diff = True
+            lines.append({"deal_id": r["deal_id"], "dim": dim, "old": sorted(b), "new": sorted(a), "title": r["title"]})
             added += len(plus)
             removed += len(minus)
             s = by.setdefault(dim, {"added": 0, "removed": 0})
@@ -7739,6 +7985,9 @@ def retag(dry_run: bool = False, dims: list[str] | None = None, add_only: bool =
                 con.execute("DELETE FROM tags WHERE deal_id=? AND dim=?", (r["deal_id"], dim))
                 con.executemany("INSERT OR IGNORE INTO tags VALUES (?,?,?)", [(r["deal_id"], dim, x[:60]) for x in sorted(a)])
         changed += diff
+    if log:
+        with open(log, "a", encoding="utf-8") as f:      # before the commit: no change without its line
+            f.writelines(json.dumps(x) + "\n" for x in lines)
     if not dry_run:
         con.commit()
     return {"deals": len(rows), "deals_changed": changed, "tags_added": added, "tags_removed": removed, "by_dim": by,
@@ -7904,6 +8153,40 @@ def near_duplicate(a: dict, b: dict) -> bool:
                 (same_lead or words >= 0.5):
             return True
     return False
+
+
+_CLOCKS = re.compile(r"\b\d{1,2}(?::\d\d)?\s?(?:[ap]\.?m\b|[-\u2013](?=\s?\d{1,2}(?::\d\d)?\s?[ap]\.?m\b))", re.I)
+_FIGURES = re.compile(r"(\$?)\s?(\d+(?:\.\d+)?)(?:\s?[-\u2013]\s?\$?(\d+(?:\.\d+)?))?\s?(%?)")
+_NO_NEWS = {f"{d}{s}" for d in ("mon", "tue", "wed", "thu", "fri", "sat", "sun", "monday", "tuesday", "wednesday", "thursday",
+                                "friday", "saturday", "sunday", "weekday", "weekend") for s in ("", "s")} | {"day"}
+
+
+def _offer_words(title: str) -> set[str]:
+    """The words that say what is offered. "Hour" counts outside "happy hour" ("Martini hour"), and "all day" / "all
+    night" is one word: it says a longer time."""
+    t = re.sub(r"\ball[- ](day|night)\b", r"all\1", re.sub(r"\bhappy hours?\b", " ", (title or "").lower())).replace("$", " $")
+    return {w for w in _title_words(t) if w not in _NO_NEWS and not re.search(r"\d", w)} | set(re.findall(r"\bhour\b", t))
+
+
+def says_no_more(shown: dict, other: dict) -> bool:
+    """For a reader who has `shown`, the same place's `other` is a repeat: the same hours, no other days, and every
+    number (price, percent, count), clock window and word of its title is already in the shown one's ("Taco
+    tuesday$2.99 single taco, carnitas, carne asada or chicken. dine-in only" beside "$2.99 single tacos (carnitas, carne
+    asada or chicken) ..."). A price range does not say the prices inside it. Stricter than near_duplicate, which joins two
+    dishes at one price, and needs only what a listed row has; for leaving a line out of a list, never for writing."""
+    window = lambda r: (r.get("start_time"), r.get("end_time"))   # noqa: E731
+    if window(shown) != window(other) or shown.get("valid_to") != other.get("valid_to"):
+        return False
+    ds, do = shown.get("days"), other.get("days")
+    if (ds is None) != (do is None) or not _days_set(do) <= _days_set(ds):       # (None: every day, or none stated)
+        return False
+    a, b = str(shown.get("title") or ""), str(other.get("title") or "")
+    figures = lambda t: Counter((u, float(n), float(to or n), p) for u, n, to, p in _FIGURES.findall(_CLOCKS.sub(" ", t)))   # noqa: E731
+    words = _offer_words(b)
+    if not words and not (other.get("deal_type") and shown.get("deal_type") == other["deal_type"]):
+        return False                                       # ("Happy hour, Fri 4-6pm" repeats a happy hour only)
+    return not figures(b) - figures(a) and words <= _offer_words(a) and \
+        set(times_from_text(b)) <= {window(shown), *times_from_text(a)}
 
 
 _TWIN_NUM = re.compile(r"[$£€]\s?\d+(?:\.\d\d)?|\d+\s?%|\b\d+[- ]?(?:pc|piece)s?\b", re.I)
@@ -8832,6 +9115,8 @@ def brand_page_resting(con, url: str, now: datetime | None = None) -> str | None
 def _note_brand_page(con, url: str, p) -> None:
     """Record a refusal (or clear it once the page answers again)."""
     try:
+        if "resting" in str(getattr(p, "error", "") or ""):
+            return                                       # (answered from a rest, not by the site: nothing new)
         if _refused(p):
             st = _block_state(con, url) or {}
             n = int(st.get("n") or 0) + 1
@@ -9121,9 +9406,10 @@ def read_brand(brand_key: str, key: str, today: str, now: datetime, ingest_rows:
                                         r"\b1/2 (?:off|price)\b", ex, re.I):
                 continue                               # offer words with no price, discount or free item: nothing to extract
             kind = "press" if verify.classify(u) == "press" else "brand_site"
-            hint = next((p.get("offers_channels") for p in reg if p.get("url") == u), None)
+            page = next((p for p in reg if p.get("url") == u), {})
+            hint = page.get("offers_channels")
             snips.append({"url": u, "kind": kind, "page_kind": k, "date": date, "text": ex, "channels": hint or None,
-                          "participating": bool(_CAVEATS[1][1].search(text))})
+                          "regions": page.get("regions"), "participating": bool(_CAVEATS[1][1].search(text))})
         res["readable"] = len(snips)
         if not ingest_rows:
             res["_snips"] = snips
@@ -9533,6 +9819,8 @@ def _brand_extract(snips: list[dict], brand: str, now: datetime, key: str, res: 
                 res.setdefault("dropped_one_location", 0)
                 res["dropped_one_location"] += 1
                 continue
+            if x.get("regions") and not d.get("regions"):
+                d["regions"] = list(x["regions"])       # (2026-12-22) a page for named states (Razzoo's Texas happy hour)
             if x.get("participating") and not d.get("regions") and \
                     not _CAVEATS[1][1].search(f"{said} {d.get('price_note') or ''}"):
                 # (2026-11-18, review of PR #25) the page's fine print limits its offers to participating restaurants
@@ -9772,9 +10060,8 @@ def expire_brand_stale(today: str | None = None, dry_run: bool = False) -> dict:
             out["window_not_own"] += 1
             out["examples"].append(f"window not its own ({', '.join(fix)}): {r['brand_key']}: {r['title'][:60]}")
             if not dry_run:
-                con.execute(f"UPDATE deals SET {', '.join(f'{k}=NULL' for k in fix)} WHERE deal_id=?", (r["deal_id"],))
                 from . import windows
-                windows.write_windows(con, r["deal_id"])
+                windows.set_row(con, r["deal_id"], dict.fromkeys(fix))
     rows = [dict(r) for r in con.execute("SELECT * FROM deals WHERE scope='brand' AND status='active'")]
     ev = store.deal_evidence(con, [r["deal_id"] for r in rows])
     gone, fixes = [], []

@@ -1,7 +1,7 @@
 """Write the seed files: data/seed/chain_seed.json (top 1,000 chains, probe verdicts for the top 300) and the local
 seed (full ranked pool, outside the repo). (2026-12-08: the small summary once written to data/seed/ is gone; nothing
 read it.)"""
-import collections, json, os, sys
+import json, os, sys
 SC, REPO, DATA = sys.argv[1], sys.argv[2], sys.argv[3]
 chains = json.load(open(f"{SC}/chains_all.json"))[:1000]
 probe, cls, wb = {}, {}, {}

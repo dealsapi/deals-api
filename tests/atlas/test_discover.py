@@ -64,7 +64,7 @@ _spec = _ilu.spec_from_file_location("dealfinder.atlas.venues_real", os.path.joi
 _real_venues = _ilu.module_from_spec(_spec)
 sys.modules["dealfinder.atlas.venues_real"] = _real_venues
 _spec.loader.exec_module(_real_venues)
-for _name in ("hours_from_page", "_hours_from_ld", "_hours_sane", "closure_from_page", "closed_days_from_page", "set_site_hours",
+for _name in ("hours_from_page", "_hours_from_ld", "_hours_sane", "closure_from_page", "closed_days_from_page", "open_days_from_page", "set_site_hours",
               "hours_source", "_addr_key", "_street_core", "_NAME_ABBR", "HOURS_META", "hours_read", "hours_mark",
               "same_business", "_fold_name", "_NAME_STOP",                    # (tier rule v11: tiers.same_brand)
               "set_hours_doubt", "_mark_src", "_week", "hours_differ", "_hours_text", "street_on_page", "_same_addr"):
@@ -2309,7 +2309,7 @@ def test_round6_hours_against_confirmed_deals():
     for vid, h in hrs.items():
         con.execute("UPDATE venues SET opening_hours=? WHERE venue_id=?", (h, vid))
     mark = lambda vid, **kw: con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("hours:" + vid, json.dumps(kw)))  # noqa: E731
-    mark("node/1", src="site", url="u", closed=[0, 1])
+    mark("node/1", src="site", url="u", closed=[0, 1], closed_own=True)
     mark("node/2", src="site", url="u")
     mark("node/4", src="site", url="u")                                   # Mon-Thu "off" only because the block names Fri-Sun
     mark("node/5", src="site", url="u")
@@ -5154,7 +5154,7 @@ def test_a_model_failure_is_never_a_screen_verdict_and_the_usage_limit_stops_the
         assert "https://tapone.example/" not in pw and "https://taptwo.example/" not in pw, pw
         assert pw["https://plainthree.example/"]["error"] == "no_offers", "no offer words: no model call, a verdict"
         assert tot.get("model_retry") == 2 and tot["reasons"] == {"no_offers": 1}, tot
-        assert not st["failed"], "our failure is not counted towards the site's 'failed'"
+        assert "failed" not in tot["reasons"], "our failure is not the site's 'failed'"
         assert st["stopped"] == "usage_limit", st
         sw = discover._sweep_state(con, store.cell_of(LAT, LON))["v"]
         assert "node/81" not in sw and "node/82" not in sw and sw["node/83"][1] == "n", sw
@@ -5915,6 +5915,138 @@ def test_force_agent_only_for_named_brands():
     finally:
         discover.run_brand = orig
     assert seen[0] == ("arbys", True) and all(f is False for _k, f in seen[1:]), seen
+
+def test_sweep_works_out_each_pages_text_once():
+    """(2026-12-21) _sweep_site asked for a page's visible text and offer excerpt again after every further page: once
+    per page now, with the same excerpts."""
+    import asyncio
+    from collections import Counter
+    from dealfinder.atlas import verify
+    W = "https://oncetext.example"
+    offer = "<p>Happy hour Mon-Fri 4-6pm: $5 drafts and $6 wine at the bar.</p>"
+    links = "".join(f'<a href="/{x}/">{x}</a>' for x in ("happy-hour", "specials", "menu", "events", "drinks", "lunch"))
+    pages = {W + "/": f"<html><title>Once</title><body>{links}{offer}</body></html>"}
+    for x in ("happy-hour", "specials", "menu", "events", "drinks", "lunch"):
+        pages[f"{W}/{x}/"] = f"<html><body><h1>{x}</h1>{offer.replace('drafts', x)}</body></html>"
+
+    async def get(u, _deadline):
+        out = verify._P(u, 200, pages.get(u, ""), "text/html", None if u in pages else "HTTP 404")
+        out.final_url = u
+        return out
+    v = {"venue_id": "node/once", "name": "Once", "addr": "1 Main St", "lat": LAT, "lon": LON, "opening_hours": None}
+    seen, real = Counter(), D._visible
+    D._visible = lambda raw: (seen.update([raw]), real(raw))[1]
+    try:
+        r = asyncio.run(D._sweep_site(get, {"url": W + "/", "venues": [v]}, {}, asyncio.Semaphore(1),
+                                      time.monotonic() + 20, (LAT, LON), []))
+    finally:
+        D._visible = real
+    assert r["code"] == "d" and len(r["snips"]) == r["pages_read"] >= 6, (r["code"], len(r["snips"]), r["pages_read"])
+    home = seen.pop(pages[W + "/"])      # (the usable-website check reads the home page's text for itself)
+    assert home <= 2 and set(seen.values()) == {1}, (home, seen.values())
+
+
+def test_a_file_the_venues_own_page_links_is_its_own():
+    """(2026-12-22) SaltBird's happy hour (a PDF on Webflow's file host) and Sabor a Mexico's lunch special (one on
+    their builder's S3 bucket) were read, extracted right and dropped as `untrusted`: nothing told ingest that the venue's own
+    page links the file. A page of the site itself carries no such mark."""
+    import asyncio
+    from dealfinder.atlas import discover as D, verify
+    W, pdf = "https://saltbird.example", "https://cdn.prod.website-files.com/6a04/6aa9_SLTBRD-HH.pdf"
+    pages = {W + "/": f'<title>Salt Bird</title><p>Salt Bird, 1 Main St</p><a href="/menu">Menu</a><a href="{pdf}">Happy Hour</a>' + "<p>x</p>" * 60,
+             W + "/menu": "<p>happy hour mon-fri 3pm-5pm $5 drafts</p>",
+             pdf: "happy hour tue-fri 4-6pm snacks $10 fried green tomatoes cocktails $6"}
+
+    async def get(u, dl):
+        out = verify._P(u, 200, pages.get(u, ""), "text/html", None if u in pages else "HTTP 404")
+        out.final_url = u
+        return out
+    v = {"venue_id": "node/sb", "name": "Salt Bird", "addr": "1 Main St", "lat": LAT, "lon": LON, "website": W + "/",
+         "opening_hours": None}
+    r = asyncio.run(D._sweep_site(get, {"url": W + "/", "venues": [v]}, {}, asyncio.Semaphore(1),
+                                  time.monotonic() + 20, (LAT, LON), []))
+    says = {x["url"]: x["file_says"] for x in r["snips"]}
+    assert says == {pdf: "", W + "/menu": None}, (r["code"], says)
+    assert D.file_is_own(store.connect(), "", v)
+    assert verify.classify(pdf, {**v, "_owned_hosts": [verify.host_of(pdf)]}) == "venue_site" and verify.classify(pdf, v) == "other"
+
+
+def test_a_linked_file_of_another_business_or_branch_is_not_the_venues():
+    """(2026-12-22, review of #369) A venue's page links its neighbour's and its sister branches' files too: Ricochet's
+    links Buffalo State Pizza's menu, Pluckers' Grapevine page every branch's drinks."""
+    from dealfinder.atlas import discover as D
+    con = store.connect()
+    f = "https://cdn.prod.website-files.com/6a04/6b16df17f4dc845198579981_"
+
+    def own(text, name, venue, **kw):
+        v = {"venue_id": "node/fo", "lat": 1.0, "lon": 1.0, "addr": "1720 McGee Street, Kansas City", "website":
+             "https://www.ricochetsocial.com/", "name": venue, **kw}
+        return D.file_is_own(con, D.file_says(text, f + name, v), v)
+    pizza = "pizza & co 1815 wyandotte st kansas city mo 64108 15% off your order"
+    assert not own(pizza, "menu.pdf", "Ricochet")                                           # another address in full
+    assert not own("happy hour 3-6pm $5 | graciesrooftopbar.com", "menu.pdf", "Ricochet")   # another business's site
+    assert not own("happy hour 3-6pm $5", "ADC_Menu.pdf", "Ricochet")                       # another's initials
+    assert own("ricochet 1720 mcgee street kansas city, mo 64108 happy hour $5", "menu.pdf", "Ricochet")
+    assert own("wine: 8 11 22 mother road 8 tower station $9", "menu.pdf", "Ricochet"), "a wine list is no address"
+    # names nobody: the site's one place, not a branch or outlet page, nor a hotel's bar
+    assert own("happy hour 3-6pm $5", "RS-HH.pdf", "Ricochet")
+    kc = "https://www.ricochetsocial.com/locations/grapevine"
+    assert not own("happy hour 3-6pm $5", "rio-grande-drink-menu.pdf", "Ricochet", website=kc)
+    assert own("happy hour 3-6pm $5", "grapevine-drink-menu.pdf", "Ricochet", website=kc)
+    hotel = dict(website="https://www.thetremonthouse.com")
+    assert not own("golden hour 4-7pm $6", "rtb-golden-hour.pdf", "Toujouse Bar At The Tremont", **hotel)
+    assert own("happy hour 3-6pm $5", "toujouse-happy-hour.pdf", "Toujouse Bar At The Tremont", **hotel)
+    # words are not initials: menu and calendar words, a name all in capitals, the venue's own initials
+    for name in ("HAPPY%20HOUR%20MENU.pdf", "DAILY%20SPECIALS.pdf", "DINNER_2026.pdf", "HAPPY_Hour.pdf", "LUNCH_Fall.pdf", "BAR%20MENU.pdf",
+                 "NYE-Menu.pdf", "RRS%20Lunch.pdf"):
+        assert own("snacks $10 cocktails $6", name, "Ricochet"), name
+    for name in ("ADC_CoreMenu.pdf", "TULU_Print.pdf", "BG-Food.pdf", "ADC%20MENU.pdf"):
+        assert not own("snacks $10 cocktails $6", name, "Ricochet"), name
+    # the menu designer's address at the foot is not another business's; one at the top is
+    foot = "ricochet dinner " + "steak frites $28 " * 30
+    assert own(foot + "softcafe.com", "menu.pdf", "Ricochet") and not own("graciespub.com " + foot, "menu.pdf", "Ricochet")
+    # the branch's own street, or one long word of its page, in the file's name
+    two = dict(website="https://www.ricochetsocial.com/locations/los-altos-colonnade")
+    assert own("chai $4", "Ricochet-Colonnade-Menu.pdf", "Ricochet", **two)
+    assert not own("chai $4", "Ricochet-Marston-Menu.pdf", "Ricochet", **two)
+    # the same place twice on our map is one place
+    con.execute("INSERT INTO venues (venue_id, name, norm_name, lat, lon, cell, website, addr) VALUES ('node/fo3', 'Ricochet Bar', "
+                "'ricochet bar', 1.01, 1.01, 'c', 'https://www.ricochetsocial.com/', '1720 McGee St')")
+    con.commit()
+    assert own("happy hour 3-6pm $5", "RS-HH.pdf", "Ricochet")
+    # another place of the same site on the map
+    con.execute("INSERT INTO venues (venue_id, name, norm_name, lat, lon, cell, website) VALUES "
+                "('node/fo2', 'Ricochet', 'ricochet', 2.0, 2.0, 'c', 'https://www.ricochetsocial.com/')")
+    con.commit()
+    assert not own("happy hour 3-6pm $5", "RS-HH.pdf", "Ricochet")
+
+
+def test_excerpt_keeps_a_priced_happy_hour_list_without_hours():
+    """(2026-12-22) Marche's menus page: the happy-hour section lists prices and no hours (they are on the home page),
+    so the excerpt sent to the model left the section out. It is kept, up to the next section, on a page that is sent
+    anyway; it does not by itself send a page. A menu bar's "happy hour" over a dinner menu adds nothing (review of
+    #369)."""
+    from dealfinder.atlas import discover as D
+    dinner = "dinner " + " ".join(f"plate number {i} with seasonal greens $2{i % 10}" for i in range(60))
+    hh = "ruby port $12 happy hour snacks olives $5 roasted hazelnuts $5 cocktails $9 draft beer $6 house wine $8"
+    lunch = "lunch special monday to friday 11am-2pm soup and half sandwich $14"
+    far = " ".join(f"about our story part {i}" for i in range(60))
+    sig = D.deal_signal(f"{hh} {dinner} {far} {lunch}")
+    assert "lunch special" in sig and "roasted hazelnuts $5" in sig and "house wine $8" in sig, sig
+    assert "plate number 1 " not in sig, "the next section stays out"
+    assert D.deal_signal(f"{hh} {dinner}") is None
+    plain = D.deal_signal(f"{far} {lunch}")
+    for bar in ("menus lunch dinner happy hour brunch starters", "drinks happy hour kids", "house coffee $4 bottomless"):
+        got = D.deal_signal(f"{bar} {dinner} {far} {lunch}")
+        assert "plate number" not in got and len(got) <= len(plain) + 40, (bar, got[:200])
+    # words inside another word, loyalty points, a sentence, and a tab's name over the ordinary menu are no price list
+    for no in ("coppertail brewing night swim $7.00 porter $8 leaven $9 rudolph nitro $10", "100 points on sign up $5 2x points at "
+               "happy hour $15 off your birthday $10 off $5 off", "tacos $4 are available off of happy hour too! asada $1 salad $16 bowl $15",
+               "oysters $20 happy hour prawn cocktail $28 crab cocktail $26 lobster $13"):
+        assert D.deal_signal(f"port $12 {no} {far} {lunch}") == D.deal_signal(f"port $12 {far} {lunch}"), no
+    # one price after the words is no list
+    assert "olives" not in D.deal_signal(f"port $12 happy hour olives $5 {dinner} {far} {lunch}")
+
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

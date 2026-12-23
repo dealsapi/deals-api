@@ -31,7 +31,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 
 from . import evidence_units as E, extraction_ledger as L, page_set as P
 

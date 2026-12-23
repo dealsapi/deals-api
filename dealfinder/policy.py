@@ -6,8 +6,22 @@ only data received on or after it may ever be sold (owner, 2026-12-15): anything
 must take its cutoff from here (the market-data bank's POLICY_EFFECTIVE should be this value, not a second literal).
 Empty until deployed: the pages then say "the day this version was first published", and nothing may be banked.
 """
-POLICY_EFFECTIVE = "2026-12-16"
-POLICY_VERSION = "2026-12-15"    # the version date shown on the pages; change it with any change of substance
+from datetime import date as _date, timedelta as _timedelta
+
+# (2026-12-22, an internal legal note (not published)) moved from 2026-12-16 with this version: demand records
+# made before it are never sold or licensed (market.export leaves them out). It must not be
+# earlier than the day this version is live on dealsapi.dev: if the deploy slips, move it later in its commit.
+# ONE edit: the version shown on the pages, the bot page's change note and the label of the Terms to come all follow this date
+POLICY_EFFECTIVE = "2026-12-23"
+POLICY_VERSION = POLICY_EFFECTIVE    # the version date shown on the pages; it moves with any change of substance
+# the date of the bot page's change note on training: the day it goes live, with this version. When a later version moves
+# the dates above, write the old date here as a literal: the change was made once
+CORRECTION_DATE = POLICY_EFFECTIVE
+# (owner, 2026-12-22) "" = no model of ours is trained on page text: the bot page says so, page_store.training_text gives nothing
+# and the training scripts stop (lab/finetune/common.py may_train). A day here ("YYYY-MM-DD") would allow copies first read
+# from that day on. Before that: say it on the bot page first, as the page promises, and edit the Cloudflare entry
+# (docs/VERIFIED-BOT.md "Before we train on page text")
+TRAINING_TEXT_FROM = ""
 
 # (2026-12-21, docs/DECISIONS.md "Terms: certainty clause for plain wording") A change to the Terms under notice. Terms
 # section 14 promises a notice on /terms and in /llms.txt at least TERMS_NOTICE_DAYS days before a change that adds to a
@@ -17,7 +31,10 @@ POLICY_VERSION = "2026-12-15"    # the version date shown on the pages; change i
 # later in the deploy commit, never earlier. Keep both dates after the change applies: they are then the Terms' version
 # line. The Terms only: /privacy and the data cutoff keep POLICY_VERSION and POLICY_EFFECTIVE, which this does not move.
 TERMS_NOTICE_DAYS = 30
-TERMS_NEXT_VERSION = "2026-12-21"
+TERMS_NOTICE_SINCE = "2026-12-22"    # the day the notice was seen live on dealsapi.dev; its wording has not changed since
+
+TERMS_NEXT_VERSION = (_date.fromisoformat(POLICY_VERSION) + _timedelta(days=1)).isoformat()   # under notice since
+# 2026-12-21; the label is the day after POLICY_VERSION, so it always follows it
 TERMS_NEXT_EFFECTIVE = "2027-01-25"
 
 # (2026-12-21, dealfinder/growth.py) the usage log's two switches, "YYYY-MM-DD" (from 00:00 UTC that day); empty = off.

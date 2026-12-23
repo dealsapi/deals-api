@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "deals-api": {
+      "type": "http",
+      "url": "https://api.dealsapi.dev/mcp/claude-directory"
+    }
+  }
+}

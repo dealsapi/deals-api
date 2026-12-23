@@ -1,32 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-label="Deals API: happy hours and restaurant deals near you">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-label="Deals API: restaurant and bar deals near you, food first">
   <title>Deals API</title>
-  <defs>
-    <radialGradient id="glow" cx="0.82" cy="0.42" r="0.55">
-      <stop offset="0" stop-color="#ff5a4e" stop-opacity="0.32"/>
-      <stop offset="1" stop-color="#2a0e17" stop-opacity="0"/>
-    </radialGradient>
-    <filter id="soft" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="6"/></filter>
-  </defs>
-  <rect width="1200" height="630" fill="#2a0e17"/>
-  <rect width="1200" height="630" fill="url(#glow)"/>
-  <!-- a loose street grid, tilted like Manhattan's -->
-  <g transform="rotate(-29 960 300)" stroke="#fbe9dc" stroke-opacity="0.09" stroke-width="2">
-    <path d="M700 -200 V900 M780 -200 V900 M860 -200 V900 M940 -200 V900 M1020 -200 V900 M1100 -200 V900 M1180 -200 V900 M1260 -200 V900"/>
-    <path d="M600 40 H1400 M600 110 H1400 M600 180 H1400 M600 250 H1400 M600 320 H1400 M600 390 H1400 M600 460 H1400 M600 530 H1400"/>
+  <!-- the site's receipt; no deal and no date on it, so nothing here goes stale -->
+  <rect width="1200" height="630" fill="#c4c7c9"/>
+  <rect x="220" width="760" height="630" fill="#fdfdfb"/>
+  <g font-family="Iosevka,Menlo,monospace" font-size="32" fill="#1b1b1d">
+    <text transform="translate(646 118) scale(1 1.6)" text-anchor="middle" font-size="76" font-weight="700">DEALS API</text>
+    <text x="600" y="178" text-anchor="middle">Restaurant and bar deals near you</text>
+    <path d="M270 204H930" stroke="#77787c" stroke-width="2" stroke-dasharray="8 6"/>
+    <text x="270" y="250" font-weight="700">LUNCH SPECIALS</text><text x="930" y="250" text-anchor="end">on today</text>
+    <text x="270" y="298" font-weight="700">TACO TUESDAYS, WING NIGHTS</text><text x="930" y="298" text-anchor="end">by day</text>
+    <text x="270" y="346" font-weight="700">HAPPY HOURS</text><text x="930" y="346" text-anchor="end">with their hours</text>
+    <text x="270" y="394" font-weight="700">SOURCE</text><text x="930" y="394" text-anchor="end">the restaurant's own page</text>
+    <path d="M270 432H930M270 438H930M270 524H930M270 530H930" stroke="#1b1b1d" stroke-width="2"/>
+    <text x="270" y="492" font-weight="700">COST OF A CALL</text><text x="930" y="502" text-anchor="end" font-size="64" font-weight="700">$0.00</text>
+    <text x="600" y="586" text-anchor="middle" font-size="27">dealsapi.dev: free API + MCP server for AI agents</text>
   </g>
-  <g>
-    <circle cx="905" cy="215" r="22" fill="#ff5a4e" filter="url(#soft)"/><circle cx="905" cy="215" r="11" fill="#ff5a4e"/>
-    <circle cx="1010" cy="300" r="20" fill="#ff5a4e" filter="url(#soft)"/><circle cx="1010" cy="300" r="10" fill="#ff5a4e"/>
-    <circle cx="960" cy="395" r="9" fill="#f6b38a"/><circle cx="1085" cy="190" r="9" fill="#f6b38a"/>
-    <circle cx="850" cy="330" r="8" fill="#c96b7a"/><circle cx="1110" cy="420" r="8" fill="#c96b7a"/>
-    <circle cx="1040" cy="510" r="9" fill="#f6b38a"/><circle cx="880" cy="480" r="8" fill="#c96b7a"/>
-  </g>
-  <g font-family="'Avenir Next Condensed','Helvetica Neue',Arial,sans-serif" fill="#fbe9dc">
-    <circle cx="92" cy="104" r="14" fill="#ff5a4e"/>
-    <text x="122" y="118" font-size="44" font-weight="700" letter-spacing="1">Deals API</text>
-    <text x="78" y="278" font-size="92" font-weight="800">Happy hours near you,</text>
-    <text x="78" y="378" font-size="92" font-weight="800" fill="#ff5a4e">on right now.</text>
-    <text x="80" y="460" font-size="34" font-weight="500" fill="#f6b38a">Read from each venue's own website. Checked every morning.</text>
-    <text x="80" y="560" font-size="30" font-weight="600" fill="#fbe9dc" fill-opacity="0.85">dealsapi.dev  ·  free API + MCP server for AI agents</text>
-  </g>
+  <g transform="translate(350 22) scale(1.62)"><path d="M32 4C19 4 11 13 11 24.5C11 38 32 60 32 60S53 38 53 24.5C53 13 45 4 32 4Z" fill="#1a1a1c"/><path d="M22 12H42V34L39.5 37L37 34L34.5 37L32 34L29.5 37L27 34L24.5 37L22 34Z" fill="#fdfdfb"/><path d="M26 18H38M26 23H38M26 28H33" stroke="#1a1a1c" stroke-width="2.4" stroke-linecap="round"/></g>
 </svg>

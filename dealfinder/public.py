@@ -4,13 +4,17 @@ Every value an internet caller can send passes through here before it reaches at
 caps, numbers have ranges, enums are checked. Bad input raises BadInput, which the HTTP layer turns into a 400 JSON
 body and the MCP layer into a tool error; neither shows a stack trace.
 """
+import contextvars
 import math
 import os
 import re
 import time
 from datetime import datetime
 
+from . import who
 from .atlas import plain as _plain
+
+WITH_ALTERNATIVES: contextvars.ContextVar[bool] = contextvars.ContextVar("with_alternatives", default=False)   # the website draws them
 
 MAX_STR = 200
 MAX_MONEY = 1000.0
@@ -27,9 +31,6 @@ class BadInput(ValueError):
         if is_unsupported(self):
             b.update(unsupported_answer(self))
         return b
-
-
-METRO_SHORT = {"New York": "NYC", "San Francisco": "SF", "Los Angeles": "LA"}
 
 
 def _one_market_event(fn):
@@ -51,29 +52,11 @@ def is_unsupported(e: Exception) -> bool:
 
 def unsupported_answer(e: BadInput, place_text: str | None = None) -> dict:
     """An unsupported place gets an answer the agent can relay (UX review 7.9), not just an error: mode and error code
-    `unsupported_area`, a one-line `say`, and the supported metros/areas."""
-    msg = str(e)
-    metros = (e.extra.get("supported_metros") if isinstance(e, BadInput) else None) or supported_metros()
-    names = [METRO_SHORT.get(m, m) for m in metros]
-    cover = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
-    place_text = place_text or getattr(e, "place_text", None)
-    where = place_text.strip()[:40] if place_text and place_text.strip() else "that location"
-    if where.islower() and where != "that location":
-        where = where.title()  # "austin" -> "Austin"
-    say = f"We cover {cover} so far; nothing for {where} yet, so we can't price food there."
-    from .geo import metro_named
-    metro = metro_named(place_text) if place_text else None
-    if metro:
-        # a place inside a metro we cover (UX final review item 8): never "nothing for Wrigley Field yet"
-        from .web import CITY, CITY_HOODS, HOODS
-        from .geo import LANDMARKS
-        areas = [LANDMARKS[HOODS[h][1]][2].split(",")[0].split(" (")[0] for h in CITY_HOODS[metro]]
-        al = ", ".join(areas[:-1]) + " and " + areas[-1] if len(areas) > 1 else areas[0]
-        say = (f"{where} isn't one of our areas yet. Within {CITY[metro]} we cover {al}; send one of those or a "
-               "lat/lon and we'll search around it.")
-    return {"mode": "unsupported_area", "error": "unsupported_area", "say": say, "message": msg,
-            "supported_metros": metros, **({"supported_areas": e.extra["supported_areas"]}
-                                           if isinstance(e, BadInput) and e.extra.get("supported_areas") else {})}
+    `unsupported_area` and a one-line `say`: what was not found and what to send."""
+    where = " ".join((place_text or getattr(e, "place_text", None) or "").split())[:40]
+    say = (f"We couldn't find {chr(39) + where + chr(39) if where else 'that place'}. Add its city and state, or send a ZIP code or lat and "
+           "lon.")
+    return {"mode": "unsupported_area", "error": "unsupported_area", "say": say, "message": str(e)}
 
 
 def text(v, name: str, maxlen: int = MAX_STR, required: bool = False) -> str | None:
@@ -119,11 +102,6 @@ def enum(v, name: str, allowed: set, default: str) -> str:
     if v not in allowed:
         raise BadInput(f"unknown {name}; allowed: {', '.join(sorted(allowed))}")
     return v
-
-
-def supported_metros() -> list[str]:
-    from .web import CITY
-    return [CITY[c] for c in CITY]
 
 
 _NOT_A_PLACE = re.compile(r"[<>{}\[\]|\\^`\"=;$%*~]|://|\bjavascript:", re.I)
@@ -179,7 +157,7 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
         if not got or got.get("lat") is None or got.get("unavailable"):
             raise BadInput(f"could not find ZIP {zip5}: it is not a ZIP code area in the 50 states or DC in the Census "
                            "ZIP file (a PO-box-only or new ZIP has none, and words naming another state or city do "
-                           "not match); send a street address, a neighbourhood and city, or lat and lon",
+                           "not match); send a neighbourhood and city, or lat and lon",
                            error="zip_not_found", place_text=t)
         if info is not None:
             # (review of #86) the ask searches the ZIP's own extent, and the answer says the area is the ZIP
@@ -191,8 +169,8 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
         # full street address. Never sent to Nominatim and never guessed: asked
         z = _zcta.zip_tokens(t)
         raise BadInput(f"'{t}' could be a ZIP code ({', '.join(z[:2])}) or part of a street address. Send the ZIP alone "
-                       "(\"ZIP " + z[0] + "\"), or the full address with its street type and city (\"10001 Westheimer "
-                       "Rd, Houston, TX\"), or lat and lon", error="zip_or_address", place_text=t)
+                       "(\"ZIP " + z[0] + "\")" + (", or the full address with its street type and city (\"10001 "
+                       "Westheimer Rd, Houston, TX\")" if geocoding_enabled() else "") + ", or lat and lon", error="zip_or_address", place_text=t)
     from .atlas import places as _pl
     abroad = _pl.abroad(t)
     if abroad:
@@ -212,6 +190,12 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
         eg = f" (\"{_pl.label(big)}\")" if big else ""
         raise BadInput(f"'{t[:60]}' is a whole state. Name a city, town, neighbourhood or ZIP code in it{eg}, or send lat "
                        "and lon.", error="whole_state", place_text=t)
+    got = _in_new_york(t, city, info)
+    if got is not None:
+        return got
+    if not (city and city["place"]) and _pl.bare(t).split()[-1:] == ["airport"]:
+        # never the one airfield of that name ("Sky Harbor Airport" is Anchorage's), nor a city in the words
+        raise BadInput(f"'{t[:60]}' needs its city, as in \"Sky Harbor Airport, Phoenix, AZ\"; or send lat and lon", place_text=t)
     if city and city["place"] is not None and not city["head"] and \
             (city["place"].get("alias") or city["place"].get("kind") == "a" or city["state"]):
         # (and a city named with its state, "Long Beach, CA": the Census place, offline, before the gazetteer, whose
@@ -220,6 +204,11 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
         # "Philly", "the Strip", "Brooklyn"): atlas/places.py ALIASES, before the gazetteer, labelled with the full
         # name it was read as ("Las Vegas, NV")
         return _city_answer(city["place"], info)
+    if city and city["place"] is not None and city["head"]:
+        # "Las Vegas Strip, Las Vegas, NV": the head inside that city, else the city's centre (never a 400). (2026-12-22)
+        # before the gazetteer below, which finds a name anywhere in the words: "Oakland Zoo, Oakland, CA" was answered
+        # as Oakland and "4545 La Jolla Village Dr, San Diego, CA" as La Jolla, neither saying so
+        return _head_in_city(t, city, info)
     try:
         from .geo import _landmark
         hit = _landmark(t)
@@ -229,6 +218,8 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
         from .atlas import store as _st
         if _st.haversine_m(near[0], near[1], float(hit[0]), float(hit[1])) > NEAR_PLACE_KM * 1000:
             hit = None                   # the built-in gazetteer knows another city's place by this name: ask the map
+    if hit and not geocoding_enabled() and near is None and not (city and city["place"]):
+        return _offline_city(t, None, info, hit=hit)
     if hit:
         # The gazetteer gives an area's centroid, which can sit away from where its venues are ("Pacific Beach,
         # San Diego" is 1.3 km inland of the bar strip). When geocoding is on, let the map geocoder refine it:
@@ -243,22 +234,18 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
     # (2026-11-30) a US city or town, offline (atlas/places.py: every Census place, with a centre): "Las Vegas, NV",
     # "Las Vegas, Nevada", "las vegas nv", and "Las Vegas" alone (a benchmark city far larger than its namesakes).
     # Never Nominatim, so a city answers past its 10-a-minute / 50-a-day ceiling and with geocoding off
-    if city and city["place"] is not None and not city["head"]:
-        return _city_answer(city["place"], info)
     if city and city["place"] is not None:
-        # "Las Vegas Strip, Las Vegas, NV": the head inside that city, else the city's centre (never a 400)
-        return _head_in_city(t, city, info)
+        return _city_answer(city["place"], info)
     if not geocoding_enabled():
-        if city and not city["head"]:
-            return _offline_city(t, city, info)
+        got = _offline_city(t, city, info, near) if "," not in t else None
+        if got is not None:
+            return got
         if _pl.misspelt(t) is not None:
             return _city_answer(_pl.misspelt(t), info)
-        from .geo import supported_areas
-        # (2026-12-16) ZIPs and US cities answer here too (above): said, so a caller is not told only the areas
-        raise BadInput(f"unsupported {name}: this server does not look up business names or street addresses; send "
-                       "lat and lon, a US ZIP code (\"92130\"), a US city (\"San Diego, CA\"), or one of the named "
-                       "areas", place_text=t, supported_metros=supported_metros(),
-                       supported_areas=supported_areas())
+        # (2026-12-16) ZIPs and US cities answer here too (above): said
+        raise BadInput(f"unsupported {name}: we could not find it; a spot or street address needs its city and "
+                       "state (\"Union Station, Chicago, IL\"); or send lat and lon, a US ZIP code (\"92130\") or "
+                       "a US city (\"San Diego, CA\")", place_text=t)
     try:
         from .atlas import search as S
         got = S.geocode(t, near=near)       # {"lat","lon","label","ambiguous","alternatives"} from either geocoder shape
@@ -331,49 +318,183 @@ def _city_answer(p: dict, info: dict | None, note: dict | None = None) -> tuple[
     return p["lat"], p["lon"], _pl.label(p)
 
 
-def _offline_city(t: str, city: dict, info: dict | None) -> tuple[float, float, str]:
-    """A bare name the map geocoder did not settle (not asked, not answering, nothing found): the one place of that
-    name answers; several are a "which one?" question, asked offline ("Springfield": IL, MO, MA, ...)."""
+def _offline_city(t: str, city: dict | None, info: dict | None, near=None, hit=None) -> tuple[float, float, str] | None:
+    """A bare name, read offline from our own tables (places.readings). With the caller's position, the reading near
+    it. Else the one far likelier than the rest ("West Village": New York's), the others in info["alternatives"], so
+    the answer says which was used; several like ones are a "which one?" question ("Springfield", "Koreatown").
+    hit: the point the built-in gazetteer reads the name as; it stands, its rivals are said. None: no table has it."""
     from .atlas import places as _pl
-    cands = city["candidates"]
-    if len({c["state"] for c in cands}) == 1:
-        return _city_answer(cands[0], info)
-    alts = [{"label": _pl.label(c), "lat": c["lat"], "lon": c["lon"]} for c in cands[:6]]
-    names = "; ".join(a["label"] for a in alts)
-    raise BadInput(f"'{t[:60]}' could be more than one place: {names}. Say which one (add the state), or send lat and "
-                   "lon.", error="ambiguous_place", place_text=t, alternatives=alts)
+    cands = city["candidates"] if city else []
+    got = _pl.readings(t) or (_pl.readings(cands[0]["name"]) if cands else [])
+    pick = None
+    if near is not None:
+        pick = min((r for r in got if _pl.km(*near, r["lat"], r["lon"]) <= NEAR_PLACE_KM),
+                   key=lambda r: _pl.km(*near, r["lat"], r["lon"]), default=None)
+    elif hit:
+        pick = {"lat": float(hit[0]), "lon": float(hit[1]), "label": str(hit[2])}
+        got = [r for r in got if r["sure"] and r["kind"] != "town"]
+    else:
+        pick = _pl.far_likelier(got)
+        if not pick and len({c["state"] for c in cands}) == 1 and got and not any(r["kind"] == "city" for r in got) and \
+                not _pl.rivals(got, cands[0]):
+            others = [r for r in got if r["kind"] != "town"]
+            if info is not None and others:
+                info.update(text=t, alternatives=[{k: r[k] for k in ("label", "lat", "lon")} for r in others[:5]])
+            return _city_answer(cands[0], info)
+    others = [{k: r[k] for k in ("label", "lat", "lon")} for r in got
+              if not pick or _pl.km(pick["lat"], pick["lon"], r["lat"], r["lon"]) > 8]
+    if pick:
+        if info is not None and others and near is None:
+            info.update(text=t, alternatives=others[:5])
+        return pick["lat"], pick["lon"], pick["label"]
+    if not got:
+        return None
+    raise BadInput(f"'{t[:60]}' could be {'more than one place' if len(got) > 1 else 'this place'}: "
+                   f"{'; '.join(a['label'] for a in others[:6])}. Say which one (add the state or the city), or send lat and "
+                   "lon.", error="ambiguous_place", place_text=t, alternatives=others[:6])
 
 
-def _head_in_city(t: str, city: dict, info: dict | None) -> tuple[float, float, str]:
+FAR_VILLAGE_KM = 3             # "<neighbourhood> Village" on the map farther than this from the neighbourhood: another place
+
+
+def _hood_at_start(head: str, p: dict, hoods: list[dict], near_city) -> tuple[float, float, str] | None:
+    """The neighbourhood the words start with ("La Jolla Village": La Jolla), the longest one: from the built-in
+    gazetteer, or a name of two words or more on the map (`hoods`; one word, "Central" or "Fairfield", starts too many
+    names elsewhere). None for a street or a corner, whose name says nothing of where it is, and for the city's own."""
+    import re as _re
+    from .atlas import places as _pl, spots
+    from .geo import whole_name
+    first = head.split(",")[0]
+    if spots.street(first)[2] or _re.search(r"[&/@]|\b(?:and|at)\b", first, _re.I):
+        return None
+    lab, ws = _pl.label(p), _pl.norm(first).split()
+    for n in range(len(ws) - 1, 0, -1):
+        x = " ".join(ws[:n])
+        if x == _pl.norm(p["name"]):
+            return None
+        hit = whole_name(x, f"{x}, {lab}")
+        if hit and near_city(hit[0], hit[1]):
+            return float(hit[0]), float(hit[1]), str(hit[2])
+        for q in hoods if n > 1 else ():
+            if _pl.norm(q["name"]) == x:
+                return float(q["lat"]), float(q["lon"]), f"{q['name']}, {lab}"
+    return None
+
+
+TOWN_WIDE_KM = 1.5       # a town of New York State this wide outweighs a neighbourhood of the map (we hold no population)
+
+
+def _in_new_york(t: str, city: dict | None, info: dict | None) -> tuple[float, float, str] | None:
+    """"X, New York" (or NY, or "X in New York"): the state and its big city share the name. X is the city's
+    neighbourhood or spot, unless a town of the state has the name and the city has no neighbourhood of it (Ithaca), or
+    the town is clearly larger (Rochester; Middletown). With both, info["alternatives"] lists the other. None when X
+    is neither, or is the city itself."""
+    from .atlas import places as _pl, spots, venues, zcta as _zcta
+    m = re.match(r"(?i)(.+?)(?:\s*,\s*|\s+(in)\s+|\s+)(?:new york|n\.?y\.?)\W*$", t)
+    if not m or not (city is None or m[2] or (city["state"] == "NY" and not city["head"])):
+        return None
+    x, big = _pl.bare(m[1]), _pl.alias("nyc")
+    town, near = next(iter(_pl.find(x, "NY")), None), _pl.metro_town(x, big)
+    if near and (near["pop"] or not town):       # Hoboken; Newark is New Jersey's, not the village upstate
+        town = near
+    if _pl.alias(x) or (town and town["name"] == big["name"]):
+        return None
+    note: dict = {}
+    la, lo, lab = _head_in_city(f"{m[1]}, New York, NY", {"place": big, "head": m[1]}, note, towns=False)
+    if not "100" <= _zcta.nearest(la, lo) < "15":              # not New York's ZIPs: Newport is Jersey City's
+        note = {"fallback": x}
+    if not town and not note.get("fallback"):
+        return la, lo, lab
+    # the city's neighbourhoods of that name, the built-in ones first (one at its edge, "Inwood", is not found above)
+    hoods = sorted((r for r in _pl.readings(x) if r["kind"] in ("hood", "spot") and _pl.km(
+        r["lat"], r["lon"], big["lat"], big["lon"]) <= _pl.reach_km(big)), key=lambda r: r["kind"])
+    hoods = [r for r in hoods if "100" <= _zcta.nearest(r["lat"], r["lon"]) < "15"]
+    if note.get("fallback") and hoods:
+        note, (la, lo, lab) = {}, (hoods[0][k] for k in ("lat", "lon", "label"))
+        twins = [] if hoods[0]["kind"] == "hood" else [s for s in spots.named(x) if s[3] and _pl.km(
+            *s[:2], big["lat"], big["lon"]) <= _pl.reach_km(big) and "100" <= _zcta.nearest(*s[:2]) < "15"]
+        twins.sort(key=lambda s: -venues.count_near(*s[:2], 800))
+        far = [s for s in twins if _pl.km(*s[:2], *twins[0][:2]) > 2]
+        if far and not town:                     # Morris Park, the Bronx, and Morris Park in Queens: told apart by ZIP
+            both = [{"label": f"{s[2]}, {_pl.label(big)} {_zcta.nearest(*s[:2])}", "lat": s[0], "lon": s[1]}
+                    for s in (twins[0], far[0])]
+            if info is not None:
+                info.update(text=t, alternatives=both)
+            return both[0]["lat"], both[0]["lon"], both[0]["label"]
+    if not town:
+        return None if note.get("fallback") else (la, lo, lab)
+    hood = hoods and (hoods[0]["kind"] == "hood" or any(
+        q["kind"] != "gazetteer" and _pl.norm(q["name"]) == x for q in venues.places_near(la, lo, 3000)))
+    if town["state"] != "NY" and not note.get("fallback"):
+        hood = True                              # the city's own, however small (Prospect Park)
+    town_first = not hood or town["state"] == "NY" and (bool(town["pop"]) or hoods[0]["kind"] == "spot" and town["r_km"] > TOWN_WIDE_KM)
+    if hood and info is not None:
+        both = [{"label": lab, "lat": la, "lon": lo}, {"label": _pl.label(town), "lat": town["lat"], "lon": town["lon"]}]
+        info.update(text=t, alternatives=both[::-1] if town_first else both)
+    return _city_answer(town, info) if town_first else (la, lo, lab)
+
+
+def _head_in_city(t: str, city: dict, info: dict | None, towns: bool = True) -> tuple[float, float, str]:
     """(2026-11-30) "X, City, ST" with the city known offline: X is placed inside that city by, in order, the built-in
-    gazetteer and the map's own neighbourhood names (both offline), then one Nominatim search under its usual limits
+    gazetteer (a name that is all of X), the map's own neighbourhood names and its named spots, addresses and corners
+    (atlas/spots.py; all offline), then, where allowed, one Nominatim search under its usual limits
     (venues.geocode_place, biased to the city). A reading farther than the city's radius plus 15 km is not in that
     city. When X cannot be placed (not found, the lookup not asked or not answering, a reading elsewhere), the city's
-    centre answers and info["fallback"] says why; for a street address naming a ZIP in that city, the ZIP's middle.
+    centre answers and info["fallback"] says why; for a street address naming a ZIP in that city, the ZIP's middle; for
+    words that start with a neighbourhood known there, that neighbourhood (_hood_at_start), also when the map's
+    "<neighbourhood> Village" lies far from it (docs/DECISIONS.md "Named spots").
+    A town of the city's metro ("Mesa, Phoenix": places.metro_town; not with towns=False) answers when no neighbourhood
+    of the city has its name, before a mere spot in the same state (Berwyn, a station and a town); the other is listed.
     Never a 400 for a city that exists."""
-    from .atlas import places as _pl
+    from .atlas import places as _pl, zcta as _zcta
     p, head = city["place"], city["head"]
     reach = _pl.reach_km(p) * 1000
     lab = _pl.label(p)
 
     def near_city(la, lo) -> bool:
         return _pl.km(p["lat"], p["lon"], float(la), float(lo)) * 1000 <= reach
-    a = _pl.alias(head)
+    a = _pl.alias(head) or _pl.alias(_pl.bare(head)) or _pl.alias("the " + _pl.bare(head))      # "near The Strip"
     if a is not None and a.get("kind") == "a" and near_city(a["lat"], a["lon"]):
         return float(a["lat"]), float(a["lon"]), _pl.label(a)       # "Las Vegas Strip, Las Vegas, NV": the Strip
-    try:
-        from .geo import _landmark
-        hit = _landmark(head)
-    except ValueError:
-        hit = None
+    want = {_pl.norm(x) for x in (head, f"{head} {p['name']}", _pl.bare(head),
+                                    _pl.bare(head).removesuffix(" district"))}
+    from .geo import whole_name
+    hit = whole_name(head, t)
+    town = _pl.metro_town(head, p) if towns else None
+
+    def both(got: tuple, town_first: bool = False) -> tuple[float, float, str]:
+        if town and _pl.km(*got[:2], town["lat"], town["lon"]) > max(5, town["r_km"] + 2) and info is not None:
+            two = [dict(zip(("lat", "lon", "label"), x)) for x in (got, (town["lat"], town["lon"], _pl.label(town)))]
+            info.update(text=t, alternatives=two[::-1] if town_first else two)
+        return _city_answer(town, info) if town_first else got
     if hit and near_city(hit[0], hit[1]):
-        return float(hit[0]), float(hit[1]), str(hit[2])
-    want = _pl.norm(head)
+        return both((float(hit[0]), float(hit[1]), str(hit[2])))
+    hood = None
+
+    def in_hood(why: str) -> tuple[float, float, str]:
+        if info is not None:
+            info["city"] = {"label": hood[2]}                 # no radius: a neighbourhood's own search, not the city's
+            info["fallback"] = {"text": head, "city": lab, "why": why, "hood": hood[2]}
+        return hood
     try:
-        from .atlas import venues as V
-        for q in V.places_near(p["lat"], p["lon"], min(reach, 12_000)):
-            if _pl.norm(q.get("name")) in (want, _pl.norm(f"{head} {p['name']}")):
-                return float(q["lat"]), float(q["lon"]), f"{q['name']}, {lab}"
+        from .atlas import spots, venues as V
+        hoods = V.places_near(p["lat"], p["lon"], min(reach, 12_000))
+        hood = _hood_at_start(head, p, hoods, near_city)
+        got = next(((float(q["lat"]), float(q["lon"]), q["name"]) for cut in ("", " district") for q in hoods
+                    if _pl.norm(q.get("name")).removesuffix(cut) in want), None)       # "Richmond": the Richmond District
+        own, got = bool(got), got or spots.find(head, p, _zcta.address_zip(t))
+        if town and got:
+            as_typed = _pl.norm(got[2]) == _pl.norm(head) != _pl.bare(head)         # "The Broadmoor" is no Broadmoor
+            own = own or as_typed or town["state"] != p["state"] or any(
+                q["kind"] != "gazetteer" and _pl.norm(q["name"]) == _pl.bare(head) for q in V.places_near(*got[:2], 3000))
+            return both((got[0], got[1], f"{got[2]}, {lab}"), town_first=not own)
+        if town:
+            return _city_answer(town, info)
+        village = whole_name(_pl.bare(head).removesuffix(" village"), t) if hood and got else None
+        if village and _pl.km(*village[:2], *got[:2]) > FAR_VILLAGE_KM:
+            return in_hood("two_places")
+        if got:
+            return got[0], got[1], f"{got[2]}, {lab}"
         # an earlier lookup of X alone, from the cache (no request): "Las Vegas Strip" was looked up, "Las Vegas
         # Strip, Las Vegas, NV" found only the boulevard
         near = [c for c in V.cached_places(head) if near_city(c["lat"], c["lon"])]
@@ -402,20 +523,21 @@ def _head_in_city(t: str, city: dict, info: dict | None) -> tuple[float, float, 
         else:
             why = _skip_reason() or "not_found"
     note = {"text": head, "city": lab, "why": why}
-    from .atlas import zcta as _zcta
     z = _zcta.address_zip(t)
     zp = _zcta.lookup(z) if z else None
     if zp and near_city(zp[0], zp[1]):
         note["zip"] = z
         _city_answer(p, info, note)
         return float(zp[0]), float(zp[1]), f"{lab} {z}"
+    if hood:
+        return in_hood(why)
     return _city_answer(p, info, note)
 
 
 @_one_market_event
 def deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None, limit=None, exclude=None,
                client=None, wait=None, default_wait: float = 0, fields=None, everyday=None, context=None,
-               _max_radius_m: float | None = None) -> dict:
+               _max_radius_m: float | None = None, group=None, group_size=None, family=None) -> dict:
     """_deals_near (below), and (2026-12-14, atlas/ask_read.py) when it is the outer call of an ask in a serving
     process, the reads it queued of venue sites due one: `read_on_ask` (and a sentence in `say` when the ask named
     that venue)."""
@@ -423,7 +545,7 @@ def deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None,
     h = _AR.begin()
     try:
         out = _deals_near(lat, lon, place, q, when, radius_m, limit, exclude, client, wait, default_wait, fields,
-                          everyday, context, _max_radius_m)
+                          everyday, context, _max_radius_m, group, group_size, family)
     except BaseException:
         if h is not None:
             _AR.SEEN.reset(h[0])
@@ -451,9 +573,99 @@ def _read_on_ask(out: dict, note: dict | None, trace: dict | None = None) -> Non
         out["say"] = f"{out.get('say') or ''} {add}".strip()
 
 
+def _who_for(*sent, **err) -> dict:
+    try:
+        return who.read(*sent)
+    except ValueError as e:
+        raise BadInput(str(e), **err) from None
+
+
+def _venue_named(words: str, spot: str, p: dict) -> str | None:
+    """Is `spot`, a part of `words`, a venue in or near the city p? "same": one has that very name; "longer": one's name
+    is those words and more of `words` ("Cartel Coffee Lab"); None."""
+    from .atlas import places as _pl, store as _st
+    d, said, name = _pl.reach_km(p) / 111, f" {_pl.norm(words)} ", _pl.norm(spot)
+    names = {_pl.norm(r[0]) for r in _st.connect().execute(
+        "SELECT name FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ? AND name LIKE ?",
+        (p["lat"] - d, p["lat"] + d, p["lon"] - d * 1.3, p["lon"] + d * 1.3, f"%{max(spot.split(), key=len)}%"))}
+    names = {n for n in names if f" {name} " in f" {n} " and f" {n} " in said}
+    return "longer" if names - {name} else "same" if names else None
+
+
+def _place_in_ask(q: str) -> tuple[str | None, str | None]:
+    """The place an ask names, as place= would take it, and the ask without its words, so "happy hour in Pacific Beach"
+    is a happy-hour ask there and never a venue-name match on "Pacific Beach Fish Shop". Read as typed: spelling is
+    corrected in what is left. A spot said before "in <city>" with no "near" ("happy hour Skyline Country Club area in
+    Tucson") is the place too, when our map has it, and also when it only ends like a spot ("Nosuch Plaza"), so the
+    answer says it was not placed. Never a dish or a venue, whose words stay in the ask."""
+    from datetime import timezone
+    from .atlas import brand_ask as B, intent as I, places as _pl
+    parsed = I.parse(q, datetime.now(timezone.utc), fuzzy=False)
+    ptxt, prep = parsed.get("place"), parsed.get("place_prep") or ""
+    tail = None if ptxt else re.search(r"(?s)^(.*?),\s*([^,]+(?:,[^,]+)?)$", q)
+    named = _pl.read_loose(tail[2]) if tail else None
+    if named and named["place"] and not named["head"]:       # "oysters at 4pm, San Francisco, CA"
+        return _place_in_ask(f"{tail[1]} in {tail[2]}")      # ("happy hour Evanston, Chicago" too)
+    if not ptxt:
+        if parsed.get("near_me"):
+            raise BadInput("'near me' needs the device's coordinates: send lat and lon, or name a place")
+        return None, q
+    city = _pl.read_loose(ptxt)
+    if prep == "at" and city and city["place"] and city["head"]:
+        # "deals at Panda Express in Tucson": a venue's name, not a spot, unless the map has it ("a la carte" reads as "at")
+        info: dict = {}
+        resolve_place(ptxt, info=info)
+        if info.get("fallback") and (not re.search(r"(?i)\bat\b", q) or B.brand_in_words(city["head"]) or _venue_named(city["head"], city["head"], city["place"])):
+            ptxt = ptxt[len(city["head"]):].strip(" ,").removeprefix("in ")
+            return ptxt, re.sub(rf"(?i)[\s,]+(?:in\s+)?{re.escape(ptxt)}", "", q, count=1).strip()
+    m = re.search(rf"(?i)\b{re.escape(prep)}\s+{re.escape(ptxt)}", q)
+    if not m:                                    # (the words were rewritten: "ten dollar" is "10 dollar")
+        return ptxt, I.strip_phrase(q, ptxt) or None
+    before, after = q[:m.start()], q[m.end():]
+    left = I.leftover(before, fuzzy=False).lower().split() if city and city["place"] and not city["head"] else []
+    if left:
+        p, ws, brand = city["place"], before.split(), B.brand_in_words(before)
+        odd = [w.strip(" ,.;:!?()\"'-").lower() in left for w in ws]
+
+        def dish_next(j: int) -> bool:
+            return any(I._things(" ".join(ws[j:j + 2]).lower()))
+
+        def use(i: int, j: int, venue: str | None) -> tuple[str, str | None]:
+            rest = before if venue else " ".join(ws[:i] + ws[j:])
+            return f"{' '.join(ws[i:j])} in {ptxt}", f"{rest} {after}".strip() or None
+        spans = []
+        for i in range(len(ws)):
+            for j in range(i + 1, min(len(ws), i + 6) + 1):
+                spot = " ".join(ws[i:j])
+                if not any(odd[i:j]) or (j < len(ws) and odd[j]) or not _pl.norm(ws[i]) or _pl.plain(spot) or \
+                        _pl.norm(spot) == _pl.norm(p["name"]) or (brand and B.squash(spot) != B.squash(brand["said"])):
+                    continue                     # (a chain's name is a spot only whole: "The Grove")
+                if j - i == 1 and ((i and odd[i - 1]) or dish_next(j)):
+                    continue                     # one word of more, or of a dish: "mission margarita", "wedge salad"
+                spans.append((i, j))
+        for i, j in sorted(spans, key=lambda s: s[0] - s[1]):
+            info = {}
+            try:
+                resolve_place(f"{' '.join(ws[i:j])} in {ptxt}", info=info)
+            except BadInput:
+                continue
+            if not info.get("fallback"):
+                venue = _venue_named(before, " ".join(ws[i:j]), p)
+                if venue == "longer" or (venue and brand):
+                    return ptxt, f"{before}{after}".strip() or None
+                return use(i, j, venue)
+        # none is on the map: words that end as a spot does are still a place, and resolve_place says it has not got it
+        for i, j in sorted(spans, key=lambda s: s[0] - s[1]):
+            spot = " ".join(ws[i:j])
+            if (odd[i] or _pl.norm(ws[i]) == "university") and not (i and odd[i - 1]) and not brand and not dish_next(j) and re.search(
+                    rf"\s{_pl.SPOT_KIND}\W*$|\buniversity of \w+\W*$", spot, re.I) and not _venue_named(before, spot, p):
+                return use(i, j, None)
+    return ptxt, f"{before}{after}".strip() or None
+
+
 def _deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None, limit=None, exclude=None,
                 client=None, wait=None, default_wait: float = 0, fields=None, everyday=None, context=None,
-                _max_radius_m: float | None = None) -> dict:
+                _max_radius_m: float | None = None, group=None, group_size=None, family=None) -> dict:
     """The one entry to atlas.search for the HTTP API and the MCP tool: validates, resolves a typed place (or, with
     no position at all, the place named inside q) and runs the search (store only: the per-client cap on searches of
     never-searched cells went with ask-time discovery on 2026-11-24). With lat/lon AND a place inside q ("lunch in FiDi") the search itself resolves the place
@@ -466,13 +678,14 @@ def _deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None
     no position and no place in q, the place the previous ask named is where to search.
     Blocking (a store read, and a place lookup when q or place names one): call it off the event loop. Raises
     BadInput."""
-    from .atlas import search as S
+    from .atlas import search as S, places as _places
     from .atlas import intent as I
     q = text(q, "q", 300)
     context = text(context, "context", 300)
     lat, lon = number(lat, "lat", -90, 90), number(lon, "lon", -180, 180)
     if (lat is None) != (lon is None):
         raise BadInput("pass both lat and lon, or neither")
+    about = _who_for(group, group_size, family)
     intent, label = None, None
     place_note: dict = {}
     from .atlas import zcta as _zcta
@@ -481,27 +694,18 @@ def _deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None
         # (review of #86) a ZIP in the words ("happy hour in 92104", "92104 tacos") is where to search, from the Census
         # ZCTA file like place=92104 (intent.parse does not read ZIPs); the rest of the words are the ask
         place, q = zq[0], (zq[1] or None)
+    in_q = False
     if lat is None:
         ptxt = text(place, "place", 120)
         if not ptxt and q:
-            from datetime import timezone
-            import re as _re
-            parsed = I.parse(q, datetime.now(timezone.utc))      # only the place words are used from this pass
-            ptxt = parsed.get("place")
-            if not ptxt and parsed.get("near_me"):
-                raise BadInput("'near me' needs the device's coordinates: send lat and lon, or name a place")
-            if ptxt:
-                # the place is now WHERE the search is: take its words out of q, so "happy hour in Pacific Beach"
-                # is a happy-hour ask there and never a venue-name match on "Pacific Beach Fish Shop"
-                prep = parsed.get("place_prep") or ""
-                q = I.strip_phrase(_re.sub(rf"\b{_re.escape(prep)}\s+(?={_re.escape(ptxt)})", "", q, flags=_re.I) if prep else q,
-                                   ptxt) or None
+            in_q = True
+            ptxt, q = _place_in_ask(q)
         if not ptxt and context:
             from datetime import timezone
             # a follow-up with no position: the place the previous ask named ("tacos in East Village", then "and drinks?")
-            ptxt = I.parse(context, datetime.now(timezone.utc)).get("place")
+            ptxt = I.parse(context, datetime.now(timezone.utc), fuzzy=False).get("place")
         if not ptxt:
-            raise BadInput("pass lat and lon, or place (a neighbourhood, address or city)")
+            raise BadInput("pass lat and lon, or place (a neighbourhood, city or ZIP)")
         lat, lon, label = resolve_place(ptxt, info=place_note)
     elif text(place, "place", 120):
         # a position AND a place: the place is where to search, and the position says which place of that name is
@@ -533,9 +737,15 @@ def _deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None
                        label=label,
                        fields=enum(fields, "fields", {"lean", "full"}, "lean"),
                        everyday=enum(everyday, "everyday", {"include", "exclude"}, "include"),
-                       context=context, _place_note=place_note or None, _max_radius_m=_max_radius_m)
+                       context=context, _place_note=place_note or None, _max_radius_m=_max_radius_m, _for=about)
     except S.BadRequest as e:
         raise BadInput(str(e), **(getattr(e, "extra", None) or {})) from None
+    # a name in the ask nobody knows may be the spot meant: said, also when the sentences left the hint no room
+    lost = (out.get("understood") or {}).get("unread") or ""
+    if in_q and out.get("say") and lost.lower() not in out["say"].lower() and re.search(rf"\b{_places.SPOT_KIND}$", lost, re.I):
+        bit = f"We do not know '{lost}'; this is for {out['location'].get('label') or label}."
+        say = S._cut(out["say"], S.SAY_MAX - len(bit) - 2).rstrip(" ,;:(")
+        out["say"] = f"{say}{'' if say[-1:] in '.!?)' else '.'} {bit}"
     return out
 
 
@@ -544,6 +754,18 @@ TYPED_SAY_MAX = 420
 TYPED_FILL_RUNS = 4            # engine runs read to fill one page (each leaves out what was shown or passed over)
 TYPED_MAX_READ = 500           # rows shown or passed over in one paging chain: past it the answer says it is cut
 ON_STATUS = ("on_now", "on_then")
+
+
+def _say_where(say: str | None, loc: dict) -> str | None:
+    """`say` starting with places.not_near when the spot asked for was not placed, whatever wrote the sentences,
+    and cut to the length of the engine's own."""
+    from .atlas import search as S
+    note = (loc.get("city") or {}).get("note")
+    if not note or (say or "").startswith(note):
+        return say
+    room = S.SAY_MAX - len(note) - 2
+    say = say or ""
+    return f"{note} {say if len(say) <= room else S._cut(say, room).rstrip(' ,;:(.') + '.'}".strip()
 
 
 def _typed_say(rows: list[dict], chains: list[dict], loc: dict, cov: dict, more: bool, paging: bool = False,
@@ -685,7 +907,8 @@ def query_deals(query, default_wait: float = 0, _now=None, _max_radius_m: float 
     out, rows, chains, shown, more, cut = page(start, None)
     want = q.get("limit") or (S.FIND_LIMIT if out.get("mode") == "find" else S.DEFAULT_LIMIT)
     ran = out["understood"]["query"]
-    res = {"query": ran, "say": _typed_say(rows, chains, out["location"], out["coverage"], more, bool(start), cut),
+    res = {"query": ran, "say": _say_where(
+        _typed_say(rows, chains, out["location"], out["coverage"], more, bool(start), cut), out["location"]),
            "location": out["location"], "coverage": out["coverage"], "deals": rows}
     if out.get("mode"):
         # find mode's groups. Under a filter judged on the served rows the whole-answer totals are not known: only
@@ -759,7 +982,7 @@ DEAL_KIND_SAY = {"happy_hour": "happy_hour: any offer running in a happy-hour or
                                "late-night price points included), read by our code, not the stored deal type",
                  "free": "free: a free item, a BOGO included"}
 FILTER_KEYS = ("food", "drinks", "broader", "max_price", "daypart", "on_now", "deal_kind", "diet", "venue_kind",
-               "channel", "avoid", "chain", "trust")
+               "channel", "avoid", "chain", "trust", "audience", *who.KEYS)
 # words that say nothing about what the user wants: a q made only of these is dropped and said in trace.ignored, so an
 # open ask is an open ask (docs/GRAPH-ARCHITECTURE.md section 4). (review of #194) Words the engine reads are NOT here:
 # drink(s) and food(s) are a category, deal(s) asks for offers only (deals_near_me reads "deals" so), tonight is
@@ -776,7 +999,7 @@ _BOTH = re.compile(r"\b(?:foods?|eats|bites)\s*(?:and|&|or|n|'n'|,|/|\+)\s*(?:dr
                    r"\b(?:drinks?|beverages?)\s*(?:and|&|or|n|'n'|,|/|\+)\s*(?:foods?|eats|bites)\b", re.I)
 NEAR_ASK_USER = ("near is missing: deals_near needs the user's location and none was sent. If you know where they "
                  "are, call again with near = {\"lat\": <number>, \"lon\": <number>} (their device position) or "
-                 "near = {\"place\": \"<neighbourhood, address, city or ZIP>\"}. If you do not know: Ask the user "
+                 "near = {\"place\": \"<neighbourhood, city or ZIP>\"}. If you do not know: Ask the user "
                  "where they are. Never guess a location and never use a default city.")
 
 
@@ -988,6 +1211,12 @@ def near_filter(f) -> tuple[dict, dict]:
         ids = _ids_list(f.get(k_in), k_in)
         if ids:
             out[k_q] = list(dict.fromkeys([*(out.get(k_q) or []), *[i.replace(" ", "_") if k_q != "diet" else i for i in ids]]))
+    aud = [x.replace(" ", "_") for x in _ids_list(f.get("audience"), "audience")]
+    if set(aud) - set(Q._ids("audience")):
+        raise BadInput(f"unknown audience '{next(x for x in aud if x not in Q._ids('audience'))[:40]}'; one of "
+                       f"{', '.join(Q._ids('audience'))}", error="bad_filter")
+    if aud:
+        out["audience"] = aud
     if f.get("max_price") not in (None, ""):
         out["max_price"] = f["max_price"]
     if f.get("on_now") in (True, "true", 1):
@@ -996,6 +1225,11 @@ def near_filter(f) -> tuple[dict, dict]:
                            "hours; a row with when.status unconfirmed is left out")
     if f.get("chain") not in (None, "", "any"):
         out["chain"] = f["chain"]
+    about = _who_for(*(f.get(k) for k in who.KEYS), error="bad_filter")
+    out.update(about)
+    notes.update({k: who.SAY[k] for k in about})
+    if f.get("group_size") not in (None, "") and "group_size" not in about:
+        notes["group_size"] = f"not read: a whole number from 1 to {who.SIZE_MAX}"
     if f.get("trust") not in (None, "", "any"):
         if f["trust"] != "confirmed":
             raise BadInput("filter.trust is \"confirmed\" (read on the venue's own page by us) or \"any\"", error="bad_filter")
@@ -1169,10 +1403,12 @@ def _mend_args(q, filter, at, exclude, notes: list) -> tuple:
     return q, filter, at, exclude
 
 
-def guidance(out: dict) -> list:
+def guidance(out: dict, first: bool = True) -> list:
     """(2026-12-15, Claude directory review criteria) how a deals_near result's fields are meant to be read, in the
     result rather than the tool description: tool descriptions say what a tool does and give no behavioural orders, and
-    an agent reads its results anyway. Only the lines that apply to this answer, so a plain answer stays small."""
+    an agent reads its results anyway. Only the lines that apply to this answer, so a plain answer stays small.
+    first: a first page, which also says how to report a deal or an empty answer (feedback.invite)."""
+    from . import feedback
     rows = [d for k in ("deals", "also") for d in (out.get(k) or []) if isinstance(d, dict)]
     g = ["`say` is a complete answer in plain language, ready to show as is: the rows' prices, hours and "
          "sources, the radius, coverage and any substitution. The rows hold the same facts as fields."]
@@ -1189,6 +1425,9 @@ def guidance(out: dict) -> list:
         g.append("menu_prices (what a thing costs) and places (no known deal) are not deals or savings.")
     if out.get("next"):
         g.append("More rows: deals_near with the `next` object as its arguments.")
+    ask = feedback.invite(out) if first else None
+    if ask:
+        g.append(ask)
     return g
 
 
@@ -1216,6 +1455,7 @@ def deals_near_v2(near=None, q=None, filter=None, radius_mi=None, at=None, limit
     from .atlas import ask_read as _AR
     notes: list = []
     tok = S.READ_NOTES.set(notes)
+    tok_rings = S.RINGS.set({})        # (2026-12-22) a wider circle reads only what it adds
     tok_here = S.ALSO_HERE.set(True)   # (2026-12-14) a place's other offers on at the moment ride on its row
     h = _AR.begin()            # (2026-12-14) read on ask: the venues every search of this ask touched, queued at the end
     try:
@@ -1227,11 +1467,12 @@ def deals_near_v2(near=None, q=None, filter=None, radius_mi=None, at=None, limit
         raise
     finally:
         S.READ_NOTES.reset(tok)
+        S.RINGS.reset(tok_rings)
         S.ALSO_HERE.reset(tok_here)
     rd = S.read_note(notes)
     if rd and isinstance(out.get("trace"), dict):
         out["trace"]["read"] = rd
-    g = guidance(out)
+    g = guidance(out, first=not exclude and not next_)
     if g:
         out["guidance"] = g
     t0 = time.monotonic()
@@ -1301,7 +1542,7 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
             if into and filter[k] not in (False, None, "", "false", 0):
                 filter.pop(k)
                 filter[into] = list(dict.fromkeys([*(filter.get(into) or []), key]))
-        for k in ("chain", "trust"):
+        for k in ("chain", "trust", *who.KEYS):
             if isinstance(filter.get(k), list) and len(filter[k]) == 1:
                 filter[k] = filter[k][0]
     source = "near"
@@ -1351,7 +1592,8 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
                 tr["unread"] = und["unread"]
             return {"out": out, "trace": tr, "next": (out.get("next") or {}).get("exclude"),
                     "res": {"say": out.get("say"), "deals": out.get("deals") or [], "chains": out.get("chains") or [],
-                            "menu_prices": out.get("menu_prices"), "places": out.get("places")}}
+                            "menu_prices": out.get("menu_prices"), "places": out.get("places"),
+                            "alternatives": _slim(out.get("alternatives")) if WITH_ALTERNATIVES.get() else None}}
         tq: dict = {}
         if q:
             # the words read into the typed query first (the same reading deals_near_me gives them), then the
@@ -1417,7 +1659,11 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
     tried, got, n_last, first, named_at = [], None, 0, None, 0
     for mi in steps:
         rm = int(round(mi * MILE_M))
-        got = run(rm)
+        tok = S.NEEDED.set(0 if brand or mi == steps[-1] else need)
+        try:
+            got = run(rm)
+        finally:
+            S.NEEDED.reset(tok)
         n_last = len(got["res"]["deals"]) + len(got["res"]["chains"]) if brand else options(got, rm)
         tried.append({"mi": mi, "options": n_last if n_last < need or brand else f"{RADIUS_MIN_OPTIONS}+"})
         unknown = (got["out"].get("match") or {}).get("unknown") if not typed else None
@@ -1489,6 +1735,7 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
     if not trace["ignored"]:
         trace.pop("ignored")
     cov = out.get("coverage") or {}
+    res["say"] = _say_where(res.get("say"), loc)
     if loc_label and not loc.get("label"):
         loc = {**loc, "label": loc_label}
     res.update(location={k: loc.get(k) for k in ("label", "lat", "lon", "radius_m", "local_time") if loc.get(k) is not None},
@@ -1604,7 +1851,7 @@ def locate(place=None, lat=None, lon=None) -> dict:
     ptxt = text(place, "place", 120)
     if lat is None:
         if not ptxt:
-            raise BadInput("locate needs a place (a neighbourhood, address, city or ZIP) or lat/lon. If you do not know "
+            raise BadInput("locate needs a place (a neighbourhood, city or ZIP) or lat/lon. If you do not know "
                            "where the user is, ask them.", error="location_needed")
         lat, lon, label = resolve_place(ptxt, info=note)
     else:
@@ -1628,7 +1875,12 @@ def locate(place=None, lat=None, lon=None) -> dict:
     cov = probe.get("coverage") or {}
     label = label or (probe.get("location") or {}).get("label")
     alts = [a for a in (note.get("alternatives") or []) if isinstance(a, dict)][:5]
-    return {"here": H.issue(lat, lon, label), "expires_in_s": H.HERE_TTL_S, "label": label,
+    miss = note.get("fallback")          # words that could not be placed: the city's centre (or the ZIP's middle) answers
+    if miss:
+        from .atlas import places as _pl
+        miss = _pl.not_near(miss)
+    return {**({"note": miss} if miss else {}),
+            "here": H.issue(lat, lon, label), "expires_in_s": H.HERE_TTL_S, "label": label,
             **({"other_readings": alts} if alts else {}),
             "around": {"radius_mi": LOCATE_RADIUS_MI, "offers": len(rows), "dishes": top(dish), "cuisines": top(cuis),
                        "deal_kinds": top(kind), "dayparts": top(dpt)},

@@ -156,7 +156,64 @@ def diet_says(diet: str, text: str, dishes=()) -> str | None:
     return None
 
 
+_GROUP_GAP = re.compile(r"(?=.*(?:[,/&]|\b(?:and|or)\b))[^.;:|$%\d]{1,40}$", re.S)
+
+
+def _audience_hits(text: str) -> list[str]:
+    """The groups an offer's words are for. A word that also means something else (entry `context`: a senior chef)
+    counts beside words of eligibility, or in one list with a group that does ("for military, police and nurses")."""
+    yes, maybe = [], []
+    tier = re.search(r"\badults? ([a-z]+ [a-z]+)", text)         # "adult brunch buffet | senior brunch buffet"
+    for e, r in _RX["audience"]:
+        for m in r.finditer(text):
+            before, after = text[:m.start()], text[m.end():]
+            if _CTX["negated"].search(before[-45:]):
+                continue                  # "not valid for students", "cannot be combined with military discount"
+            if e.get("context") and re.search(r"\badults?\b", text) and (
+                    re.search(r"(?:\$\d[\d.]*|\bprices for)\s*$", before) or re.match(r"\s*(?:\(?\d\d\s?\+\)?:?\s*)?\$\d", after)):
+                continue                  # "$15.99 adults, $14.99 seniors": a price tier of an offer for everyone
+            if e.get("context") and tier and after.lstrip(" 0123456789+").startswith(tier.group(1)):
+                continue
+            ok = not e.get("context") or _CTX["before"].search(before[-28:]) or _CTX["after"].search(after[:22]) \
+                or _CTX["after"].search(m.group(0)) or _CTX["next"].search(after)
+            (yes if ok else maybe).append((m.start(), m.end(), e["id"]))
+    for _ in range(len(maybe)):
+        more = [x for x in maybe if any(_GROUP_GAP.match(text[min(x[1], y[1]):max(x[0], y[0])]) for y in yes)]
+        if not more:
+            break
+        yes, maybe = yes + more, [x for x in maybe if x not in more]
+    return [e["id"] for e, _ in _RX["audience"] if any(x[2] == e["id"] for x in yes)]
+
+
+_PROOF = re.compile(r"\b(?:ids?|i\.d\.|badges?|pass|proof|heroes|residents|employees|workers)\b", re.I)
+
+
+def names_group(group: str, text: str, proof: bool = True) -> bool:
+    """Do the row's words name the group, or ask for proof of anything? A bare gate they do not bear out is the
+    reader's slip ("$6 off any large pizza after 9pm", gate student)."""
+    rx = next((r for e, r in _RX["audience"] if e["id"] == group), None)          # (no group of ours, "card": kept)
+    return rx is None or bool(proof and _PROOF.search(text)) or bool(rx.search(text.lower()))
+
+
+_DAY = r"(mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:days?)?"
+_DAY_BEFORE = re.compile(rf"\b{_DAY}\s*(?:[-:–|(]\s*)?(?:(?:service|is|the)\s+)*$")
+_DAY_IN = re.compile(rf"\b{_DAY}\b")
+
+
+def another_days(group: str, quote: str, days: list[int]) -> bool:
+    """Does the page name the group only on a day's own line, and is the row not that day's? "Happy hour 4-6pm daily;
+    monday - industry night" says nothing about the happy hour."""
+    text, own, on = quote.lower(), set(days) or set(range(7)), set()
+    for m in next((r for e, r in _RX["audience"] if e["id"] == group), re.compile(r"(?!)")).finditer(text):
+        d = _DAY_IN.search(text[m.start():m.end() + 8]) or _DAY_BEFORE.search(text[max(0, m.start() - 25):m.start()])
+        if d:
+            on.add(("mon", "tue", "wed", "thu", "fri", "sat", "sun").index(d.group(1)[:3]))
+    return bool(on) and all(own != {d} for d in on)
+
+
 def _hits(f: str, text: str, guard: bool = False) -> list[str]:
+    if f == "audience":
+        return _audience_hits(text)
     out = []
     for e, r in _RX[f]:
         for m in r.finditer(text):
@@ -164,12 +221,6 @@ def _hits(f: str, text: str, guard: bool = False) -> list[str]:
                 continue                  # "oyster bar", "coffee liqueur", "beer-battered fish": a description
             if f == "channel" and _CH_NOT.search(text[max(0, m.start() - 40):m.start()]):
                 continue                  # "excluded from delivery orders", "prices may be higher on delivery"
-            if f == "audience" and e.get("context") and not (
-                    _CTX["before"].search(text[max(0, m.start() - 28):m.start()]) or _CTX["after"].search(text[m.end():m.end() + 22])
-                    or _CTX["after"].search(m.group(0))):
-                continue                  # "senior chef's menu" is no senior discount
-            if f == "audience" and _CTX["negated"].search(text[max(0, m.start() - 30):m.start()]):
-                continue                  # "not valid for students"
             out.append(e["id"])
             break
     return out
@@ -207,6 +258,11 @@ def ancestors(d: str) -> frozenset:
             out.add(p)
             todo += parents(p)
     return frozenset(out)
+
+
+# dishes that say a diet by themselves (a veggie burger, a halal platter): left out of the request log (intent.summary)
+DIET_DISHES = frozenset(d for d, e in DISH.items() if any(DISH[a].get("diet") for a in {d, *ancestors(d)} if a in DISH)
+                        or any(re.search(rf"\b{re.escape(w)}\b", d) for x in DIETS.values() for w in x.get("words") or ()))
 
 
 @lru_cache(maxsize=None)

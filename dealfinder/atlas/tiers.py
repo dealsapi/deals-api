@@ -380,9 +380,9 @@ def street_on(t: str, addr: str | None) -> bool:
     if t2 != t and venues.street_on_page(addr, t2):
         return True
     k = venues._addr_key(addr)
-    m = re.match(r"(?:(?:state|us|ca|route|rte|hwy|highway|county road|cr)\s+)+(\d+[a-z]?)\b", k[1]) if k else None
+    m = re.match(r"(?:(?:state|us|ca|sr|route|rte|hwy|highway|county road|cr)\s+)+(\d+[a-z]?)\b", k[1]) if k else None
     if m:
-        return bool(re.search(rf"(?<![\d$.]){re.escape(k[0])}\s+(?:[nsew]\.?\s+)?(?:(?:state|us|ca|route|rte|hwy|highway|"
+        return bool(re.search(rf"(?<![\d$.]){re.escape(k[0])}\s+(?:[nsew]\.?\s+)?(?:(?:state|us|ca|sr|rd|road|route|rte|hwy|highway|"
                               rf"pacific coast)\.?\s+)+(?:highway\s+|hwy\.?\s+|route\s+)?{m.group(1)}\b", t2))
     return False
 
@@ -1322,6 +1322,11 @@ def features(row: dict, tags: dict, quote: str | None, url: str | None, venue: d
             ident = {**ident, "matched": [url or ""]}
             ident["identity"], ident["why"] = classify(ident)
         f["identity"], f["identity_why"] = ident["identity"], ident["why"]
+        # (only for a row that passed a check under the rules of 2026-12-22: this rule releases no unread row)
+        f["own_location"] = bool(row.get("checked")) and own_location(venue.get("website"), url, addr, venue.get("location_page"))
+        if f["own_location"] and f["identity"] == "contradicts":
+            # the brand's site, and the venue's own page is on it: a site of several places, not another place's
+            f["identity"], f["identity_why"] = "multi_location", "own_location_page"
         f["site_pages"], f["site_matched"] = ident.get("pages"), len(ident.get("matched") or ())
         named = False
         if f["identity"] == "multi_location":
@@ -1555,6 +1560,32 @@ def other_business_page(url: str | None, venue_name: str | None, text: str | Non
     return False
 
 
+_LOCATION = re.compile(r"/locations?/([a-z0-9/_-]*[a-z0-9])", re.I)
+
+
+def own_location(website: str | None, url: str | None, addr: str | None, page: str | None) -> bool:
+    """(2026-12-22) The venue's website is its own location page on the brand's site ("hookreel.com/location/glen-burnie/"),
+    that page's text (`page`, location_page) prints the venue's street, and the cited page is on that site and not another
+    location's page. Without the street it can be another store of the town: Twin Peaks "plano-tx" is 3312 N. Central
+    Expwy, our row's venue 1700. No text or no stored street: not known, so False. Pure."""
+    from . import verify
+    own, cited_at = _LOCATION.search(website or ""), _LOCATION.search(url or "")
+    if not own or not url or site_key(website) != site_key(url):
+        return False
+    if cited_at and not f"{cited_at[1]}/".lower().startswith(f"{own[1]}/".lower()):
+        return False
+    return street_on(verify._fold(page or ""), addr)
+
+
+def location_page(con, website: str | None) -> str | None:
+    """The stored text of a venue's own location page, with its JSON-LD address when saved (site_page). No fetch."""
+    from . import page_store, site_pages
+    if not _LOCATION.search(website or ""):
+        return None
+    saved = con.execute("SELECT text FROM site_page WHERE url=?", (website,)).fetchone()
+    return " ".join(filter(None, (page_store.stored_text(con, website)[0], site_pages._unpack(saved[0]) if saved else ""))) or None
+
+
 def decide(f: dict) -> tuple[str, list[str]]:
     """(tier, reasons) from features(). Reasons name every rule that kept the row out of the tier above."""
     from . import offer_checks
@@ -1575,7 +1606,7 @@ def decide(f: dict) -> tuple[str, list[str]]:
         out.append("quote_not_on_page")
     if f["passed"]:
         out.append("passed")
-    if (f["n_phones"] >= 2 or f["n_zips"] >= 2) and not f["own_on_page"]:
+    if (f["n_phones"] >= 2 or f["n_zips"] >= 2) and not f["own_on_page"] and not f.get("own_location"):
         out.append("other_branch_page")
     if not f["menu_row"] and not f["offer_words"] and f["menu_section"]:
         out.append("not_an_offer")                  # "monday - friday | 12 pm - 3 pm lunch menu ... $17"
@@ -1807,8 +1838,8 @@ def load(con, deal_ids: list[str], now: str | None = None, decay: bool = True, h
                 # as it was (site_contradicts), at once and without a re-tier
                 t.update(tier="unserved", reasons="site_contradicts,brand_site_off")
             old_read = t["src"] == "page" and _utc(t["page_checked"]) < cut
-            if decay and old_read and r[7] and t["tier"] != "unserved" and lf.do_not_ask(r[7]):
-                # (2026-11-23, op55) its page's host refused us three times and is marked do not ask: the offer can
+            if decay and old_read and r[7] and t["tier"] != "unserved" and (lf.do_not_ask(r[7]) or lf.waiting(r[7])):
+                # (2026-11-23, op55) its page's host is marked do not ask, or waits behind a wall: the offer can
                 # never be re-read, so once its last read is STALE_DAYS old it is not served at all (a lead forever
                 # would be an unverifiable offer served forever). Clearing the host (jobs hosts --clear) lets the
                 # next refresh read it again
@@ -1890,11 +1921,14 @@ def _row(con, deal_id: str) -> tuple[dict, dict, list[dict], dict] | None:
     if not d or d["scope"] != "venue":
         return None
     d = dict(d)
+    d["checked"] = bool(con.execute("SELECT 1 FROM meta WHERE k=? AND json_valid(v) AND json_extract(v, '$.sig') IS NOT NULL "
+                                    "AND json_extract(v, '$.verdict')='pass'", (f"row_check:{deal_id}",)).fetchone())
     v = con.execute("SELECT * FROM venues WHERE venue_id=?", (d["venue_id"],)).fetchone()
     v = dict(v) if v else {"venue_id": d["venue_id"]}
     ph = [r[0] for r in con.execute("SELECT value FROM venue_facts WHERE venue_id=? AND field='phone'", (d["venue_id"],))]
     v["phone"] = ph[0] if ph else None
     v["phones"] = phones_of(*ph)
+    v["location_page"] = location_page(con, v.get("website")) if d["checked"] else None
     return d, store.deal_tags(con, [deal_id]).get(deal_id, {}), store.deal_evidence(con, [deal_id]).get(deal_id, []), v
 
 

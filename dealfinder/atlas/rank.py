@@ -56,6 +56,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 
+from .. import who as _who
 from . import answer_fit as _fit
 from . import ontology as _onto
 from . import own_source as _own_source
@@ -212,6 +213,9 @@ _COND = re.compile(
     r"broadcasts?|season)\b|"
     r"when the\s+[\w'’ -]{2,40}?(?=[,.;:()]|$)|"
     r"with\s+(?:an?\s+|your\s+|any\s+)?(?:[\w'’-]+\s+){0,3}tickets?(?:\s+stubs?)?)", re.I)
+
+# "not available on game days", "paused during special events": when the deal is off, not what it depends on
+_COND_OFF = re.compile(r"\b(?:not|never|except(?:ing)?|exclud\w*|paused?|unavailable|suspended)\b[^.;()]{0,60}$", re.I)
 
 
 # Deals for a restricted audience ("service industry night", students, members): most askers cannot use them, so
@@ -436,7 +440,7 @@ def condition_of(deal: dict) -> str | None:
     """The condition a deal depends on ("Padres home game days", "with a same-evening Broadway ticket"), or None.
     From gate 'conditional' (ingest) or, until rows carry it, from wording in the title or summary."""
     title, summary = str(deal.get("title") or ""), str(deal.get("summary") or "")
-    m = _COND.search(title) or _COND.search(summary)
+    m = next((m for t in (title, summary) for m in _COND.finditer(t) if not _COND_OFF.search(t[:m.start()])), None)
     tags = _tags(deal)
     gates = {str(g).lower() for g in _jlist(tags.get("gate"))} | {str(g).lower() for g in _jlist(deal.get("gates"))}
     season = bool(m and re.search(r"\bseason\s*$", m.group(1), re.I) and deal.get("valid_to"))
@@ -451,12 +455,16 @@ def condition_of(deal: dict) -> str | None:
     # a restricted audience: the deal's audience facet (ontology.json; kids eat free is no restriction), ingest's gate
     aud = sorted(a for a in facets(deal)["audience"] | {str(x).lower() for x in _jlist(tags.get("audience"))}
                  if a not in ("", "all", "anyone", "everyone", "public") and _onto.restricted(a))
-    for g in aud + sorted(gates):
-        if g in AUDIENCE_GATES:
+    who = list(dict.fromkeys(AUDIENCE_GATES[g][:-5] for g in aud if AUDIENCE_GATES.get(g, "").endswith(" only")))
+    if len(who) > 1:                     # every group it is for: "first responders only" was said of a military offer too
+        return ", ".join(who[:-1]) + f" and {who[-1]} only"
+    quotes = " ".join(str(e.get("quote") or "") for e in deal.get("evidence") or () if isinstance(e, dict))
+    for g in aud + sorted(gates):        # (a bare gate counts unless the page's quote is held and nothing bears it out)
+        if g in AUDIENCE_GATES and (g in aud or (days_unstated(deal) or not _onto.another_days(g, quotes, _days(deal))) and (
+                g == "industry" or not quotes.strip() or _onto.names_group(g, f"{title} {summary} {quotes}"))):
             return AUDIENCE_GATES[g]
     if aud:
         return f"for {aud[0].replace('_', ' ')} only"[:70]
-    quotes = " ".join(str(e.get("quote") or "") for e in deal.get("evidence") or () if isinstance(e, dict))
     if _INDUSTRY_TEXT.search(title) or (_INDUSTRY_TEXT.search(summary) and
                                         (not quotes.strip() or _INDUSTRY_TEXT.search(quotes))):
         # (2026-11-23, review of #55: Meller's late happy hour, "let the bartender know that you work in hospitality",
@@ -866,11 +874,13 @@ def _value_detail(deal: dict) -> tuple[float, bool]:
 # ---------------------------------------------------------------- a schedule the deal states only in its own words
 
 _TS_DAY = (r"(?<![a-z])(mon|tues?|wed(?:nes)?|thur?s?|thrs|fri|sat(?:ur)?|sun)(?:days?|s)?(?![a-z])(?![-‑](?:dried|kissed|set|rise|style))")
-_TS_DAYS = re.compile(_TS_DAY + r"(?:\.?\s?(?:-|–|—|to|through|thru)\s?" + _TS_DAY + r")?", re.I)
-_TS_WORDS = [(re.compile(r"\bweekdays?\b|\bmidweek\b", re.I), [0, 1, 2, 3, 4]), (re.compile(r"\bweekends?\b", re.I), [5, 6]),
+_TS_DAYS = re.compile(_TS_DAY + r"(?:\.?\s?(?:-|–|—|to|through|thru)\s?" + _TS_DAY + r")?(?!,? (?!1/[234]|2/3)\d{1,2}/\d)", re.I)   # not "Monday 11/23"
+_TS_WORDS = [(re.compile(r"\bweek(?:day|night)s?\b(?!-un)|\bmidweek\b", re.I), [0, 1, 2, 3, 4]), (re.compile(r"\bweekends?\b", re.I), [5, 6]),
              (re.compile(r"\bdaily\b|\bevery ?day\b|\b7 days\b|\bseven days\b|\bnightly\b|\bevery night\b|\ball week\b", re.I),
               [0, 1, 2, 3, 4, 5, 6])]
-_TS_NOT = re.compile(r"\b(?:except|excluding|excl\.?|not (?:valid|available|offered)|closed|other than|black ?out)\b", re.I)
+BUT_RX = r"(?:(?<=day )|(?<=days )|(?<=daily )|(?<=night )|(?<=nights )|(?<=evening )|(?<=evenings ))but(?: not)?"      # "every day but Monday"
+NOT_RX = r"(?<!wine[ -])(?<!why )not(?: (?:valid|available|offered|good))?"      # before a weekday: "Wine Not Wednesdays" is that day
+_TS_NOT = re.compile(rf"\b(?:{BUT_RX}|except|excluding|excl\.?|not (?:valid|available|offered|good)|closed|other than|black ?out)\b", re.I)
 _TS_T = r"(?:(\d{1,2})(?::(\d{2}))?\s?(a\.?m\.?|p\.?m\.?)?|(noon|midnight))"
 _TS_RANGE = re.compile(r"(?<![\d$£€.:/])" + _TS_T + r"\s?(?:-|–|—|to|until|till|til|through)\s?" + _TS_T.replace(r"(a\.?m\.?|p\.?m\.?)?", r"(a\.?m\.?|p\.?m\.?)")
                        + r"(?![\w%])", re.I)
@@ -940,6 +950,15 @@ def _hhmm(m: int) -> str:
     return f"{m // 60:02d}:{m % 60:02d}"
 
 
+def _all_day_then(deal: dict) -> bool:
+    """The deal's own words call exactly the row's days "all day"; the hours they state are other days'."""
+    from .windows import text_windows
+    days = set(_days(deal))
+    cl = [c for k in ("title", "summary") for c in text_windows(deal.get(k)) if c["days"]]
+    return bool(days) and any(c["all_day"] and days <= set(c["days"]) for c in cl) and \
+        not any(c["start"] is not None and set(c["days"]) <= days for c in cl)
+
+
 def with_text_schedule(deal: dict) -> dict:
     """Serve-time fallback: when the row lacks days (ingest's marker days_unstated) or one side of its hours, and
     the deal's own title or summary states them ("Happy hour 4-7pm" stored with only a start), use the text. The
@@ -953,7 +972,7 @@ def with_text_schedule(deal: dict) -> dict:
     patch: dict = {}
     full = [x for x in spans if x[1] is not None]
     if st is None and en is None:
-        if len(spans) == 1 and full:
+        if len(spans) == 1 and full and not _all_day_then(deal):
             patch["start_time"], patch["end_time"] = _hhmm(full[0][0]), _hhmm(full[0][1])
     elif en is None:
         cand = [x for x in full if x[0] == st % 1440]
@@ -994,7 +1013,9 @@ def all_day(deal: dict) -> bool:
     (an hour-less "happy hour" or "lunch special" is not all day)."""
     if deal.get("start_time") or deal.get("end_time"):
         return False
-    if says_all_day(deal):
+    if deal.get("_all_day") is False:
+        return False                          # a window of several, without hours (window_views)
+    if deal.get("_all_day") or says_all_day(deal):
         return True                           # the deal's own words: "50% off all sake, all day"
     if "hours_unstated" in _basis(deal) or _jlist(_tags(deal).get("meal_period")):
         return False
@@ -1121,6 +1142,7 @@ def profile(deal: dict) -> dict:
             # (2026-11-20) made for a table (a family meal, a bundle, kids eat free), not a buy-several deal: what a
             # group ask puts first (chain_offers.family_offer, or the party Dish links)
             "family": pl or _family(deal),
+            "made": _who.made_for(deal, lambda t: _family({"title": t}, kids=False), _serves(deal)["serves"] == "group", "kids" in gates),
             # (2026-11-23) one person's format, for a group ask (group_fit)
             "single": single_serve(deal),
             "min_qty": _num(sv.get("min_qty")),
@@ -1153,9 +1175,9 @@ def _serves(deal: dict) -> dict:
 _LIST_PRICES = re.compile(r"[$£€]\s?\d")
 
 
-def _family(deal: dict) -> bool:
+def _family(deal: dict, kids: bool = True) -> bool:
     from . import chain_offers
-    return chain_offers.family_offer({"title": deal.get("title"), "terms": deal.get("summary"), "items": deal.get("items")})
+    return chain_offers.family_offer({"title": deal.get("title"), "terms": deal.get("summary"), "items": deal.get("items")}, kids)
 
 
 # (2026-11-23 panel baseline: group asks 17% correct, 24 of 29 led by one person's offer: Domino's personal pizza,
@@ -1203,14 +1225,16 @@ def order_limit(deal: dict) -> str | None:
     return None
 
 
-def group_fit(prof: dict, deal: dict) -> int:
-    """(2026-11-23) How well an offer feeds a group ask: 0 made for a table (a family meal, a bundle, kids eat free);
-    1 the rest alike: food for several, a "2 or more" order, an offer anyone at the table can use (a happy hour, a
+def group_fit(prof: dict, deal: dict, intent: dict) -> float:
+    """(2026-11-23) How well an offer feeds a group or family ask: under 1 made for the people asked for (who.feeds); 1 the rest alike: food for several, a "2 or more" order, an offer anyone at the table can use (a happy hour, a
     percentage off, a large pizza), so a place's own offer still comes before a chain's buy-several code by the keys
     after this one (2026-11-20); GROUP_SINGLE one person's format (single_serve), last. A group ask puts them in this
     order."""
-    if prof["family"]:
-        return 0
+    if intent.get("couple"):
+        return 0 if prof["family"] else 1
+    made = _who.feeds(prof["made"], intent, _drinks_only(prof))
+    if made != 1:
+        return made
     if prof["party"]:
         return 1
     if order_limit(deal):
@@ -1225,6 +1249,11 @@ def group_fit(prof: dict, deal: dict) -> int:
         # $1+ app purchase") a free add-on with a purchase feeds no one by itself: with one person's formats
         return GROUP_SINGLE
     return GROUP_SINGLE if prof.get("single") else 1
+
+
+def _drinks_only(prof: dict) -> bool:
+    food = "food" in prof["cats"] or prof["kinds"] & {"food", "coffee", "dessert"}
+    return not food and bool(prof["alcohol"] or prof["kinds"] == {"drink"})
 
 
 def _breakfast_dish(deal: dict) -> bool:
@@ -2014,6 +2043,33 @@ def _describe(deal: dict, s: datetime, e: datetime, basis: str, wall: datetime, 
     return {"status": "other_day", "minutes": wait, "fit": FIT["other_day"], "basis": basis, "text": f"{dw} {hours}"}
 
 
+_TS_JOIN = re.compile(r"^[\s,]*(?:and|&|\+|plus|then|again|also|or)[\s,]*(?:(?:again|then|also|from|at)[\s,]*)*$", re.I)
+
+
+@lru_cache(maxsize=20000)
+def _second_hours(text: str, st: int, en: int) -> tuple:
+    """((start, end or None), ...): the hours the words add to the row's own for the same days: "Mon-Fri 3-6pm and 9pm
+    until close", "3-5pm & 9-11pm". Only what follows the row's hours with nothing but a joining word between."""
+    if _TS_NOT.search(text):
+        return ()
+    ms = sorted([(m.start(), m.end(), m[0]) for rx in (_TS_RANGE, _TS_OPEN) for m in rx.finditer(text)])
+    out = []
+    for (_a, b, own), (c, _d, more) in zip(ms, ms[1:]):
+        if (st, en) in text_schedule(own)[1] and _TS_JOIN.match(text[b:c]):
+            out += [x for x in text_schedule(more)[1] if x[0] >= en]
+    return tuple(out[:1])                # (a second set of days with its own late hours is another row's)
+
+
+def _again(deal: dict) -> list[dict]:
+    """(2026-12-22) The row's further windows of the same day that its own words state and its one stored window lacks."""
+    st, en = _hm(deal.get("start_time")), _hm(deal.get("end_time"))
+    if st is None or en is None or en <= st:
+        return []
+    more = _second_hours(f"{deal.get('title') or ''}. {deal.get('summary') or ''}", st, en)
+    return [{**{k: v for k, v in deal.items() if k not in ("windows", "_text_sched")},
+             "start_time": _hhmm(a), "end_time": None if b is None else _hhmm(b)} for a, b in more]
+
+
 def window_views(deal: dict) -> list[dict]:
     """The deal once per typed time window (atlas/windows.py; search attaches a deal's stored windows as
     deal["windows"] while they still match its row): a copy whose days, start_time and end_time are that window's.
@@ -2021,18 +2077,31 @@ def window_views(deal: dict) -> list[dict]:
     with_text_schedule) only when it carries no windows: a graph without the table, or a row changed since its
     windows were written."""
     ws = deal.get("windows")
+    again = _again(deal)
     if not ws:
-        return [deal]
+        return [deal, *again]
     out = []
     for w in ws:
         days = list(_jlist(w.get("days"))) or None
         if days is None and w.get("days_basis") == "daily" and "days_unstated" in _basis(deal):
             days = list(range(7))         # a window the words state for every day, on a row whose own days are unstated
         v = {**deal, "days": days, "start_time": w.get("start_time"), "end_time": w.get("end_time")}
+        if days is None and w.get("days_basis") == "unstated" and _days(deal):
+            # (2026-12-22) the page read found no days, the row stores some: never "every day" ("days not listed", or
+            # what its own words say: with_text_schedule)
+            tags = _tags(deal)
+            v["tags"] = {**tags, "basis": [*_jlist(tags.get("basis")), "days_unstated"]}
         v.pop("windows", None)
         v.pop("_text_sched", None)        # completed again per window (with_text_schedule)
+        if not (w.get("start_time") or w.get("end_time")) and str(w.get("source_text")).startswith("page_set") and \
+                (timed := [x for x in ws if x.get("start_time") or x.get("end_time")]):
+            # (2026-12-23) "Mon-Fri 3-6pm, Sun all day": the hours our title states are the other window's, never Sunday's
+            if w.get("days_basis") == "unstated" or w.get("days") in [x.get("days") for x in timed]:
+                continue                  # no days, or days with hours of their own: the timed window is said
+            v["_text_sched"], v["_all_day"] = (), w.get("hours_basis") == "all_day" or _all_day_then(v)
         out.append(v)
-    return out
+    starts = {_hm(v.get("start_time")) for v in out}
+    return out + [v for v in again if _hm(v["start_time"]) not in starts]
 
 
 def open_at(deal: dict, venue: dict | None, wall: datetime):
@@ -3144,8 +3213,9 @@ def attach_brand_deals(brand_deals: list[dict], venues: list[dict], default_stat
 
 # ---------------------------------------------------------------- rank
 
-FILL_TO = 5           # first page: later-today (and conditional) deals only while the list is shorter than this
-UNCONFIRMED_TO = 8    # first page: deals whose days are not listed only while the list is shorter than this
+FILL_TO = 5           # first page: conditional deals (a game day) only while the list is shorter than this
+TODAY_TO = 10         # first page: later-today deals, and deals whose days are not listed, fill a whole answer
+                      # (public.NEAR_TOP). 5 and 8 until 2026-12-22: "drink specials" at 11:30 got 5 rows of 22
 SHORT = 3             # first page: standing menus and another day's deals only while the list is shorter than this
 ALSO_MAX = 3
 ALSO_MIN_SCORE = 0.2   # an "also" deal must be strong on its own (score without the intent factor)
@@ -3221,7 +3291,8 @@ def chain_room(ctx: dict | None, local_rows: int) -> int:
     local_rows: the local (non-chain) rows the page holds without it."""
     ctx = ctx or {}
     area = ctx.get("area_locals")
-    if area is None or ctx.get("paging") or int(area) >= CHAIN_FILL_LOCALS:
+    # an ask that names a time is filled wherever its page is short
+    if area is None or ctx.get("paging") or (int(area) >= CHAIN_FILL_LOCALS and not names_a_time(ctx)):
         return 0
     return max(0, CHAIN_FILL_TO - int(local_rows))
 
@@ -3520,8 +3591,10 @@ def _superseded(deals: list[dict]) -> set:
         # Reilly's Mon/Wed/Fri rows (Nov 10) and its Tue/Thu/Sat rows (Nov 20), The Tipsy Crow's unpriced Fri-Sun and
         # Mon-Thu "Drink Exchange" rows, are halves of one schedule, not an old and a new version
         def kin(a: dict, b: dict) -> bool:
+            if _num(a.get("price")) != _num(b.get("price")):
+                return False
             ta, tb = _offer_tokens(a), _offer_tokens(b)
-            return _num(a.get("price")) == _num(b.get("price")) and bool(ta and tb and len(ta & tb) / len(ta | tb) >= 0.5) \
+            return bool(ta and tb and len(ta & tb) / len(ta | tb) >= 0.5) \
                 and _same_page(a, b)
 
         def split(a: dict) -> bool:
@@ -3667,6 +3740,11 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
         return None
     venue = d.get("venue") or {}
     at = _time_status_memo(d, venue, now, ref)
+    inside = span_moment(d, venue, now, intent.get("span"), at)
+    if inside is not None:                   # (2026-12-22) on at a time the ask covers: judged and worded at that time
+        now = inside
+        at = _time_status_memo(d, venue, now, ref)
+        at = at and {**at, "fit": round(at["fit"] * FIT_WITHIN, 3)}      # after an equal deal on at the asked moment
     if at is None:
         return None
     shown = at.get("shown") or at
@@ -3682,7 +3760,10 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
     # bloody mary "during 1pm Sunday games" (Sun 12:30-4pm) led a Saturday cocktail ask as "only during 1pm Sunday
     # games". On another day it is that day's row (status other_day), its condition still said and still gated
     cond_all = prof["cond"]
-    cond = cond_all if at["status"] != "other_day" and at.get("window") != "other" else None
+    # "military discount", "I'm a teacher": the asker meets the condition "military only". It is still said (`when`)
+    met = bool(cond_all) and cond_all.endswith(" only") and \
+        bool({*(intent.get("audiences") or ()), *(intent.get("member_of") or ())} & facets(d)["audience"])
+    cond = cond_all if not met and at["status"] != "other_day" and at.get("window") != "other" else None
     fit = min(at["fit"], FIT_CONDITIONAL) if cond else at["fit"]
     tk = trust_kind(d)
     nov = novelty_factor(seen.get(did), clock)
@@ -3716,7 +3797,7 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
     if cond:
         when = {"text": cw, "status": "conditional", "minutes": None, "condition": cond, "hedged": True}
     elif cond_all:
-        when.update(text=f"{shown['text']}; {cw}", condition=cond_all, hedged=True)
+        when.update(text=f"{shown['text']}; {cw}", condition=cond_all, **({} if met else {"hedged": True}))
     elif certainty != "stated":
         when["hedged"] = True                # hours or days not listed: `text` says which; never a plain "on now"
     sched = schedule_text(d, venue)
@@ -3744,8 +3825,8 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
     # with the label; (review of #34) both, said both ways. (2026-11-20, blind s8 test) set here, for every mode and
     # section: best-mode drinks answers and `also` rows had served Noodles & Company's rewards-only drink BOGO and El
     # Pollo Loco's rewards churros with no condition said
-    gs = set(prof["gates"])
-    gated = bool(prof["signup"] or cond_all or fee or gs & (GATED_GATES - OPEN_GATES)
+    gs = set(prof["gates"]) - ({"kids"} if intent.get("family") else set())       # children are coming: no condition
+    gated = bool(prof["signup"] or (cond_all and not met) or fee or gs & (GATED_GATES - OPEN_GATES)
                  or str(d.get("channel") or "") == "delivery")
     app = "app" in gs or str(d.get("channel") or "") == "app"
     # (review of PR #52) said for a gated row too: Chipotle's rewards-members BOGO, tagged "locals" by its reader,
@@ -3785,8 +3866,10 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
     def dated_tier(t: int) -> int:
         # (2026-12-21) a menu dated in the past (atlas/past_dated.py) is never in the near tier of sure deals; inside
         # the NOW tier it goes with the days-not-listed rows (group_of). Not lower: most such menus are still in use
-        return TIER_NOW if d.get("past_dated") and t == TIER_NOW_NEAR else t
+        # nor a drinks offer on a family's ask: every food offer that is on goes first
+        return TIER_NOW if (d.get("past_dated") or feeds > 1) and t == TIER_NOW_NEAR else t
 
+    feeds = _who.feeds(prof["made"], intent, _drinks_only(prof))
     tier = dated_tier(tier_of(seen_any))
     matched = md["matched"] or focused
     if not matched and md["note"] == "new members only":
@@ -3803,7 +3886,7 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
     tier0 = tier
     if matched and not focused and (vid in ex_venues or (bk and bk in ex_brands)):
         tier = TIER_REPEAT                   # a place already shown on an earlier page: after every place not yet shown
-    return {**d, "score": score, "why": why, "intent_matched": matched, "standing": prof["standing"],
+    return {**d, "score": score, "why": why, "intent_matched": matched, "fits": _who.feeds_say(prof["made"], intent), "_feeds": feeds, "standing": prof["standing"],
             "at_status": status, "certainty": "conditional" if cond else certainty, "rank_tier": tier,
             "_base": score / md["fit"] if md["fit"] else 0.0, "when": when,
             "categories": list(prof["cats"]), "chain": chain, "chain_venue": chain_venue, "trust_kind": tk, "note": note,
@@ -3824,8 +3907,40 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
             "_for_group": bool(prof["party"]) and not intent.get("group"),
             # (2026-11-23) the who-it-feeds key both rankers put first: a group ask's table offers before one person's
             # (group_fit 0-2); one person's ask, a group's offer last (1) as above
-            "_gfit": (min(group_fit(prof, d), 1) if intent.get("couple") else group_fit(prof, d))
+            "_gfit": group_fit(prof, d, intent)
             if intent.get("group") else (1 if prof["party"] else 0)}
+
+
+FIT_WITHIN = 0.5
+
+
+def span_moment(deal: dict, venue: dict, at: datetime, span: tuple | None, st: dict | None) -> datetime | None:
+    """The first moment inside the asked stretch of days (intent.span) at which the deal is on, for a deal that is not
+    on at `at` (st: its status there); None without a span, or when it is not on in it."""
+    if not span or (st and (st["status"] in ("on_now", "starts_soon") or st.get("window") == "now")):
+        return None
+    a, b = (t.replace(tzinfo=None) for t in span)
+    got = open_at(deal, venue, a)
+    if got is None or got[0] >= b:
+        return None
+    s, e = max(got[0], a), got[1]
+    same = datetime.combine(s.date(), at.time())     # (an all-day deal is judged at the asked hour, not at midnight)
+    return (same if s <= same < min(e, b) else s).replace(tzinfo=at.tzinfo)
+
+
+def names_a_time(ctx: dict) -> bool:
+    """The ask says when: `when=` (ctx.when_asked), a day or an hour in its words, a meal or happy hour, or "now",
+    "today", "tonight". "tacos" does not: it is asked of any day, and its other-day rows stay on the page, labelled."""
+    q = ctx.get("intent") or {}
+    return bool(ctx.get("when_asked") or q.get("when") or q.get("daypart_source") == "text" or q.get("says_now")
+                or q.get("span"))
+
+
+def off_day(x: dict) -> bool:
+    """A scored row that is not on at any point of the asked day from the asked time on: another day's, or one whose
+    hours today are over (its days listed or not). A days-not-listed row that may still be on is not one."""
+    return x.get("at_status") == "other_day" or \
+        (x.get("at_status") == "unconfirmed" and x.get("rank_tier") == TIER_OTHER_DAY)
 
 
 def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
@@ -3863,11 +3978,11 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
       9 SIGNUP       sign-up rewards that name the asked item, only when nothing else matched
       10 REPEAT      later pages only: further deals of places already listed, and chain offers left over from
                      tiers the pages have already passed
-    First page (no exclude) is a PREFIX of that order, cut at the first row a fill rule refuses: UNCONFIRMED rows
-      only while the list is shorter than UNCONFIRMED_TO, LATER and CONDITIONAL shorter than FILL_TO, STANDING
+    First page (no exclude) is a PREFIX of that order, cut at the first row a fill rule refuses: UNCONFIRMED and
+      LATER rows only while the list is shorter than TODAY_TO, CONDITIONAL shorter than FILL_TO, STANDING
       shorter than SHORT, OTHER_DAY only when nothing is on or coming today (up to SHORT), SIGNUP only an empty
-      list. When the ask named a daypart ("happy hour" at 8pm) LATER and OTHER_DAY are not capped: later today and
-      its next occurrences ARE the answer. Later pages continue from the cut, so the tier never goes back up from
+      list. When the ask named a daypart ("happy hour" at 8pm) LATER is not capped, nor is OTHER_DAY when nothing is
+      on or coming that day. Else another day's rows are returned apart (`other_day`), never in `deals`. Later pages continue from the cut, so the tier never goes back up from
       one page to the next (rows of a tier the pages have passed are served last, as REPEAT).
     National chain offers: never tier 1; in a tier they follow the local deals; at most CHAINS_IN_FIRST in the
       first CHAIN_WINDOW rows (then one per CHAIN_EVERY). The rest go to `chains` (at most CHAINS_MAX, one per
@@ -4027,7 +4142,7 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
                        1 if x.get("at_status") == "unconfirmed" or x.get("past_dated") else 0,
                        far, 1 if x["_chainv"] else 0, 1 if x["_third"] else 0, 1 if x["_weak"] else 0, band)
 
-    _GROUP_WORDS = ("offers that feed a group" if intent.get("group") else "offers for one person",
+    _GROUP_WORDS = ("offers for a family" if intent.get("family") else "offers that feed a group" if intent.get("group") else "offers for one person",
                     "deals of the asked kind", "deals new to you", "direct matches", "local deals",
                     "deals that state terms", "deals within a 20-minute walk", "deals whose days are listed", "deals within a ten-minute walk",
                     "deals at independent venues", "deals confirmed on the venue's own site", "deals with a real saving",
@@ -4125,6 +4240,8 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
         full[seg[0]:seg[-1] + 1] = order
 
     out: list[dict] = []
+    # first page: another day's rows wait here (docs/DECISIONS.md "Another day's deals are not part of the answer")
+    other_day: list[dict] = []
     # a sign-up reward is served only when nothing else answers the ask: on a later page that means nothing else
     # was shown on the earlier ones either (round 5: a tier-9 rewards row followed tier-10 rows)
     others = any(x["rank_tier"] != TIER_SIGNUP for x in pool) or \
@@ -4166,13 +4283,16 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
                 # then, then stop. Another day's deals (and conditional / sign-up rows after them) are not listed;
                 # round 10's `continue` above had let them through
                 break
-            if (t == TIER_UNCONFIRMED and pos >= UNCONFIRMED_TO) or \
-                    (t == TIER_LATER and pos >= FILL_TO and not daypart_ask) or \
+            if (t == TIER_UNCONFIRMED and pos >= TODAY_TO) or \
+                    (t == TIER_LATER and pos >= TODAY_TO and not daypart_ask) or \
                     (t == TIER_STANDING and pos >= SHORT) or \
                     (t == TIER_OTHER_DAY and not daypart_ask and (today_rows or pos >= SHORT)) or \
-                    (t == TIER_CONDITIONAL and pos >= FILL_TO) or \
-                    (t == TIER_SIGNUP and pos > 0):
+                    (t == TIER_CONDITIONAL and pos + len(other_day) >= FILL_TO) or \
+                    (t == TIER_SIGNUP and pos + len(other_day) > 0):
                 break
+            if t == TIER_OTHER_DAY:
+                other_day.append(x)      # placed below: beside the answer, or as "coming up" when nothing is on
+                continue
             out.append(x)
             if t in TODAY_TIERS or t == TIER_FOCUS:
                 today_rows += 1
@@ -4180,6 +4300,10 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
     # THE chain rule (chain_gate) over the first page: `deals`, then the `chains` options, together
     # (2026-12-20) a sparse area's fill (chain_room): chain rows on at the asked time that answer the ask fill the
     # slots the local rows leave, up to CHAIN_FILL_TO rows, one per chain, each in its own tier after that tier's rows
+    # (2026-12-22) a chain happy hour with no hours for this branch is offered apart (search `hh_alts`): it takes no slot
+    hh_vary = [] if paging else [x for x in out + deferred_chains if x.get("hh_alt") and x["rank_tier"] != TIER_FOCUS]
+    if hh_vary:
+        out, deferred_chains = ([x for x in xs if not any(x is y for y in hh_vary)] for xs in (out, deferred_chains))
     room = 0 if paging else chain_room({**ctx, "paging": paging}, sum(1 for x in out if chain_key(x) is None))
 
     def fills(x: dict) -> bool:
@@ -4205,6 +4329,22 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
             out.insert(pos, x)
             used_v.add(x["_vid"])
         deferred_chains = [x for x in deferred_chains if not x["why"].get("chain_fill")]
+    if other_day and not any(x["rank_tier"] in TODAY_TIERS or x["rank_tier"] == TIER_FOCUS for x in out):
+        # nothing is on that day: they are what is coming up (search words and labels them so). In tier order still
+        i = next((i for i, x in enumerate(out) if x["rank_tier"] > TIER_OTHER_DAY), len(out))
+        out[i:i], other_day = other_day, []
+    # chain deals on then that are not the asked happy hour: search lists them last, labelled, when the page is short
+    chain_other: list[dict] = []
+    if not paging and daypart_ask and set(intent.get("dayparts") or ()) == {"happy_hour"} and not any(
+            intent.get(k) for k in ("items", "cuisines", "categories", "max_price", "deal_types", "channels", "audiences", "exclude")):
+        taken = {x["_bk"] for x in out + deferred_chains if x["_bk"]}
+        for x in sorted((x for x in scored if not x["intent_matched"] and is_chain_offer(x) and fill_ok(x)
+                         and x["at_status"] == "on_now" and x["certainty"] != "unconfirmed" and not x["_excluded"]),
+                        key=lambda x: (int(x["_dist"] // BAND_M), -x["score"], str(x.get("deal_id")))):
+            if x["_bk"] not in taken:
+                taken.add(x["_bk"])
+                chain_other.append(x)
+        chain_other = chain_other[:CHAIN_FILL_TO]
     chains: list[dict] = []
     seen_chains: list[dict] = []
     shown_brands = {x["_bk"] for x in out if x["_bk"]}
@@ -4249,12 +4389,12 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
             # (2026-11-19, seed 6) an everyday price in a best-mode answer to an ask says so, as find mode's rows do
             # (no-words answers stay unlabelled, round 10)
             x["label"] = everyday_label(x, profile(x), _label_intent(x), "everyday price")
-    for x in out + chains + also:
+    for x in out + chains + also + other_day + chain_other + hh_vary:
         x["score"] = round(x["score"], 4)
         for k in ("_narrow", "_base", "_near", "_vid", "_bk", "_biz", "_tier0", "_tier_unseen", "_cls", "_seen", "_excluded", "_pk",
                   "_text_sched", "_third", "_termless", "_otoks", "_dist", "_misses", "_fits", "_fee", "_weak", "_chainv", "_guess", "_gated"):
             x.pop(k, None)
-    return {"deals": out, "chains": chains, "also": also, "skipped": skipped, "skip_reasons": dict(skip_reasons), "withheld": withheld, "withheld_meal": withheld_meal, "total": len(full),
+    return {"deals": out, "chains": chains, "also": also, "other_day": other_day, "chain_other": chain_other, "hh_vary": hh_vary, "skipped": skipped, "skip_reasons": dict(skip_reasons), "withheld": withheld, "withheld_meal": withheld_meal, "total": len(full),
             # (2026-12-14) every scored row that fits the ask, placed or not (one row a place on a first page): the
             # same place's other offers for search.also_here
             "pool": pool,
@@ -4363,6 +4503,7 @@ FIND_GROUPS = ("match_now", "everyday", "match_later", "whole_pie", "venue_match
                "walk_in", "gated", "menu_price")   # (2026-11-19) the asked thing on then 1.6-2.5 km away before other days and app offers
 FIND_NEAR_GROUPS = ("match_now", "everyday", "match_later", "menu_price")   # what moves to `farther` beyond near_m
 _FIT_GROUPS = ("match_now", "everyday", "match_later", "farther")   # rows that answer the ask at the asked time
+MINE_MAX, MINE_PAGE = 3, 10     # rank_find: offers for the asker's own group ("I'm a teacher"), in a page of ten
 FIND_NEAR_M = 1200.0        # round 8: in a dense area every row within this comes before any row beyond it
 FIND_DENSE_VENUES = 150     # venues within FIND_NEAR_M that make an area dense (search.py decides; NYC points: 600+)
 FIND_BAND_M = 400.0         # inside a group: 400 m distance bands first, then certainty, then the rest
@@ -4435,6 +4576,8 @@ def ask_what(intent: dict | None) -> str:
     if i.get("meal"):
         return str(i["meal"])
     cats = [c for c in i.get("categories") or [] if c != "drinks"]
+    if not set(cats) - {"food"} and (i.get("audiences") or ["kids"])[0] != "kids":
+        return str(i["audiences"][0]).replace("_", " ")                    # "military discount": "Only 3 military deals known"
     return str(cats[0]) if cats else "drinks" if "drinks" in (i.get("categories") or []) else "food"
 
 
@@ -4824,7 +4967,7 @@ def find_item_reject(deal: dict, prof: dict, intent: dict) -> str | None:
         if intent.get("by_slice") and "pizza" in items and not (
                 _SLICE.search(cut(title)) or any(_SLICE.search(cut(e[0])) for e in prof["entries"] if e[1] is not None)):
             return "whole_pie"
-    if intent.get("cheap") and _num(intent.get("max_price")) is None:
+    if intent.get("cheap") and _num(intent.get("max_price")) is None and not set(intent.get("audiences") or ()) - {"kids"}:
         pats = [pattern_for(a) for a in items if pattern_for(a) is not None]
         p, known = _price_for_ask(prof, intent, pats)
         if not known:                        # "Adult happy meal $28: ..." : the lowest price the title shows
@@ -5029,6 +5172,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
     channels = list(intent.get("channels") or [])
     dtypes = list(intent.get("deal_types") or [])
     audiences = list(intent.get("audiences") or [])
+    groups = [a for a in audiences if a != "kids"]      # "military discount": every offer for them, any day and distance
     ask_items = {str(a).lower() for a in intent.get("items") or []}
     meal = intent.get("meal")
     meal_ask = bool(meal) or (not intent.get("items") and not intent.get("cuisines")
@@ -5119,14 +5263,14 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             venue = x.get("venue") or {}
             st, cert = x["at_status"], x["certainty"]
             food = "food" in prof["kinds"] or "food" in prof["cats"] or bool(prof["kinds"] & {"coffee", "dessert"})
-            drinks_only = not food and (prof["alcohol"] or prof["kinds"] == {"drink"})
+            drinks_only = _drinks_only(prof)
             fit = None
             if x["_narrow"]:
                 also_pool.append(x)              # the dish without the diet or filling asked for: apart, labelled
                 continue
             if (x["intent_matched"] and not x["venue_match"]) or (x["note"] == "new members only" and prof["signup"]):
                 fit = "item"                     # (a sign-up reward on the asked thing: served last in `gated`)
-                if not named and not dtypes and (drinks_only or not food):
+                if not named and not dtypes and not groups and (drinks_only or not food):
                     fit = None                   # a channel ask alone ("delivery deal") is about food
             elif x["venue_match"] and x["intent_matched"] and concrete_terms(x, prof):
                 fit = "venue"                    # (a bare "Brunch special" at a taqueria answers nothing: round 8)
@@ -5141,6 +5285,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             #                                      ("bogo burgers": any burger offer, the BOGOs first, the rest labelled)
             if fit is not None and audiences and not facets(x)["audience"] & set(audiences):
                 fit = None                       # "kids eat free", "student discount": offers for them only
+            x["_mine"] = not drinks_only and bool(set(intent.get("member_of") or ()) & facets(x)["audience"])
             n_drink = len({c for c in prof["classes"] if _KIND_OF_CLASS.get(c) == "drink"})
             n_food = len({c for c in prof["classes"] if _KIND_OF_CLASS.get(c) == "food"})
             if fit == "item" and channels and not named and (drinks_only or (prof["classes"] and all(
@@ -5153,7 +5298,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                 # serves the thing may still list it under venue_match)
                 # (round 9: a tag alone never makes a menu line the asked item: "$13 rice bowl" tagged salad)
                 reject = "garbled" if _GARBLED.search(str(x.get("title") or "")) else \
-                    "no_terms" if not concrete_terms(x, prof, bool(channels)) else \
+                    "no_terms" if not groups and not concrete_terms(x, prof, bool(channels)) else \
                     find_item_reject(x, prof, intent)
                 if reject == "whole_pie" and not menu_price_of(x) and food and not drinks_only and \
                         len({c for c in prof["classes"] if _KIND_OF_CLASS.get(c) == "drink"}) <= \
@@ -5191,6 +5336,8 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             if fit == "item" and meal_ask and x["_termless"] and \
                     (_DRINKY.search(str(x.get("title") or "")) or not _FOOD_WORDS.search(prof["text"])):
                 fit = None                       # a bare "Happy hour" tagged dinner says nothing a hungry person can use
+            if fit is None and x["_mine"]:
+                fit = "item"                     # "I'm a teacher, what's good for lunch": the teachers' discount too
             if fit is None:
                 also_pool.append(x)
                 continue
@@ -5259,7 +5406,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             dist = venue.get("distance_m") or 0
             sub = g
             if near_m is not None and dist > near_m + 1e-6:
-                if g not in FIND_NEAR_GROUPS:
+                if g not in FIND_NEAR_GROUPS and not groups and not x["_mine"]:
                     continue                     # beyond the near circle only the asked thing itself is worth the walk
                 g = "farther"
             x["group"], x["_sub"] = g, sub
@@ -5317,7 +5464,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             # (2026-11-23 panel baseline) and one person's format (Domino's personal pizza, a meal deal, a value
             # menu) after both (2): group_fit
             # (review of #56) a couple ("date night", "for two"): one person's formats are not put last
-            x["_group_key"] = min(group_fit(prof, x), 1) if intent.get("couple") else group_fit(prof, x)
+            x["_group_key"] = group_fit(prof, x, intent)
             x["_party_links"] = (0 if prof["party_links"] else 1) if intent.get("group") else (1 if prof["party_links"] else 0)
             # (2026-12-21; atlas/answer_fit.py) a chain offer that is not for the asked meal ("20% off everything" for
             # a lunch special): labelled, after the rows that are
@@ -5369,6 +5516,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             x["_gated_label"] = (("whole pie; " if fit == "whole_pie" else "") + _gate_label(x, prof)) if g == "gated" else None
             x["_f"] = f
             rows.append(x)
+    aside_rows: list[dict] = []              # another day's rows, not part of the page (first page: select)
     held_chains = [0]                        # chain rows that answer the ask nearby, held back by THE chain rule
     fill_room = [0]                          # (2026-12-20) a sparse area's fill (chain_room), set after a first select
 
@@ -5395,9 +5543,11 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                 return order["menu_price"]       # (2026-12-04) a menu price beyond near_m: with the menu prices, last
             if x.get("needs") and x["group"] in FIND_NEAR_GROUPS:
                 return max(g, after)
+            if x["_feeds"] < 1 and x["group"] == "farther" and x.get("_sub") in FIND_NEAR_GROUPS:
+                g = order[x["_sub"]]             # made for who is asked for: the walk does not set it back
             if not demote:
                 return g
-            if (x["_for_group"] or x["_general"]) and x["group"] in (*FIND_NEAR_GROUPS, "farther"):
+            if (x["_for_group"] or x["_general"] or x["_feeds"] > 1) and x["group"] in (*FIND_NEAR_GROUPS, "farther"):
                 return max(g, after)         # (2026-12-21) and a general chain offer (for another meal, or none)
             if x["_bundle"] and x["group"] in FIND_NEAR_GROUPS:
                 return max(g, order["match_later"] + 0.5)
@@ -5512,16 +5662,24 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             # row took the slot of Wendy's on-time burger combo at 2.0 km (seed-5 replay, 2026-11-19). The asked item
             # itself on then nearby (on_item) first; it may go past the cap (up to CHAIN_ROWS_CEIL), the rest may not
             chain_ok = chain_gate(lift=no_local, room=fill_room[0])
+            # the ask names a time and something of it is on that day: another day's rows are set aside (off_day)
+            # (a group's few offers all stay, another day's labelled)
+            set_aside = {i for i, x in enumerate(full) if off_day(x)} if names_a_time(ctx) and not groups and any(
+                x["group"] in _FIT_GROUPS and x.get("_sub") != "menu_price" and not off_day(x) and not hidden(x)
+                for x in full) else set()
+            aside_rows[:] = [full[i] for i in sorted(set_aside)]
             # (seed 7) the far ring's too (1.6-2.5 km, still the ask's circle): Wendy's Dave's Single combo for "burgers"
             # at 1.7 km, shown at lunch, lost its slot to McDonald's and Checkers everyday prices beside it
             on_item = lambda x: x["_direct"] and x.get("_sub", x["group"]) == "match_now"  # noqa: E731
             slots = {i for i in sorted(range(len(full)), key=lambda i: (not on_item(full[i]), full[i]["group"] not in _FIT_GROUPS,
                                                                          full[i]["_general"], full[i]["_slot"]))
-                     if chain_key(full[i]) is not None and not hidden(full[i])
+                     if i not in set_aside and chain_key(full[i]) is not None and not hidden(full[i])
                      and chain_ok(full[i], on_item(full[i]), fills(full[i]))}
             held_chains[0] = sum(1 for i, x in enumerate(full) if i not in slots and chain_key(x) is not None
                                  and not hidden(x) and x["group"] in ("match_now", "everyday", "match_later"))
             for i, x in enumerate(full):
+                if i in set_aside:
+                    continue
                 g = x["group"]
                 # (2026-11-18, random-city rolls) an offer this client was shown in the last day is not repeated on
                 # a later ask's first page (nor is a menu or everyday price it was shown) unless nothing else is left
@@ -5602,6 +5760,13 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             if id(x) not in was:
                 x["why"]["chain_fill"] = True
 
+    if intent.get("member_of") and not paging:      # up to MINE_MAX offers for the asker's own group on the first page
+        shown = {id(x) for x in out}
+        page = MINE_PAGE - MINE_MAX
+        mine = [x for x in out[page:] + [x for x in full if id(x) not in shown] if x["_mine"]]
+        mine = mine[:max(0, MINE_MAX - sum(x["_mine"] for x in out[:page]))]
+        out = out[:page] + mine + [x for x in out[page:] if not any(x is y for y in mine)]
+
     # the served score is the find score, never rising down the list inside a group
     last: dict = {}
     for x in out:
@@ -5674,7 +5839,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             continue
         also.append(x)
         used_v.add(x["_vid"])
-    for x in out + also:
+    for x in out + also + aside_rows:
         x["score"] = round(x["score"], 4)
         for k in ("_narrow", "_base", "_near", "_vid", "_bk", "_biz", "_tier0", "_tier_unseen", "_cls", "_seen", "_excluded", "_pk",
                   "_text_sched", "_third", "_termless", "_otoks", "_dist", "_misses", "_fits", "_fee", "_weak", "_chainv",
@@ -5683,8 +5848,10 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                   "_party_links", "_group_key", "_general"):
             x.pop(k, None)
     locals_on = [x for x in out if not x["chain"] and not x["chain_venue"] and x["at_status"] in ("on_now", "starts_soon")]
-    return {"deals": out, "chains": [], "also": also, "skipped": skipped, "skip_reasons": dict(skip_reasons), "withheld": withheld, "withheld_meal": withheld_meal, "total": len(full), "mode": "find",
+    return {"deals": out, "chains": [], "also": also, "other_day": aside_rows, "skipped": skipped, "skip_reasons": dict(skip_reasons), "withheld": withheld, "withheld_meal": withheld_meal, "total": len(full), "mode": "find",
             "matched_total": len(full), "group_totals": totals,
+            # the same place's other offers, for search.also_here (as rank_all's pool)
+            "pool": [x for x in rows if x["group"] in ("match_now", "match_later", "another_day")],
             "local_on": len(locals_on), "local_now": len({(x.get("venue") or {}).get("venue_id") for x in locals_on}),
             "local_any": sum(1 for x in full if not x["chain"] and not x["chain_venue"]),
             "local_known": local_known, "local_on_matched": len(locals_on),

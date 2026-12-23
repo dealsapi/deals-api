@@ -23,8 +23,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from .atlas import ontology as _ontology
 from .feedback import KINDS as FEEDBACK_KINDS
 from .policy import CONTACT_EMAIL
+from .who import KEYS as WHO_KEYS, SAY as WHO_SAY
 
 NUM = ["number", "string"]           # a number, or the same number as text ("32.7"): public.number reads both
 INT = ["integer", "string"]
@@ -35,7 +37,7 @@ STR = "string"
 # Kept short on purpose: tools/list is read into every agent's context (budget: tests/test_public_mode.py).
 LAT = {"type": NUM, "description": "Latitude, decimal degrees (e.g. 32.7157)"}
 LON = {"type": NUM, "description": "Longitude, decimal degrees (e.g. -117.1611)"}
-PLACE = {"type": STR, "description": "Neighbourhood, address, city or ZIP (e.g. \"North Park, San Diego\")"}
+PLACE = {"type": STR, "description": "Neighbourhood, city or ZIP (e.g. \"North Park, San Diego\")"}
 HERE = {"type": STR, "description": "A handle returned by locate, valid 30 minutes"}
 
 
@@ -75,20 +77,19 @@ class Tool:
 
 FILTER = {
     "type": "object", "additionalProperties": False,
-    "description": "Typed filter inside the location set; every key optional. Ids, not sentences.",
+    "description": "Optional keys; ids, not sentences",
     "properties": {
-        "food": {"type": "array", "items": {"type": STR}, "description": "cuisine (mexican, italian, japanese, thai, "
-                 "seafood, american ...) or dish id (taco, burger, pizza, wings, sushi, oyster, ramen ...); a dish "
-                 "also matches narrower dishes (cheeseburger for burger)"},
+        "food": {"type": "array", "items": {"type": STR}, "description": "cuisine (mexican, thai, seafood ...) "
+                 "or dish id (taco, burger, pizza, wings ...), narrower dishes included"},
         "drinks": {"type": "array", "items": {"type": STR}, "description": "\"any\" (any bar drink), coffee, or a "
-                   "drink id: beer, wine, cocktail, margarita, sake ..."},
+                   "drink id: beer, wine, cocktail, sake ..."},
         "broader": {"type": "boolean", "description": "also the broader dish, labelled (a burger deal for cheeseburger)"},
-        "max_price": {"type": NUM, "description": "price cap in dollars for the asked thing"},
+        "max_price": {"type": NUM, "description": "dollars, for the asked thing"},
         "daypart": {"type": "array", "items": {"type": STR, "enum": ["breakfast", "brunch", "lunch", "happy_hour",
                                                                       "dinner", "late_night"]},
-                    "description": "parts of the day"},
-        "on_now": {"type": "boolean", "description": "only offers whose when.status is on at `at` (default now), from "
-                   "stated hours or else opening hours; rows with when.status unconfirmed are removed"},
+                    "description": "meal times"},
+        "on_now": {"type": "boolean", "description": "only offers on at `at`, by stated hours, else opening hours; "
+                   "unconfirmed rows are removed"},
         "deal_kind": {"type": "array", "items": {"type": STR, "enum": ["happy_hour", "bogo", "free", "percent_off",
                                                                         "amount_off", "price_point", "combo", "special"]},
                       "description": "offer kinds"},
@@ -99,15 +100,19 @@ FILTER = {
                                                                          "fast_food", "nightclub"]},
                        "description": "kinds of place"},
         "channel": {"type": "array", "items": {"type": STR, "enum": ["delivery", "pickup", "online"]},
-                    "description": "ordering channels; default any"},
+                    "description": "default any"},
         "avoid": {"type": "array", "items": {"type": STR, "enum": ["min_spend", "membership", "app", "code",
-                                                                    "purchase_required", "dine_in_only", "new_customer",
-                                                                    "restricted_audience"]},
-                  "description": "leave out offers that state this condition"},
+                                                                    "purchase_required", "dine_in_only", "takeout_only",
+                                                                    "new_customer", "restricted_audience"]},
+                  "description": "leave out offers stating this"},
         "chain": {"type": STR, "enum": ["chain", "local", "any"],
-                  "description": "chain or local (independent) only; default any"},
+                  "description": "local = independent; default any"},
         "trust": {"type": STR, "enum": ["confirmed", "any"],
                   "description": "confirmed: read on the venue's own page"},
+        # (the ids: ontology.json facets.audience, the one list)
+        "audience": {"type": "array", "items": {"type": STR, "enum": [e["id"] for e in _ontology.entries("audience")]},
+                     "description": "only offers for these people, when the user says so"},
+        **{k: {"type": INT if k == "group_size" else "boolean", "description": WHO_SAY[k]} for k in WHO_KEYS},
     },
 }
 
@@ -117,40 +122,39 @@ REGISTRY: tuple[Tool, ...] = (
         title="Food and drink deals near the user",
         open_world=True,
         description=(
-            "Searches stored food and drink deals (happy hours, specials, chain offers) around a US location: top 10, "
-            "best first, each with price, when, conditions, source URL and quote; also_here: other offers there then.\n"
+            "Stored food and drink deals (specials, chain offers, happy hours) around a US location: top 10, "
+            "best first, each with price, when, conditions, source URL and quote; also_here: other offers there.\n"
             "near is required: {\"lat\": 32.75, \"lon\": -117.16}, {\"place\": \"North Park, San Diego\"} (area, "
-            "address, city, ZIP) or {\"here\": handle returned by locate}. There is no default location; a call "
-            "without near returns an error.\n"
+            "city, ZIP) or {\"here\": handle returned by locate}. Without near the call returns an error.\n"
             "q: the request in plain words (\"family deal\", \"Taco Bell\"); without q, what is on near the location. "
-            "filter: optional ids; each key removes non-matching rows, and without it every offer is ranked, those on "
-            "at `at` first. at: local time, \"thu 5pm\" or \"2026-12-10T17:00\"; default now. radius_mi: "
+            "filter: optional ids; rows that miss them are removed (group and family only reorder). Offers on at `at` "
+            "come first. at: local time, \"thu 5pm\" or \"2026-12-10T17:00\"; default now. radius_mi: "
             "default 3, widened to 5, 10, 25 while fewer than 10 options fit; a sent radius is kept.\n"
-            "Result: say (a complete answer in plain language, ready to show as is, with what the rows' pages "
-            "state), deals, also (labelled alternatives when q names a chain or venue), "
-            "coverage (status fresh, stale or partial: not every place there read; note says which), menu_prices and "
+            "Result: say (a complete plain answer, ready to show), deals, "
+            "also (alternatives when q names a chain or venue), "
+            "coverage (fresh, stale or partial: not every place there is read), menu_prices and "
             "places (not deals), next (arguments for the next page), guidance (how the fields read), trace."),
         params={"near": {"type": "object", "additionalProperties": False,
-                         "description": "Required: {lat, lon}, {place} or {here}",
+                         "description": "{lat, lon}, {place} or {here}",
                          "properties": {"lat": LAT, "lon": LON, "place": PLACE, "here": HERE}},
-                "q": {"type": STR, "description": "The request in plain words (e.g. \"tacos under $10\"); optional"},
+                "q": {"type": STR, "description": "The request in plain words; optional"},
                 "filter": FILTER,
-                "radius_mi": {"type": NUM, "description": "Miles, 0.1 to 25; default 3, widened if few fit"},
-                "at": {"type": STR, "description": "Local time, ISO or words (\"thu 5pm\"); default now"},
+                "radius_mi": {"type": NUM, "description": "Miles, 0.1 to 25"},
+                "at": {"type": STR, "description": "Local time"},
                 "limit": {"type": INT, "description": "Rows, 1 to 25; default 10"},
                 "exclude": {"type": ["array", "string"], "items": {"type": STR},
-                            "description": "Ids of deals already shown; `next` in a result carries them"}},
+                            "description": "Ids of deals already shown (`next` has them)"}},
         legacy=("wait", "wait_s", "discover"),     # the plugin skill sent them; ignored for one version (trace says so)
         # (2026-12-09) the location or moment sent beside near / at instead of in it: read, said in trace.read_as
         aliases=("lat", "lon", "place", "here", "location", "when", "next", "food", "drinks", "broader", "max_price",
-                 "daypart", "on_now", "deal_kind", "diet", "venue_kind", "channel", "avoid", "chain", "trust"),
+                 "daypart", "on_now", "deal_kind", "diet", "venue_kind", "channel", "avoid", "chain", "trust", "audience", *WHO_KEYS),
     ),
     Tool(
         name="locate",
         title="Where a place is, and what deals are around it",
         open_world=True,
         description=(
-            "Resolves a place name (neighbourhood, address, city or ZIP), or a lat/lon point, to a `here` handle that "
+            "Resolves a place name (neighbourhood, city or ZIP), or a lat/lon point, to a `here` handle that "
             "deals_near accepts as near ({\"here\": ...}; valid 30 minutes). Also returns other readings when the "
             "words are ambiguous, and a summary of what is within 3 miles: number of offers, top dishes, cuisines, "
             "deal kinds and dayparts, and coverage. A call with neither a place nor a point returns an error."),
@@ -162,8 +166,8 @@ REGISTRY: tuple[Tool, ...] = (
         title="Food and drink deals near a place",
         open_world=True,
         description=(
-            "Food and drink deals near a place: happy hours, specials, chain offers. Best first, with sources.\n"
-            "lat, lon: the point to search around; or place: neighbourhood, address, city. One is required (no default location).\n"
+            "Food and drink deals near a place: specials, chain offers, happy hours. Best first, with sources.\n"
+            "lat, lon: the point to search around; or place: neighbourhood, city, ZIP. One is required (no default location).\n"
             "q: the request in plain words (\"happy hour\", \"tacos under $10\", a venue). when: ISO or \"thu 5pm\"; default now.\n"
             "radius_m: default a 20 min walk. limit: 1-25. exclude: ids shown. client: opt-in id. fields: \"full\".\n"
             "everyday: \"exclude\" drops always-on rows. context: the q a follow-up follows.\n"
@@ -229,10 +233,10 @@ REGISTRY: tuple[Tool, ...] = (
         description=(
             "The schema of the stored graph deals_near answers from, as JSON: object types (Venue, Deal, ChainOffer,\n"
             "Dish, TimeWindow, Evidence ...) with properties, keys and provenance (as_of, confidence, attribution), link\n"
-            "types, actions, functions and the facet ids q is read into. section: \"dishes\" adds the dish taxonomy (the ids\n"
-            "filter.food and filter.drinks take); \"graph\" gives the graph tables, query grammar and examples."),
+            "types, actions, functions and the facet ids q is read into. section: \"dishes\" is the dish list alone (the ids\n"
+            "filter.food and filter.drinks take)."),
         params={"section": {"type": STR,
-                            "description": "\"schema\" (default), \"dishes\" or \"graph\""}},
+                            "description": "\"schema\" (default) or \"dishes\""}},
     ),
     Tool(
         name="graph_query",

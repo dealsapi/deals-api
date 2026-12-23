@@ -37,6 +37,8 @@ plans the HOLD rules only.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
 from ..switches import switch as _switch
@@ -61,8 +63,30 @@ def holds_on() -> bool:
     return _switch("ATLAS_CHAIN_HOLDS")
 
 
+_ONCE: contextvars.ContextVar[list | None] = contextvars.ContextVar("chain_held_once", default=None)
+
+
+@contextlib.contextmanager
+def held_once():
+    """held() is worked out once in here: for a read of thousands of venues (objects.serving), each of which asks for it."""
+    tok = _ONCE.set([])
+    try:
+        yield
+    finally:
+        _ONCE.reset(tok)
+
+
 def held(con) -> dict[str, str]:
     """{offer_id: reason} of the chain offers the job holds (empty with ATLAS_CHAIN_HOLDS=0)."""
+    once = _ONCE.get()
+    if once is None:
+        return _held(con)
+    if not once:
+        once.append(_held(con))
+    return dict(once[0])
+
+
+def _held(con) -> dict[str, str]:
     if not holds_on():
         return {}
     try:
@@ -513,9 +537,6 @@ def narrow(row: dict, page: str | None = None, skip=()) -> tuple[dict, list[str]
             row = apply_set(row, c["set"])
             kinds.append(k)
     return row, kinds
-
-
-_LIFT = {"vary": ("participating", None), "dine_in": (None, "dine_in"), "purchase": (None, ("with_purchase", "min_spend"))}
 
 
 def reviewer_lifted(con, offer_id: str | None) -> set[str]:

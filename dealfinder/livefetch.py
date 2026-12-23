@@ -24,15 +24,17 @@ import contextlib
 import ipaddress
 import math
 import os
+import random
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.robotparser
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlparse
 
-from dealfinder import crawl_rules
+from dealfinder import crawl_rules, webbotauth
 
 try:  # the mcp SDK ships httpx as `httpx2`; plain httpx works too
     import httpcore  # type: ignore
@@ -41,7 +43,9 @@ except ImportError:  # pragma: no cover - depends on the environment
     import httpcore2 as httpcore  # type: ignore
     import httpx2 as httpx  # type: ignore
 
-UA = "dealfinder-live/0.2 (+deal lookup prototype; reads public deal pages only; respects robots.txt)"
+# the whole label of every crawler request, signed or not, the bot page's address included (webbotauth.user_agent)
+UA = webbotauth.user_agent("dealfinder-live/0.2 (Deals API crawler; reads public restaurant and bar pages; "
+                           "respects robots.txt)")
 CACHE_TTL_S = 900.0                  # hard cap: 15 minutes
 NEG_TTL_S = 120.0      # a failed fetch is not retried for 2 minutes (keeps a dead host from eating every budget)
 
@@ -62,7 +66,9 @@ ROBOTS_TTL_S = _robots_ttl()  # robots.txt is policy, not deal text
 # again for this long: the other pages of that host in the same job wait on the same answer instead of each retrying
 ROBOTS_FAIL_TTL_S = 900.0
 HOST_TIMEOUT_S = 2.2
+SITEMAP_BYTES = 16_000_000        # a sitemap is a plain list (Subway's: 10.3 MB, 0.4 MB as sent); asked for by chain_lists only
 MAX_BYTES = 1_500_000
+MAX_REDIRECTS = 10          # (2026-12-22) redirects followed for a page or robots.txt (was 3: rebrands need 5+)
 MAX_CACHE = 2000
 # (2026-11-19) requests in flight to one shared network, process-wide, on every fetch path (robots.txt, pages, site
 # checks; net_slot). Site builders host thousands of restaurant sites on a few addresses (Squarespace, Wix, Square
@@ -71,11 +77,11 @@ MAX_CACHE = 2000
 # once, and a 429 on robots.txt refuses that site for ROBOTS_FAIL_TTL_S. Keyed by the first address's /24 (IPv6 /48).
 NET_CONCURRENCY = 4
 # (2026-12-07, docs/DECISIONS.md "Several areas onboarded at once") request starts to one shared network at least this
-# far apart, process-wide, on every fetch path (net_slot, with one of the NET_CONCURRENCY slots in hand). 0: no
-# spacing (every job but onboard.run_parallel, as before). The parallel onboarding sets it for its run so that more
-# slices in flight cannot raise the rate a platform's /24 sees above what one onboarding sends it today. While it is
-# set, a host's requests (robots.txt too) also start a full host gap after its last actual start.
-NET_PACE_S = 0.0
+# far apart, on every fetch path (net_slot, with one of the NET_CONCURRENCY slots in hand; wait_start for a render).
+# (2026-12-22) Every process's default, and shared by all of them (_shared_start): the limit is on all our crawling
+# together. A job may set it higher for its run. While it is set, a host's requests (robots.txt too) also start a full
+# host gap after its last actual start.
+NET_PACE_S = 0.5
 # ... and, while it is set, sites of one shared network being read at once (the sweep's site_slot): a site waits for
 # its network's room BEFORE its own time budget starts, so the spacing above queues at most this many sites' requests
 # and never runs a site's budget out (the rescreen met that at its 0.5 s pace on 2026-12-07: 484 sites deferred
@@ -110,6 +116,9 @@ def blocked(url: str) -> str | None:
         return "delivery platform (never fetched)"
     if crawl_rules.meta_host(h):        # (2026-12-11, docs/CRAWL-RULES.md rule 5) every path, every hop
         return crawl_rules.META_WHY
+    from .atlas import verify           # (late: verify imports this module)
+    if verify.deal_listing(url):        # (2026-12-22) other businesses' deals, collected: also when the map calls it a venue's site
+        return "deal-listing site (never fetched)"
     if crawl_rules.opted_out(h):        # (2026-12-11, docs/CRAWL-RULES.md rule 3) permanent, read before every fetch
         return crawl_rules.OPT_OUT_WHY
     if crawl_rules.opt_out_unread():
@@ -147,6 +156,47 @@ def public_ip(ip: str) -> bool:
 NAT64, GLOBAL_UNICAST6 = ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("2000::/3")
 
 
+# (2026-12-22, docs/DECISIONS.md "No answer is not a dead site") "no such name" is believed only while names that always
+# exist resolve. macOS gives the same EAI_NONAME when this process has no free file handle or the network is out:
+# 12-15/16, about 12,500 hosts that do resolve were written off that way. Everything else a lookup can fail with (our time limit
+# in a busy process, EAI_AGAIN, no handle) says nothing about the site at all.
+NO_NAME = frozenset(getattr(socket, k) for k in ("EAI_NONAME", "EAI_NODATA") if hasattr(socket, k))
+NAME_UNSURE = " (the lookup failed, not the name)"
+KNOWN_NAMES = ("www.google.com", "www.apple.com", "www.wikipedia.org", "www.cloudflare.com")
+NAMES_CHECK_S = 5.0              # one check of the known names stands for this long
+_NAMES = {"at": float("-inf"), "ok": True}      # time.monotonic() of the last check, and what it said
+
+
+UNREACHED_RETRY_D = 3            # days the website check's own 'unreached' stands (atlas/layers.py)
+
+
+def no_such_name(e: BaseException) -> bool:
+    return isinstance(e, socket.gaierror) and e.errno in NO_NAME
+
+
+async def names_answer() -> bool:
+    """Do lookups work here at all? True when any of KNOWN_NAMES resolves (nothing is sent to them); asked at most
+    every NAMES_CHECK_S. A change is printed: while it is False no site is judged (screen.run stops)."""
+    if time.monotonic() - _NAMES["at"] >= NAMES_CHECK_S:
+        async def one(h: str) -> bool:
+            try:
+                return bool(await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
+                    h, 443, type=socket.SOCK_STREAM), NAMES_CHECK_S))
+            except (OSError, asyncio.TimeoutError):
+                return False
+        ok = any(await asyncio.gather(*(one(h) for h in KNOWN_NAMES)))
+        if ok != _NAMES["ok"]:
+            print("  !! NAME LOOKUPS " + ("WORK AGAIN" if ok else "ARE FAILING HERE: " + ", ".join(KNOWN_NAMES) +
+                  " do not resolve either. No site is judged until they do"), file=sys.stderr, flush=True)
+        _NAMES.update(at=time.monotonic(), ok=ok)
+    return _NAMES["ok"]
+
+
+def names_down() -> bool:
+    """The last lookup failure found the known names failing too, and they still do."""
+    return not _NAMES["ok"] and not run(names_answer())
+
+
 class PublicOnlyBackend(httpcore.AsyncNetworkBackend):
     """Connects only to public addresses: resolves the host, refuses it if ANY answer is not public, and connects to
     the checked IP literal. TLS still verifies the URL's host name (httpcore passes it to start_tls separately)."""
@@ -159,7 +209,8 @@ class PublicOnlyBackend(httpcore.AsyncNetworkBackend):
             infos = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM),
                                            timeout)
         except (OSError, asyncio.TimeoutError) as e:
-            raise httpcore.ConnectError(f"cannot resolve {host}") from e
+            gone = await names_answer() and no_such_name(e)
+            raise httpcore.ConnectError(f"cannot resolve {host}" + ("" if gone else NAME_UNSURE)) from e
         ips = list(dict.fromkeys(i[4][0] for i in infos))
         if not ips or not all(public_ip(ip) for ip in ips):
             raise httpcore.ConnectError(f"{host} resolves to a non-public address")
@@ -183,19 +234,18 @@ class PublicOnlyBackend(httpcore.AsyncNetworkBackend):
 def client(limits=None, **kw):
     """The AsyncClient every page and robots.txt fetch uses: no proxy from the environment, PublicOnlyBackend, no
     cookies kept, the honest User-Agent whatever headers the caller passes. With ATLAS_WEB_BOT_AUTH=1 every request it
-    sends (each redirect hop, robots.txt too) is signed with Web Bot Auth (webbotauth.py) and the User-Agent names the
-    bot page; off by default."""
-    from dealfinder import webbotauth
+    sends (each redirect hop, robots.txt too) is signed with Web Bot Auth (webbotauth.py); off by default."""
     sign = webbotauth.request_hook()   # None when off; raises when on but not configured
     t = httpx.AsyncHTTPTransport(limits=limits or httpx.Limits(max_connections=100, max_keepalive_connections=20),
                                  trust_env=False)
     t._pool._network_backend = PublicOnlyBackend()  # httpx has no public knob for this; test_core_fixes pins it
     kw["headers"] = {"Accept": "text/html,*/*;q=0.5", "Accept-Language": "en-US,en;q=0.8", **(kw.get("headers") or {}),
-                     "User-Agent": webbotauth.user_agent(UA) if sign else UA}
+                     "User-Agent": UA}
     kw.setdefault("cookies", None)
     if sign:
         hooks = dict(kw.get("event_hooks") or {})
         hooks["request"] = [*hooks.get("request", []), sign]   # last, so nothing changes a header after signing
+        hooks["response"] = [*hooks.get("response", []), webbotauth.count_answer]
         kw["event_hooks"] = hooks
     return httpx.AsyncClient(transport=t, trust_env=False, **kw)
 
@@ -215,7 +265,7 @@ def client(limits=None, **kw):
 # REFUSED keeps 429 for atlas/thirdparty.py's API hosts (their own policy); verify._get handles 429 as a throttle first.
 GAP_S = 0.3
 REST_S = 3600.0
-REFUSED = (401, 403, 429, 451)
+REFUSED = (401, 403, 406, 429, 451)
 BOT_WALL = re.compile(r"just a moment|attention required|captcha|access denied|are you a robot|verify you are human|"
                       r"request is being verified|before we continue", re.I)   # (the last: HUMAN / PerimeterX, Jimmy John's)
 SHARED_HOSTS = re.compile(r"s3[.-](?:[a-z0-9-]+\.)?amazonaws\.com|storage\.googleapis\.com|(?:docs|drive|sites)\.google\.com|"
@@ -292,15 +342,19 @@ def page_key(url: str) -> str:
 # key (a host, a shared platform's path, or a page a robots.txt rule refuses) climbs LADDER_S, one step per refusal
 # that comes AFTER the previous rest ended (several requests in flight when the first refusal lands are one refusal):
 #   1st refusal: 72 h;  2nd: 30 days;  3rd: do not ask, until a human clears it (`jobs hosts --clear <host>`).
+# (docs/bot/index.html promises this.) (2026-12-22, owner decisions) Two answers hold from the first: kind 'never' (a 451,
+# a refusal whose words tell bots or us to stay away), and kind 'wall' (wall_kind: an "are you human" page or a firewall's
+# page), "waiting: wall". Nobody told us to stop there, so it is no "do not ask", but no job asks until the site or the
+# company behind it says yes (`jobs walls --open`, atlas/walls.py). A wall counts as no refusal; those counted before it stay.
 # A Retry-After longer than the step is honoured. The ladder lives in the shared rest file beside the rests (keys
 # "ladder:<key>"), so every process and every fetch path (verify._get) climbs the same one; the DB keeps a copy
-# (atlas/watch.py ladder_sync) so a lost or quarantined file does not forget a do-not-ask host. A step is forgotten
-# once its rest ended LADDER_MEMORY_S ago with no new refusal (a site that refused once a year ago starts again at 1).
+# (atlas/watch.py ladder_sync) so a lost or quarantined file does not forget a do-not-ask host. A step is never
+# forgotten (2026-12-22; it was, 90 days after its rest: a third refusal could then start again at 72 h).
 # On a shared platform (SHARED_HOSTS) a tenant's 401 / 403 / 451 climbs only that path's ladder; SHARED_REST_N such
 # paths within REST_S rest the whole host for REST_S without climbing its ladder (three missing S3 files are not the
 # platform refusing us); a bot wall there is about us and climbs the host's (a 429 is a throttle: throttle()).
 LADDER_S = (72 * 3600.0, 30 * 86400.0, None)
-LADDER_MEMORY_S = 90 * 86400.0
+LADDER_MEMORY_S = 3650 * 86400.0       # how long the file keeps a step whose rest is over
 FOREVER = 4102444800.0             # 2100-01-01: the end of a do-not-ask rest (old readers of the file honour it too)
 LADDER_PREFIX = "ladder:"
 _LADDER: dict = {}                 # key -> ladder state (this process's view; the file is the shared one)
@@ -316,6 +370,11 @@ def _ladder_state(v) -> dict | None:
 
 def _stamp(s: dict | None) -> float:
     return max(float((s or {}).get("at") or 0), float((s or {}).get("cleared") or 0))
+
+
+def _holds(s: dict) -> bool:
+    """Whether this state's `until` keeps us away: a counted refusal, or a wall."""
+    return bool(int(s.get("level") or 0)) or s.get("kind") == "wall"
 
 
 def ladder_get(key: str) -> dict | None:
@@ -345,17 +404,20 @@ def ladder_step(key: str, status: int, why: str, retry_s: float = 0.0, kind: str
     the key is still resting (an in-flight request's answer) is not a new step: the state is returned unchanged."""
     now = time.time() if now is None else now
     s = ladder_get(key) or {}
-    if s and float(s.get("until") or 0) > now and int(s.get("level") or 0) > 0:
+    lvl, running = int(s.get("level") or 0), float(s.get("until") or 0) > now
+    same, n = running and _holds(s), int(s.get("n") or 0)
+    if same and (kind not in ("never", "wall") or float(s["until"]) >= FOREVER):
         return s
-    lvl = int(s.get("level") or 0)
-    if lvl and now - float(s.get("until") or 0) > LADDER_MEMORY_S:
-        lvl = 0                                          # an old step, long forgotten: start again
-    lvl = min(lvl + 1, len(LADDER_S))
-    step = LADDER_S[lvl - 1]
+    if kind == "wall":                                   # no refusal: the step this answer took at its header is taken back
+        if same and status in REFUSED:
+            lvl, n = max(0, lvl - 1), max(0, n - 1)
+    else:                                                # (same: this answer's words, read now: no new step)
+        lvl, n = len(LADDER_S) if kind == "never" else min(lvl + (not same), len(LADDER_S)), n + 1
+    step = None if kind == "wall" else LADDER_S[lvl - 1]
     until = FOREVER if step is None else now + max(step, float(retry_s or 0))
     s = {"level": lvl, "at": round(now, 1), "until": round(until, 1), "status": int(status or 0), "why": str(why)[:80],
-         "n": int(s.get("n") or 0) + 1, "first": s.get("first") or round(now, 1), "kind": kind,
-         "cleared": s.get("cleared"), "by": None}   # (review of throttle-fix) a new step is nobody's clearing
+         "n": n, "first": s.get("first") or round(now, 1), "kind": kind,
+         "cleared": s.get("cleared"), "by": None, **{k: s[k] for k in ("builder", "opened") if s.get(k)}}   # (review of throttle-fix) a new step is nobody's clearing
     _LADDER[key] = s
     _ladder_share(key, s)
     return s
@@ -367,7 +429,7 @@ def ladder_put(states: dict[str, dict]) -> None:
     now = time.time()
     for key, s in states.items():
         _LADDER[key] = dict(s)
-        if int(s.get("level") or 0) and float(s.get("until") or 0) > now:
+        if _holds(s) and float(s.get("until") or 0) > now:
             with _PACE_LOCK:
                 _REST[key] = (float(s["until"]), int(s.get("status") or 0), str(s.get("why") or ""), _stamp(s))
     if states:
@@ -380,7 +442,7 @@ def _ladder_entry(d: dict, key: str, s: dict) -> None:
     keep = FOREVER if until >= FOREVER else max(until, _stamp(s)) + LADDER_MEMORY_S
     lvl = int(s.get("level") or 0)
     d[LADDER_PREFIX + key] = [round(keep, 1), lvl, json.dumps(s, separators=(",", ":"))]
-    if lvl and until > time.time() and float((d.get(key) or [0])[0]) < until:
+    if _holds(s) and until > time.time() and float((d.get(key) or [0])[0]) < until:
         d[key] = [round(until, 1), int(s.get("status") or 0), f"{s.get('why') or ''} (refusal {lvl})"[:80]]
 
 
@@ -393,11 +455,77 @@ def do_not_ask(url: str) -> dict | None:
     h, path = _rest_keys(url)
     for k in (h, path, page_key(url)):
         s = ladder_get(k) if k else None
-        if s and int(s.get("level") or 0) >= len(LADDER_S):
+        if s and int(s.get("level") or 0) >= len(LADDER_S) and s.get("kind") != "wall":
             if s.get("kind") == "robots" and robots_rest_lifted(url, "robots.txt disallows"):
                 continue    # (2026-12-11) robots.txt decides again for a page the exception may cover
             return {**s, "key": k}
     return None
+
+
+# (2026-12-22, owner decision) a refusal's own words that tell bots, or us, to stay away
+_BOT = rf"(?:{re.escape(UA.split('/')[0])}|bots?|robots?|crawlers?|crawling|spiders?|scrapers?|scraping|automated (?:access|requests?|traffic|tools?|quer(?:y|ies)|systems?))"
+_NOT_WELCOME = r"(?:not (?:allowed|permitted|welcome)|prohibited|forbidden|block(?:ed|s)?|denied|banned|disallowed|den(?:y|ies)|prohibits?|forbids?)"
+_STAY_AWAY = re.compile(rf"\b{_BOT}\b[^.<>]{{0,80}}\b{_NOT_WELCOME}\b|\b(?:no|{_NOT_WELCOME})\b[^.<>]{{0,40}}\b{_BOT}\b|"
+                        r"\bstay away\b|\bdo not (?:come back|return|crawl|scrape)\b|\bstop (?:crawling|scraping)\b", re.I)
+STAY_AWAY_WHY = "asks bots to stay away"
+
+
+WALL_WHY = "waiting: wall"
+WALLS = ("cloudflare challenge", "sg-captcha", "firewall page", "unclear")
+
+
+def wall_kind(status: int, challenge, edge, body) -> str | None:
+    """Which of WALLS a refused read met, from what a fetch notes (challenge_of, edge_of, body_kind), or None: no wall. A
+    page built by script alone is a challenge; one with words is the firewall saying it blocked us. None too for the CDN's
+    own error page (a 404, 409 or 5xx but 503: the site is down or gone), and for a plain refusal of the site's own
+    server that only looks like a wall (its title says "access denied", or it carries a CDN's widget without the CDN)."""
+    if not challenge or status in (404, 409, 410) or status >= 500 and status != 503:
+        return None
+    if challenge == "siteground":
+        return "sg-captcha"
+    if status in (401, 403, 406) and body != "js_shell" and (challenge == "other" or challenge == "cloudflare" != edge):
+        return None
+    if challenge == "cloudflare" and (body == "js_shell" or status in (200, 503)):
+        return "cloudflare challenge"
+    return "firewall page" if status in (401, 403, 405, 406) and body != "js_shell" else "unclear"
+
+
+_SCRIPT_TAG = re.compile(r"<script\b[^>]*>", re.I)
+_PAGE_PARTS = re.compile(r"<(?:img|a|link|frame|iframe)\b|http-equiv\s*=\s*[\"']?refresh", re.I)
+
+
+def imperva_block(text: str | None) -> bool:
+    """(2026-12-22) Imperva's block page, which answers 200: almost no words, and the page is its incident frame or
+    nothing but its own script. A page with words, or an app's shell with its own scripts beside it, only loads it."""
+    head = (text or "")[:BODY_LOOK_CHARS]
+    low = head.lower()
+    if "_incapsula_resource" not in low and "incapsula incident" not in low:
+        return False
+    # a picture, link, frame or refresh besides the incident's own frame: a front page of the site's, not a block
+    if _PAGE_PARTS.search(re.sub(r"<iframe\b[^>]*_incapsula_resource[^>]*>", "", low)):
+        return False
+    if "incapsula incident" in low or re.search(r"<iframe\b[^>]*_incapsula_resource", low):
+        return _visible_len(head) < 400
+    scripts = _SCRIPT_TAG.findall(head)
+    return _visible_len(head) < 120 and all("_incapsula_resource" in t.lower() for t in scripts) and \
+        not _JS_SHELL.search(head)
+
+
+def hold_of(status: int, headers, text: str | None, ctype: str = "") -> tuple[str, str] | None:
+    """(ladder kind, why) of a refusal that holds from the first, or None (it is counted, LADDER_S). A no is a no, on a
+    wall's page too."""
+    if status == 451:
+        return "never", "HTTP 451"
+    if status == 200 and imperva_block(text):
+        return "wall", f"{WALL_WHY} (imperva)"
+    title = re.search(r"<title[^>]*>([^<]{0,300})</title>", (text or "")[:50_000], re.I) if status in (200, 503) else None
+    titled = bool(title and BOT_WALL.search(title.group(1)))
+    if status not in (202, 401, 403, 405, 406, 503) and not titled:
+        return None
+    wall = wall_kind(status, challenge_of(status, headers, text), edge_of(headers), body_kind(text, ctype)) or titled and "unclear"
+    if (wall or status in (401, 403, 406)) and _STAY_AWAY.search(_visible(text or "")):
+        return "never", f"{'bot wall, ' if wall else ''}HTTP {status}, {STAY_AWAY_WHY}"
+    return ("wall", f"{WALL_WHY} ({wall})") if wall else None
 
 
 def robots_rest_lifted(url: str, why) -> bool:
@@ -430,6 +558,21 @@ def ladder_clear(key: str, by: str = "jobs hosts --clear") -> dict | None:
         d[LADDER_PREFIX + key] = [round(now + LADDER_MEMORY_S, 1), 0, json.dumps(s, separators=(",", ":"))]
     _file_edit(edit)
     return old
+
+
+def ladder_open(states: dict[str, dict]) -> None:
+    """Put these states and end their hosts' rests now, here, in the file and (their cleared stamp) in every process."""
+    with _PACE_LOCK:
+        for k, s in states.items():
+            _LADDER[k] = dict(s)
+            _REST.pop(k, None)
+    _file_edit(lambda d: [(d.pop(k, None), _ladder_entry(d, k, s)) for k, s in states.items()])
+
+
+def waiting(url: str) -> dict | None:
+    """The ladder state when the url's host waits behind a wall (kind 'wall'; atlas/walls.py)."""
+    return next((s for k in _rest_keys(url) if k and (s := ladder_get(k)) and s.get("kind") == "wall" and
+                 float(s.get("until") or 0) >= FOREVER), None)
 
 
 def ladder_forgive(key: str, by: str) -> tuple[dict | None, list | None]:
@@ -499,7 +642,9 @@ def rest(url: str, status: int, why: str, seconds: float = 0.0, kind: str = "ref
             for k in [k for k, v in _REST.items() if v[0] < now]:
                 _REST.pop(k, None)
     key, host_too = (page_key(url) if page else h), False
-    if not page and path and status in (401, 403, 451):
+    if kind in ("never", "wall") and path and status not in (401, 403, 406, 451):
+        kind = "refusal"                 # (a wall on a shared platform is not every tenant's word: the usual steps)
+    if not page and path and status in (401, 403, 406, 451):
         key = path
         with _PACE_LOCK:
             recent = sum(1 for k, v in _REST.items() if k.startswith(h + "/") and k != path and v[0] > now and
@@ -544,6 +689,24 @@ def throttle_error(err) -> bool:
     throttle: a 429 on the page or its robots.txt, a rest set by one, or a 503 with Retry-After."""
     e = str(err or "")
     return THROTTLE_WHY in e or bool(re.search(r"\bHTTP 429\b", e))
+
+
+def said(status: int, err, throttled: bool = False) -> str | None:
+    """(2026-12-22, docs/DECISIONS.md "Only the site's own word is a refusal") What a failed read's answer told us: 'stop'
+    (a 401 / 403 / 406 / 451, a bot wall, SiteGround's 202, a robots.txt rule, an address we never fetch; also when read
+    from a rest one of them set), 'wait' (a throttle), or None: nothing (no connection, TLS, a 404, a 5xx, a robots.txt
+    that could not be fetched, a redirect loop, our own limits). The one test behind 'refused' and 'fail:blocked'."""
+    e = str(err or "")
+    if throttled or throttle_error(e):
+        return "wait"
+    if status in (401, 403, 406, 451) or e.startswith("blocked") or SG_CHALLENGE_WHY in e or _STOP_WHY.search(e):
+        return "stop"
+    return None
+
+
+# (a robots.txt over our size cap is our limit, not a rule we read; a 202 before 12-11 had no name for its wall)
+_STOP_WHY = re.compile(r"robots\.txt disallows|disallowed by robots\.txt(?! \(over)|robots\.txt HTTP 202|"
+                       r"robots\.txt redirect (?:blocked|to a resting host)|bot wall|waiting: wall|\bHTTP (?:401|403|406|451)\b")
 
 
 def retry_after_s(v: str | None) -> float:
@@ -706,7 +869,7 @@ def _still_resting(key: str, v, now: float) -> bool:
     if not key.startswith(LADDER_PREFIX):
         return True
     s = _ladder_state(v)
-    return bool(s and int(s.get("level") or 0) and float(s.get("until") or 0) > now)
+    return bool(s and _holds(s) and float(s.get("until") or 0) > now)
 
 
 def _file_edit(fn) -> None:
@@ -737,10 +900,76 @@ def _file_edit(fn) -> None:
         pass
 
 
+def _shared_start(gaps: dict[str, float]) -> float:
+    """(2026-12-22) The paced jobs' starts, shared by every process of this machine beside the rest file: 0 and `now`
+    booked for every key (a /24, a host), or the seconds until all are free. No file, or one that cannot be used: 0,
+    this process's own pace stands."""
+    path = rest_file()
+    if not path:
+        return 0.0
+    try:
+        import fcntl
+        import json
+        with open(path + ".pace", "a+") as f:            # (closing it gives the lock back)
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0)
+            now = time.time()
+            try:          # (review) a time ahead of now (the clock was set back) counts as now: one pace, never an hour
+                d = {k: min(float(t), now) for k, t in json.loads(f.read() or "{}").items()}
+            except (ValueError, TypeError, AttributeError):                        # not this file's shape: anew
+                d = {}
+            wait = max(d.get(k, 0.0) + g - now for k, g in gaps.items())
+            if wait <= 0:
+                d = {k: t for k, t in d.items() if now - t < 600.0} | dict.fromkeys(gaps, now)
+            f.seek(0)
+            f.truncate()
+            f.write(json.dumps(d))
+            return max(wait, 0.0)
+    except (OSError, TypeError, AttributeError) as e:
+        global _PACE_FILE_SAID
+        if not _PACE_FILE_SAID:
+            _PACE_FILE_SAID = True
+            print(f"  ! pace file {path}.pace unusable ({type(e).__name__}): the pace holds within this process only",
+                  file=sys.stderr, flush=True)
+    return 0.0
+
+
+_PACE_FILE_SAID = False
+
+
+def wait_start(url: str, deadline: float) -> float | None:
+    """net_slot's network pace for a caller outside the event loop (a render's requests): wait for the url's /24 and
+    return the seconds waited; None, and nothing is to be sent, when the start would come after the deadline or the
+    network is resting. With no shared file this process's own pace (_SENT) still holds."""
+    host = host_of(url)
+    try:
+        ips = [i[4][0] for i in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)]
+        ip = next((x for x in ips if ":" not in x), ips[0])
+        key = str(ipaddress.ip_network(f"{ip}/{48 if ':' in ip else 24}", strict=False))
+    except (OSError, ValueError, IndexError):
+        key = UNKNOWN_NET
+    waited = 0.0
+    while not net_resting(key):
+        with _PACE_LOCK:
+            t = time.monotonic()
+            wait = _SENT.get(key, -1e9) + NET_PACE_S - t
+            if wait <= 0 and NET_PACE_S > 0:
+                wait = _shared_start({key: NET_PACE_S})
+            if wait <= 0:
+                _SENT[key] = t
+                return waited
+        if t + wait > deadline:
+            break
+        time.sleep(wait)
+        waited += wait
+    return None
+
+
 _NET_LOCK = threading.Lock()
 _NET_BUSY: dict = {}       # network key -> requests in flight (every thread and event loop of this process)
 _NET_OF: dict = {}         # host -> (time, network key or None)
 _NET_NEXT: dict = {}       # network key -> time.monotonic() its next request may start (NET_PACE_S > 0 only)
+_SENT: dict = {}           # network key or host -> time.monotonic() its last request really started (as _NET_NEXT)
 _NET_SITES: dict = {}      # network key -> sites being read (site_slot; NET_PACE_S > 0 only)
 _HOST_AT: dict = {}        # host -> time.monotonic() its last request started (NET_PACE_S > 0 only; under _PACE_LOCK)
 # (2026-11-19, local screen) counts for an operator's report, in memory only: requests sent per shared network and
@@ -758,7 +987,8 @@ CAUSES: dict = {}          # url -> cause dict (insertion order = age)
 CAUSES_HOST: dict = {}     # host -> the last cause on that host
 ROBOTS_NET: dict = {}      # host -> the network error kind of its last robots.txt fetch that raised
 _CAUSE_LOCK = threading.Lock()
-# challenge and edge signatures (headers first, then the page's own words; never acted on, only recorded)
+# challenge and edge signatures (headers first, then the page's own words): recorded, and
+# on a refusal acted on in one way only: the site waits (hold_of)
 _CHALLENGE_BODY = (
     ("cloudflare", re.compile(r"<title>\s*just a moment|cf-chl-|challenges\.cloudflare\.com|cf_chl_opt|"
                               r"attention required! \| cloudflare|cf-error-details", re.I)),
@@ -779,8 +1009,8 @@ _CODE_TAG = re.compile(r"<(/?)(script|style|noscript|svg)\b", re.I)
 BODY_LOOK_CHARS = 64_000
 
 
-def _visible_len(text: str) -> int:
-    """Characters of visible text in the first BODY_LOOK_CHARS of a page, script / style / noscript / svg blocks and
+def _visible(text: str) -> str:
+    """The visible text in the first BODY_LOOK_CHARS of a page, script / style / noscript / svg blocks and
     tags removed. Linear: one scan for the code tags, one for the others (no backtracking on an unclosed tag)."""
     t = text[:BODY_LOOK_CHARS]
     keep, pos, skip = [], 0, None
@@ -793,7 +1023,11 @@ def _visible_len(text: str) -> int:
             pos, skip = (end + 1 if end >= 0 else len(t)), None
     if skip is None:
         keep.append(t[pos:])
-    return len(re.sub(r"\s+", "", re.sub(r"<[^<>]*>", " ", " ".join(keep))))
+    return re.sub(r"<[^<>]*>", " ", " ".join(keep))
+
+
+def _visible_len(text: str) -> int:
+    return len(re.sub(r"\s+", "", _visible(text)))
 
 
 def edge_of(headers) -> str | None:
@@ -858,7 +1092,8 @@ def body_kind(text: str | None, content_type: str = "") -> str | None:
 
 
 def net_error_kind(e: BaseException | None) -> str | None:
-    """What a fetch's exception was, from its chain: 'dns' (the name does not resolve), 'non_public' (resolves to a
+    """What a fetch's exception was, from its chain: 'dns' (no such name, while known names resolve), 'dns_unsure' (the
+    lookup itself failed: our time limit, no file handle, no working resolver), 'non_public' (resolves to a
     private address: never fetched), 'connect_timeout', 'connect_refused', 'tls', 'read_timeout', 'protocol' (a
     malformed answer, a dropped connection), else 'other:<type>'. None for no exception."""
     if e is None:
@@ -871,6 +1106,8 @@ def net_error_kind(e: BaseException | None) -> str | None:
         x = x.__cause__ or x.__context__
     names = " ".join(type(c).__name__ for c in chain)
     msgs = " ".join(str(c) for c in chain).lower()
+    if NAME_UNSURE in msgs:
+        return "dns_unsure"
     if any(isinstance(c, socket.gaierror) for c in chain) or "cannot resolve" in msgs:
         return "dns"
     if "non-public address" in msgs:
@@ -879,10 +1116,10 @@ def net_error_kind(e: BaseException | None) -> str | None:
         return "connect_timeout"
     if any(isinstance(c, ConnectionRefusedError) for c in chain) or "connection refused" in msgs:
         return "connect_refused"
+    if "imeout" in names:                # (before TLS: a handshake that ran out of time names _ssl.c)
+        return "read_timeout"
     if "SSL" in names or "ssl" in msgs or "certificate" in msgs or "tls" in msgs:
         return "tls"
-    if "imeout" in names:
-        return "read_timeout"
     if any(n in names for n in ("RemoteProtocolError", "LocalProtocolError", "ReadError", "WriteError",
                                 "ConnectionReset", "IncompleteRead")):
         return "protocol"
@@ -957,9 +1194,13 @@ def net_resting(key: str | None) -> bool:
     return bool(key) and _NET_REST.get(key, 0) > time.time()
 
 
+UNKNOWN_NET = "unknown"      # the network of every host whose lookup failed on our side: paced and capped as one
+
+
 async def _net_key(host: str) -> str | None:
-    """The shared network a host is served from: its first address's /24 (IPv6 /48); None when it does not resolve
-    (the request then fails on its own)."""
+    """The shared network a host is served from: its first address's /24 (IPv6 /48); None when there is no such name
+    (the request then fails on its own). (2026-12-22) A lookup that failed on our side: the last known network, else
+    UNKNOWN_NET, not kept, so the next request looks again; it was None, and those requests had no limit."""
     hit = _NET_OF.get(host)
     if hit and time.time() - hit[0] < NET_KEY_TTL_S:
         return hit[1]
@@ -970,8 +1211,11 @@ async def _net_key(host: str) -> str | None:
         ip = next((x for x in ips if ":" not in x), ips[0] if ips else None)
         if ip:
             key = str(ipaddress.ip_network(f"{ip}/{48 if ':' in ip else 24}", strict=False))
-    except (OSError, ValueError, asyncio.TimeoutError):
+    except ValueError:
         key = None
+    except (OSError, asyncio.TimeoutError) as e:
+        if not (await names_answer() and no_such_name(e)):
+            return (hit and hit[1]) or UNKNOWN_NET
     if len(_NET_OF) > 20_000:
         _NET_OF.clear()
     _NET_OF[host] = (time.time(), key)
@@ -1015,7 +1259,7 @@ async def net_slot(client, url: str, deadline: float):
                 if at > deadline - 0.1:
                     got = False
                 else:
-                    for d in (_NET_NEXT, _HOST_AT):
+                    for d in (_NET_NEXT, _HOST_AT, _SENT):
                         if len(d) > 20_000:
                             for k in [k for k, t in d.items() if t < now - 3600.0]:
                                 d.pop(k, None)
@@ -1025,11 +1269,24 @@ async def net_slot(client, url: str, deadline: float):
                 with _NET_LOCK:
                     _NET_BUSY[key] = max(0, _NET_BUSY.get(key, 1) - 1)
                 key = None
-            elif at > now:
-                await asyncio.sleep(at - now)
-                if net_resting(key) or resting(url):
-                    # (review) its network or host began a rest (a 429, a refusal) while this request waited its
-                    # turn: not sent; the caller's next look at the host answers from the rest
+            else:
+                # (2026-12-22) a start whose event loop was busy comes late: the ones after it wait for it, so the gap
+                # is between real starts, never between planned ones
+                while True:
+                    with _PACE_LOCK:
+                        t = time.monotonic()
+                        wait = max(at, _SENT.get(key, -1e9) + pace, _SENT.get(host, -1e9) + hg) - t
+                        if wait <= 0:
+                            wait = _shared_start({key: pace, host: hg})
+                        got = t + max(wait, 0.0) <= deadline - 0.1
+                        if got and wait <= 0:
+                            _SENT[key] = _SENT[host] = t
+                    if not got or wait <= 0:
+                        break
+                    await asyncio.sleep(wait)
+                if not got or net_resting(key) or resting(url):
+                    # (review) its turn moved past the deadline, or its network or host began a rest (a 429, a refusal)
+                    # while this request waited: not sent; the caller's next look at the host answers from the rest
                     with _NET_LOCK:
                         _NET_BUSY[key] = max(0, _NET_BUSY.get(key, 1) - 1)
                     got, key = False, None
@@ -1369,7 +1626,9 @@ async def _robots_check(client, url: str, deadline: float, timeout_s: float | No
         robots_url = f"{p.scheme}://{p.netloc}/robots.txt"
         rp = None
         try:
-            for _ in range(6):  # RFC 9309 2.3.1.2: follow at least five redirects; each hop checked like a page
+            asked: set = set()      # (RFC 9309 2.3.1.2: at least five hops; each checked like a page; a loop ends at once)
+            while len(asked) <= MAX_REDIRECTS and robots_url not in asked:
+                asked.add(robots_url)
                 why = blocked(robots_url)
                 if why:
                     return False, f"robots.txt redirect blocked: {why}"

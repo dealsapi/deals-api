@@ -1009,6 +1009,19 @@ def test_reread_picks_watched_sites_least_recently_read_first():
     assert con.execute("SELECT COUNT(*) FROM rescreen_site").fetchone()[0] == 0
 
 
+def test_reread_of_a_named_list_keeps_its_order_and_takes_the_first_n():
+    """(2026-12-22) `--urls-file`: the sites most likely to hold a missed deal are read first, however recently each
+    was read, and --sites takes that many from the top."""
+    con = _watched_db()
+    con.execute("UPDATE page_watch SET error='no_offer_stored' WHERE url='https://none.test/'")
+    con.commit()
+    kw = dict(screened=("no_offer_stored",), urls=["https://none.test", "https://off.test/", "https://held.test/"])
+    scr = Reread({"off.test": "n", "held.test": "n", "none.test": "n"})
+    assert rescreen.reread(con, dry_run=True, **kw)["picked"] == 3
+    assert reread_with(scr, sites=1, **kw)["picked"] == 1
+    assert [r[0] for r in con.execute("SELECT url FROM rescreen_site")] == ["https://none.test/"]
+
+
 def test_reread_of_a_watched_site_only_adds_rows_and_pages():
     con = _watched_db()
     con.execute("INSERT INTO venues (venue_id, name, norm_name, amenity, lat, lon, cell, website, source) VALUES "

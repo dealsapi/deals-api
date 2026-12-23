@@ -1,5 +1,5 @@
 """Offline tests for the refusal ladder (2026-11-23, op55): a host that refuses climbs 72 h -> 30 days -> "do not ask"
-until a human clears it (livefetch.rest / LADDER_S, on the one fetch path verify._get; watch.ladder_sync,
+until a human clears it; an "are you human" page or a "stay away" at once (livefetch.rest / LADDER_S, on the one fetch path verify._get; watch.ladder_sync,
 watch.hosts_report, `jobs hosts`; tiers.load for the deals of a do-not-ask host).
 
 No network: every request goes through verify._get on an httpx MockTransport. The clock is moved by patching
@@ -70,6 +70,8 @@ def handler(req):
         if h == "robo.test":
             # (2026-12-11) a group naming us: the robots.txt exception (docs/CRAWL-RULES.md) never covers it
             return lf.httpx.Response(200, text="User-agent: dealfinder-live\nDisallow: /private\n")
+        if h == "sgwall.test":
+            return lf.httpx.Response(202, headers={"sg-captcha": "challenge"})
         if h == "norobots.test":
             return lf.httpx.Response(200, text="User-agent: *\nDisallow: /\n")
         return lf.httpx.Response(404)
@@ -92,6 +94,29 @@ def handler(req):
     if h == "wall.test":
         return lf.httpx.Response(200, text="<html><title>Just a moment...</title><body>checking</body></html>",
                                  headers={"content-type": "text/html"})
+    if h == "words.test":
+        return lf.httpx.Response(403, text="<html><body>Automated access is <b>not permitted</b>.</body></html>")
+    if h == "cfwall.test":
+        return lf.httpx.Response(403, text="<html><title>Just a moment...</title></html>", headers={"cf-mitigated": "challenge"})
+    if h == "echo.test":
+        return lf.httpx.Response(403, text=f"<html><body>Forbidden. Your browser: {lf.UA}</body></html>")
+    if h == "pagewall.test":            # its robots.txt answers; the page is the captcha
+        return lf.httpx.Response(202, headers={"sg-captcha": "challenge"})
+    if h == "waf.test":
+        return lf.httpx.Response(405, text="<html><script src='/awswaf.js'></script><p>Human verification, please wait a moment "
+                                 "while we look at this visit to our page.</p></html>", headers={"content-type": "text/html"})
+    if h in ("cflaw.test", "cfwords.test"):
+        return lf.httpx.Response(451 if h == "cflaw.test" else 403, headers={"cf-mitigated": "challenge"},
+                                 text="<html><title>Just a moment...</title><p>Bots are not allowed.</p></html>")
+    if h == "script.test":             # (the word is in the page's code, not said to anybody)
+        return lf.httpx.Response(403, headers={"cf-mitigated": "challenge"},
+                                 text="<html><script>if (bot) { blocked() }</script></html>")
+    if h == "legal.test":
+        return lf.httpx.Response(451, text="Unavailable")
+    if h == "sgwall.test":
+        return lf.httpx.Response(202, headers={"sg-captcha": "challenge"})
+    if h == "acc.test":
+        return lf.httpx.Response(406, text="Not Acceptable")
     if h.startswith("no") or (h == "s3.amazonaws.com" and "private" in p):
         return lf.httpx.Response(403, text="Forbidden")
     return lf.httpx.Response(200, text=f"<html><body><p>page {p}</p></body></html>", headers={"content-type": "text/html"})
@@ -151,6 +176,146 @@ def test_the_ladder_72h_then_30_days_then_do_not_ask_and_never_twice_in_a_run():
     assert skip("https://no1.test/menu").startswith("do not ask"), skip("https://no1.test/menu")
 
 
+def test_the_third_refusal_is_for_good_however_slowly_they_come():
+    """A site that blocked us once is asked again 30 days on (its label's date); each new refusal counts, a 406 too, and
+    is never forgotten. The public /bot page promises it: 72 hours, 30 days, then not again."""
+    reset()
+    ASKED.clear()
+    for host in ("no8.test", "acc.test"):
+        for i, gap in enumerate((0, 35, 200)):               # (200 days: past the 90 after which a step was forgotten)
+            CLOCK.offset += gap * 86400
+            forget_process()
+            get(f"https://{host}/")
+            assert lf.ladder_get(host)["level"] == i + 1 and len(sent(host)) == i + 1, (host, lf.ladder_get(host))
+        assert lf.do_not_ask(f"https://{host}/")
+        for _ in range(4):
+            CLOCK.offset += 400 * 86400
+            forget_process()
+            get(f"https://{host}/", f"https://{host}/menu")
+        assert len(sent(host)) == 3, ASKED
+    from dealfinder import webbotauth
+    assert webbotauth.refusal_words().endswith("for good (we do not ask again)") and lf.LADDER_S == (H72, D30, None)
+    page = " ".join((ROOT / "docs" / "bot" / "index.html").read_text().split())
+    assert "an HTTP 401, 403, 406 or 451 stops requests" in page and "{{REFUSALS}}. A 451, or a refusal telling bots to stay away, " \
+        "stops us for good at once. A challenge or firewall page stops us until the site, or the company that builds or hosts it, " \
+        "lets us in." in page and "refuses us (401, 403, 406, 451, a challenge" in page
+
+
+def test_the_never_asked_groups_are_asked_once_and_not_again():
+    """Words that tell bots to stay away, a 451: for good at the first. An "are you human" page: it waits for a yes, not
+    "do not ask". A page that only repeats our name is no such word."""
+    reset()
+    ASKED.clear()
+    from dealfinder.atlas import fetch_cause
+    con = store.connect()
+    hosts = {"wall.test": "wall", "cf.test": "wall", "cfwall.test": "wall", "sgwall.test": "wall",
+             "words.test": "told", "legal.test": "told", "norobots.test": "robots", "echo.test": "blocked"}
+    for h, group in hosts.items():
+        r = get(f"https://{h}/")[0]
+        fetch_cause.record(con, f"https://{h}/", "screen", "refused")
+        assert fetch_cause.refusals(con).get(h) == group, (h, r.status, r.error, fetch_cause.refusals(con))
+        assert bool(lf.do_not_ask(f"https://{h}/")) == (group == "told"), (h, lf.ladder_get(h))
+        assert bool(lf.waiting(f"https://{h}/")) == (group == "wall"), (h, lf.ladder_get(h))
+    n = {h: len(sent(h)) for h in hosts}
+    assert n["sgwall.test"] == n["norobots.test"] == 0 and n["words.test"] == 1, n
+    CLOCK.offset = 400 * 86400
+    forget_process()
+    lf.CACHE.robots.clear()
+    for h in hosts:
+        get(f"https://{h}/", f"https://{h}/menu")
+    assert {h for h in hosts if len(sent(h)) > n[h]} == {"echo.test"}, ASKED      # (its second refusal)
+
+
+def test_hosts_whose_stored_refusal_is_for_good_are_marked_once():
+    from dealfinder.atlas import fetch_cause
+    con = reset()
+    for h, label, c in (("a.test", "refused", {"stage": "http", "status": 403, "challenge": "cloudflare", "edge": "cloudflare"}),
+                        ("b.test", "refused", {"stage": "http", "status": 403, "error": "HTTP 403"}),
+                        ("c.test", "no_offers", {"stage": "http", "status": 403, "challenge": "cloudflare", "edge": "cloudflare"}),
+                        ("d.test", "dead", {"stage": "http", "status": 521, "challenge": "cloudflare", "error": "HTTP 521"})):
+        watch.save(con, f"https://{h}/", "venue", "node/1", "screened_none",
+                   {"checked_at": store.now_iso(), "status": 0, "norm_v": watch.NORM_V, "error": label}, None)
+        fetch_cause.record(con, f"https://{h}/", "screen", label, cause=c)
+    lf.ladder_put({"e.test": {"level": 2, "at": 1.0, "until": 2.0, "status": 403, "why": "HTTP 403", "n": 2, "kind": "refusal"}})
+    con.execute("INSERT INTO page_watch (url, scope, owner, outcome, checked_at, interval_h, checks, status, error) VALUES "
+                "('https://www.e.test/deals', 'brand', 'e', 'refused', ?, 24, 3, 403, 'HTTP 403')", (at := store.now_iso(),))
+    fetch_cause.record(con, "https://www.e.test/deals", "refresh", "refused", at=at, cause={"stage": "http", "status": 403, "error": "HTTP 403"})
+    con.execute("INSERT INTO meta VALUES ('ladder:backfilled', '')")
+    con.commit()
+    out = watch.ladder_sync(con)
+    assert (out["walls"], out["stopped"]) == (1, 1), out
+    # (c was read since; d is the CDN saying the site is down)
+    assert [h for h in "abcde" if lf.do_not_ask(f"https://{h}.test/")] == ["e"] and lf.waiting("https://a.test/")
+    out = watch.ladder_sync(con)
+    assert not {"walls", "stopped"} & set(out), out
+
+
+def test_a_wall_by_any_status_waits_and_a_no_on_it_is_never():
+    reset()
+    ASKED.clear()
+    hosts = {"pagewall.test": "wall", "waf.test": "wall", "script.test": "wall", "cflaw.test": "never", "cfwords.test": "never"}
+    for h, kind in hosts.items():
+        p = get(f"https://{h}/")[0]
+        assert lf.said(p.status, p.error) == "stop", (h, p.status, p.error)
+        assert (lf.ladder_get(h) or {}).get("kind") == kind, (h, lf.ladder_get(h))
+        assert bool(lf.waiting(f"https://{h}/")) == (kind == "wall") != bool(lf.do_not_ask(f"https://{h}/")), h
+        assert lf.said(0, get(f"https://{h}/")[0].error) == "stop" and len(sent(h)) == 1, (h, ASKED)
+
+
+def test_three_real_refusals_on_record_stop_a_host_and_nothing_less():
+    """(review of #398) a host at its second step that refused a page again after that step's rest had begun and been lost."""
+    from dealfinder.atlas import fetch_cause
+    con = reset()
+    now = CLOCK.time()
+    iso = lambda d: datetime.fromtimestamp(now - d * 86400, timezone.utc).isoformat(timespec="seconds")   # noqa: E731
+    step = {"level": 2, "n": 2, "first": now - 30 * 86400, "at": now - 27 * 86400, "until": now + 3 * 86400, "status": 403,
+            "why": "HTTP 403", "kind": "refusal"}
+    lf.ladder_put({f"{h}.test": {**step, **s} for h, s in {
+        "three": {}, "rested": {}, "same": {}, "wall": {}, "unknown": {}, "one": {"level": 1, "n": 1}, "rule": {"kind": "robots", "why": "robots.txt disallows"}}.items()})
+    for h, d, err in (("three", 1, "HTTP 403"), ("rested", 1, "HTTP 403 (host resting)"), ("same", 27, "HTTP 403"), ("wall", 1, "HTTP 403"), ("unknown", 1, "HTTP 403"), ("one", 1, "HTTP 403"),
+                      ("rule", 1, "HTTP 403"), ("slow", 1, "HTTP 403")):
+        con.execute("INSERT INTO page_watch (url, scope, owner, outcome, checked_at, interval_h, checks, status, error) VALUES "
+                    "(?, 'venue', 'v', 'refused', ?, ?, 9, 403, ?)", (f"https://{h}.test/menu", iso(d), watch.MAX_INTERVAL_H, err))
+        if h != "unknown":                                      # (its answer was never stored: it proves nothing)
+            fetch_cause.record(con, f"https://{h}.test/menu", "refresh", "refused", at=iso(d), cause={
+                "stage": "resting" if "resting" in err else "http", "status": 403, "error": err, "edge": "cloudflare", "challenge": "cloudflare" if h == "wall" else None})
+    con.execute("INSERT INTO meta VALUES ('brandblock:https://chain.test/deals', ?)",
+                (json.dumps({"at": iso(5), "n": 3, "status": 403}),))
+    con.execute("INSERT INTO meta VALUES ('ladder:backfilled', ?)", (iso(40),))
+    con.commit()
+    out = watch.ladder_sync(con)
+    assert {k for k in lf.ladder_all() if lf.do_not_ask(f"https://{k}/")} == {"three.test"}, (out, lf.ladder_all())
+    assert lf.waiting("https://wall.test/") and lf.ladder_get("wall.test")["level"] == 2
+
+
+def test_a_rest_is_no_new_refusal_of_a_brand_page():
+    from dealfinder.atlas import discover
+    con = reset()
+    u = "https://chain.test/deals"
+    for err in ("HTTP 403", "HTTP 403 (host resting)", "HTTP 403 (rest shared by another process) (host resting)"):
+        discover._note_brand_page(con, u, verify._P(u, 403, error=err))
+    assert discover._block_state(con, u)["n"] == 1
+
+
+def test_an_answers_why_keeps_waiting_and_never_hosts():
+    from dealfinder.atlas import venue_state
+    con = reset()
+    lf.rest("https://a.test/", 403, f"{lf.WALL_WHY} (unclear)", kind="wall")
+    lf.rest("https://b.test/", 451, "HTTP 451", kind="never")
+    watch.ladder_sync(con)
+    hosts: dict = {}
+    venue_state._resting_refusals(con, hosts, CLOCK.time())
+    assert {h: e["bad"][0] for h, e in hosts.items()} == {"a.test": "refused", "b.test": "refused"}
+
+
+def test_the_rescreen_uses_only_what_screen_has():
+    import ast
+    from dealfinder.atlas import rescreen, screen
+    used = {n.attr for n in ast.walk(ast.parse(Path(rescreen.__file__).read_text())) if isinstance(n, ast.Attribute)
+            and isinstance(n.value, ast.Name) and n.value.id == "screen"}
+    assert not {a for a in used if not hasattr(screen, a)}
+
+
 def test_requests_in_flight_when_the_first_refusal_lands_are_one_refusal():
     reset()
     ASKED.clear()
@@ -174,11 +339,11 @@ def test_retry_after_longer_than_the_step_is_honoured_and_a_shorter_one_is_not()
     assert s["level"] == 1 and abs(s["until"] - CLOCK.time() - H72) < 5, s           # 1 h asked: the 72 h step holds
 
 
-def test_a_bot_wall_and_robots_rules_are_refusals_too():
+def test_a_bot_wall_waits_and_a_robots_rule_rests():
     reset()
     ASKED.clear()
     r = get("https://wall.test/")[0]
-    assert r.error == "blocked: bot wall" and lf.ladder_get("wall.test")["level"] == 1
+    assert r.error == "blocked: bot wall" and lf.waiting("https://wall.test/")
     # a robots.txt rule against one page rests that page only (no request for it, ever, until its rest ends)
     r = get("https://robo.test/private/area")[0]
     assert r.error.startswith("disallowed")
@@ -205,9 +370,7 @@ def test_a_shared_platform_rests_paths_and_never_climbs_the_platform_on_tenant_4
 
 def test_a_human_clears_a_do_not_ask_host_and_every_process_sees_it():
     con = reset()
-    for i in range(3):
-        CLOCK.offset = i * (D30 + 86400)
-        get("https://no3.test/menu")
+    lf.rest("https://no3.test/", 403, "HTTP 403, asks bots to stay away", kind="never")
     assert lf.ladder_get("no3.test")["level"] == 3
     rep = watch.hosts_report(con)
     assert rep["counts"]["do_not_ask"]["keys"] == 1 and rep["hosts"][0]["key"] == "no3.test", rep
@@ -223,12 +386,12 @@ def test_a_human_clears_a_do_not_ask_host_and_every_process_sees_it():
     assert json.loads(con.execute("SELECT v FROM meta WHERE k='ladder:no3.test'").fetchone()[0])["cleared"]
 
 
-def test_a_step_is_forgotten_after_a_quiet_quarter():
+def test_a_step_is_never_forgotten():
     reset()
     get("https://no4.test/menu")
-    CLOCK.offset = H72 + lf.LADDER_MEMORY_S + 86400
+    CLOCK.offset = H72 + 91 * 86400
     get("https://no4.test/menu")
-    assert lf.ladder_get("no4.test")["level"] == 1, "a refusal 90+ days after the last rest ended starts again"
+    assert lf.ladder_get("no4.test")["level"] == 2, "a refusal 90+ days after the last rest ended is the second"
 
 
 def test_backfill_from_the_dbs_refusal_history_and_the_db_copy_restores_a_lost_file():
@@ -271,14 +434,16 @@ def test_deals_of_a_do_not_ask_host_stop_being_served_after_the_staleness_window
     con = reset()
     old = (datetime.now(timezone.utc) - timedelta(days=tiers.STALE_DAYS + 2)).isoformat(timespec="seconds")
     new = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
-    for did, host, checked in (("d_old", "no5.test", old), ("d_new", "no5.test", new), ("d_ok", "fine.test", old)):
+    for did, host, checked in (("d_old", "no5.test", old), ("d_new", "no5.test", new), ("d_ok", "fine.test", old), ("d_wall", "wait.test", old)):
         con.execute("INSERT INTO deal_tier (deal_id, tier, page_checked, src, reasons, rule_v) VALUES (?, 'confirmed', ?, "
                     "'page', '', ?)", (did, checked, tiers.RULE_V))
         con.execute("INSERT INTO deal_refresh (deal_id, url, verdict) VALUES (?, ?, 'present')", (did, f"https://{host}/hh"))
     con.commit()
     lf.ladder_put({"no5.test": {"level": 3, "at": CLOCK.time(), "until": lf.FOREVER, "status": 403, "why": "HTTP 403",
                                 "n": 3, "kind": "refusal"}})
-    t = tiers.load(con, ["d_old", "d_new", "d_ok"])
+    lf.rest("https://wait.test/", 403, f"{lf.WALL_WHY} (unclear)", kind="wall")
+    t = tiers.load(con, ["d_old", "d_new", "d_ok", "d_wall"])
+    assert t["d_wall"]["tier"] == "unserved", "a host that waits cannot be read again either"
     assert t["d_old"]["tier"] == "unserved" and "host_do_not_ask" in t["d_old"]["reasons"], t["d_old"]
     assert t["d_new"]["tier"] == "confirmed", "read 2 days ago: still served as read"
     assert t["d_ok"]["tier"] == "stated", "an old read of a host that does not refuse: the usual stale lead"
@@ -322,7 +487,7 @@ def test_review57_a_5xx_or_a_timeout_is_not_a_refusal_but_a_503_bot_wall_is():
     assert not lf.resting("https://down.test/menu") and not lf.resting("https://slow.test/menu")
     get("https://down.test/menu")
     assert len(sent("down.test")) == 2, "a 5xx host is asked again next time"
-    assert get("https://cf.test/")[0].error == "blocked: bot wall" and lf.ladder_get("cf.test")["level"] == 1
+    assert get("https://cf.test/")[0].error == "blocked: bot wall" and lf.waiting("https://cf.test/")
 
 
 def test_review57_a_redirect_to_a_resting_host_is_not_sent():

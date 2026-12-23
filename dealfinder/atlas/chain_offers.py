@@ -34,6 +34,7 @@ import json
 import os
 from ..switches import switch as _switch
 import re
+from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -1983,12 +1984,37 @@ def seed_pages(brand_key: str) -> tuple[str | None, list[dict]]:
     pr = s.get("probe") or {}
     if not s or pr.get("refused") or pr.get("robots_blocked"):
         return s.get("name"), []
-    out = [{"url": p["url"], "kind": p.get("kind") or "deals"} for p in s.get("pages") or []
+    out = [{"url": p["url"], "kind": p.get("kind") or "deals", **({"regions": p["regions"]} if p.get("regions") else {})}
+           for p in s.get("pages") or []
            if isinstance(p, dict) and p.get("url") and p.get("probe") in (None, "ok")]
     out += [{"url": pr[k], "kind": kind} for k, kind in (("deals_url", "deals"), ("home", "home"),
                                                           ("rewards_url", "rewards")) if pr.get(k)]
     seen: set = set()
     return s.get("name"), [p for p in out if not (p["url"] in seen or seen.add(p["url"]))]
+
+
+def seed_offer_pages() -> dict[str, list[str]]:
+    """(2026-12-22) {chain: its own standing offer pages} for the seed chains the registry lacks: the pages a person
+    or a reviewer read (`pages`), and with ATLAS_WATCH_SEED=1 the probe's deals page when its address is one ("/deals",
+    "/menu/happy-hour"), not an article, a sitemap or a long title about one offer. The daily chain watch reads them
+    (watch.chain_targets). Off by default: rows read from unread seed chains were 17 of 25 right on the 12-06 blind
+    read, bar 80% (docs/DECISIONS.md 2026-12-22). None for a chain that refused the probe, whose robots.txt blocked
+    it (seed_pages) or that asked us to stop."""
+    from . import discover
+    probed = _switch("ATLAS_WATCH_SEED", False)
+    out: dict[str, list[str]] = {}
+    for c in {c["brand_key"]: c for c in seed_chains().values()}.values():
+        bk = c["brand_key"]
+        if verify.brand_info(bk).get("known") or verify.brand_read_block(bk, c.get("read_policy")):
+            continue
+        hand = {p.get("url") for p in c.get("pages") or []}
+        for p in seed_pages(bk)[1]:
+            last = next((x for x in reversed(urlparse(p["url"]).path.split("/")) if x), "")
+            if p["url"] in hand or (probed and p["kind"] == "deals" and not verify.RELEASE_URL.search(p["url"]) and
+                                    not last.endswith(".xml") and len(re.split(r"[-_]+", last)) <= 3 and
+                                    discover.link_tier(last) == 3):
+                out.setdefault(bk, []).append(p["url"])
+    return out
 
 
 def unread_seed(con, limit: int | None = None) -> list[dict]:
@@ -2529,6 +2555,29 @@ def as_deal(o: dict) -> dict:
     return d
 
 
+def dead_sources(con, offers: list[dict]) -> set[str]:
+    """(2026-12-22) offer_ids whose every own page answers 404 / 410 now (refresh.DEAD_READS reads or more) and which
+    nothing has confirmed for refresh.DEAD_H: the rule of venue rows (doubt.doubts `dead_page`). A hold at serving, never
+    an end: a page that answers again, or a live page the brand job cites, lifts it."""
+    from .refresh import DEAD_H, DEAD_READS
+    own = {}
+    for o in offers:
+        us = [s.get("url") for s in _jl(o.get("sources")) if isinstance(s, dict) and s.get("kind") in OWN_SOURCE_KINDS]
+        if us and _age_days(o.get("checked_at")) * 24 >= DEAD_H:
+            own[o["offer_id"]] = us
+    urls = sorted({u for us in own.values() for u in us if u})
+    dead: set = set()
+    for i in range(0, len(urls), 400):
+        chunk = urls[i:i + 400]
+        try:
+            dead |= {r[0] for r in con.execute(
+                f"SELECT url FROM page_watch WHERE outcome='failed' AND status IN (404, 410) AND checks >= ? AND url IN "
+                f"({','.join('?' * len(chunk))})", [DEAD_READS, *chunk])}
+        except Exception:  # noqa: BLE001 - a store without the table: nothing is known to be dead
+            return set()
+    return {oid for oid, us in own.items() if all(u in dead for u in us)}
+
+
 def served(con, brand_keys, with_holds: bool = True) -> list[dict]:
     """The read path for chain offers (always, since 2026-11-23; ATLAS_CHAIN_TABLE is no longer read): every active or uncertain offer of these chains as the
     ranker's brand-deal row (as_deal). Excluded, ended and rejected offers are never served. (2026-11-27, after #78)
@@ -2542,6 +2591,7 @@ def served(con, brand_keys, with_holds: bool = True) -> list[dict]:
     # region) is not served; ATLAS_CHAIN_HOLDS=0 serves them again
     from . import chain_repair
     hold = chain_repair.held(con) if with_holds else {}
+    rows = []
     for i in range(0, len(keys), 400):
         chunk = keys[i:i + 400]
         # (2026-12-09, graph plan PR 22) the brand-scope rows of `deals` are not read here any more: the chain table
@@ -2550,17 +2600,18 @@ def served(con, brand_keys, with_holds: bool = True) -> list[dict]:
         # left to judge on the offer itself is a source list with none of the chain's own pages (third_party_only),
         # and the brand row's status and read date, copied onto the offer by triggers (store.BRAND_ROW_TRIGGERS), so
         # an offer whose row expired is kept out until agree_with_deals ends it, exactly as the join did.
-        for r in con.execute(
-                f"SELECT c.* FROM chain_offer c WHERE c.status IN ('active','uncertain') AND c.brand_key IN "
-                f"({','.join('?' * len(chunk))})", chunk):
-            o = dict(r)
-            if o["offer_id"] in hold:
+        rows += [dict(r) for r in con.execute(
+            f"SELECT c.* FROM chain_offer c WHERE c.status IN ('active','uncertain') AND c.brand_key IN "
+            f"({','.join('?' * len(chunk))})", chunk)]
+    dead = dead_sources(con, rows) if with_holds else set()
+    for o in rows:
+        if o["offer_id"] in hold:
+            continue
+        if o["offer_id"] in dead or disagrees(o, o.get("brand_row_status"), o.get("brand_row_checked")):
+            locked = owner_locked(con) if locked is None else locked
+            if o["offer_id"] not in locked:
                 continue
-            if disagrees(o, o.get("brand_row_status"), o.get("brand_row_checked")):
-                locked = owner_locked(con) if locked is None else locked
-                if o["offer_id"] not in locked:
-                    continue
-            out.append(as_deal(o))
+        out.append(as_deal(o))
     return out
 
 
@@ -2800,15 +2851,47 @@ def chain_copy(d: dict, venue: dict, chain_key: str | None, index: dict) -> dict
 # its Baskin-Robbins counter) and pages no other venue holds are left alone (the house numbers in those disagree by a
 # door or two far more often than not: 528 such venues on the live copy).
 GHOST_M = 400
+SAME_PLACE_M = 150
 _SLUG_NUM = re.compile(r"/(\d+[a-z]?)-[a-z0-9]", re.I)
 _ADDR_NUM = re.compile(r"^\s*(\d+[a-z]?)\b", re.I)
 _GHOSTS: dict = {"key": None, "ids": {}}
 
 
+def _unlisted_fsq(con) -> dict[str, dict]:
+    """(2026-12-22) The chain venues known only from Foursquare whose website is the chain's general one ("subway.com"):
+    of 11 read against the chains' own store lists, 9 had closed. No page names the branch and no other map holds it (a
+    venue of the chain from another source within SAME_PLACE_M), so the chain's offers are not served there."""
+    out, doms = {}, {}
+    rows = con.execute("SELECT venue_id, name, brand_key, website, lat, lon FROM venues WHERE source='fsq' AND brand_key != ''").fetchall()
+    shared = Counter((r["brand_key"], _url_key(r["website"])[1]) for r in rows)
+    for r in rows:
+        bk = is_branch(dict(r))
+        if not bk:
+            continue
+        if bk not in doms:
+            doms[bk] = set(verify.brand_info(bk)["domains"])
+        host, page = _url_key(r["website"])
+        # its home page, or a short address three of its places share ("/en-us"); "/oakland-ca" and "oakland.<chain>"
+        # name a branch, as a longer path or a number does
+        general = page in doms[bk] or (verify.reg_domain(host) in doms[bk] and page.count("/") <= 1 and
+                                       shared[(r["brand_key"], page)] >= 3)
+        if page and (not general or re.search(r"\d", r["website"].lower().partition(host)[2])):
+            continue
+        dlat = SAME_PLACE_M / 111_000
+        if any(is_branch(dict(o)) == bk and store.haversine_m(r["lat"], r["lon"], o["lat"], o["lon"]) <= SAME_PLACE_M
+               for o in con.execute("SELECT name, brand_key, lat, lon FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ? "
+                                    "AND source != 'fsq' AND brand_key != ''",
+                                    (r["lat"] - dlat, r["lat"] + dlat, r["lon"] - 3 * dlat, r["lon"] + 3 * dlat))):
+            continue
+        out[r["venue_id"]] = {"page": r["website"], "peer": None, "peer_addr": None, "m": None}
+    return out
+
+
 def ghost_branches(con) -> dict[str, dict]:
-    """{venue_id: {"page", "peer", "peer_addr", "m"}} of the chain venues that are ghosts of another branch's store page
-    (see the note above). Rebuilt when the venues table grows (its largest rowid)."""
-    key = (str(store.DB), con.execute("SELECT MAX(rowid) FROM venues").fetchone()[0])
+    """{venue_id: {"page", "peer", "peer_addr", "m"}} of the chain venues the chain's offers are not served at: ghosts of
+    another branch's store page (see the note above), and those of _unlisted_fsq and chain_lists.marks (peer None). Rebuilt when the venues table grows (its largest rowid) or the marks change."""
+    key = (str(store.DB), con.execute("SELECT MAX(rowid) FROM venues").fetchone()[0],
+           *con.execute("SELECT COUNT(*), MAX(at) FROM venue_facts WHERE field='chain_list'").fetchone())
     if _GHOSTS["key"] == key:
         return _GHOSTS["ids"]
     by: dict = {}
@@ -2818,7 +2901,9 @@ def ghost_branches(con) -> dict[str, dict]:
         m = _SLUG_NUM.search(k[k.find("/"):]) if "/" in k else None
         if m:
             by.setdefault((r["brand_key"], k), (m.group(1).lower(), []))[1].append(dict(r))
-    out: dict = {}
+    from . import chain_lists
+    out = _unlisted_fsq(con)
+    out.update({i: {"page": u, "peer": None, "peer_addr": None, "m": None} for i, u in chain_lists.marks(con).items()})
     for (_bk, k), (want, vs) in by.items():
         if len(vs) < 2:
             continue

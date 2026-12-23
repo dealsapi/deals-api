@@ -1603,7 +1603,6 @@ def _replay_guard(con, url: str, rows: list[dict], out: list[dict], since: str |
 # all day", "special #1 super cheese burger ... $16.75"). The policy exclusions stay exactly as they are (sign-up,
 # newsletter, birthday, points, gift cards, catering, parking, delivery, personalised or members-only offers: ingest's
 # junk_reason; chain offers: the chain table; expired) and so does "trivial" (a saving under 10%).
-ADMIT_REASONS = ("menu_price", "no_discount_signal", "standing_combo", "standing_menu", "untrusted")
 ADMIT_ON = _switch("ATLAS_PAGE_SET_ADMIT")     # "0": the rules of #81 (for an A/B)
 
 
@@ -1932,22 +1931,16 @@ def write_schedule(con, did: str, o: dict) -> int:
     if r is None:
         return 0
     d = W._with_tags(con, [dict(r)])[0]
-    sig = W.row_sig(d)
     unstated = any(not w["days"] for w in o["windows"])
     q = f"{SCHEDULE_MARK}: {evidence_quote(o)}"[:160]
-    wins = []
-    for n, w in enumerate(o["windows"][:W.MAX_WINDOWS]):
-        days = w["days"] if w["days"] and len(w["days"]) < 7 else None
-        basis = "stated" if days else ("daily" if w["days"] else "unstated")
-        st, en = w["start"], w["end"]
-        hb = "stated" if st and en else "start_only" if st else "end_only" if en else \
-            "all_day" if w.get("all_day") else "unstated"
-        cross = 1 if st and en and en != "00:00" and en < st else 0
-        wins.append({"deal_id": did, "ord": n, "days": days, "days_basis": basis, "start_time": st, "end_time": en,
-                     "hours_basis": hb, "crosses_midnight": cross, "source": "text", "source_text": q, "sig": sig})
+    wins = [{"deal_id": did, "ord": n, **W.window(w["days"], w["start"], w["end"], w.get("all_day")), "source": "text",
+             "source_text": q} for n, w in enumerate(o["windows"][:W.MAX_WINDOWS])]
     if unstated and len(wins) == 1 and not wins[0]["start_time"] and not wins[0]["end_time"]:
         wins[0]["hours_basis"] = "unstated"
-    W._store(con, did, wins)
+    moved = W.put(con, d, wins)
+    if moved:
+        from . import writer
+        writer.log_change(con, did, "repaired", SOURCE, {k: d[k] for k in moved}, moved, reason="the page's schedule, on the row")
     return len(wins)
 
 

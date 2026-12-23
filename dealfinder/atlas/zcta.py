@@ -66,13 +66,6 @@ _ZIP_TOKEN = re.compile(r"(?<![\d-])(\d{5})(?:-\d{4})?(?![\d-])")
 
 
 # ------------------------------------------------------------------------------------------------ the typed text
-# street words (not "ct" / "fl": those are also Connecticut and Florida, "Miami, FL 33130")
-_STREETISH = re.compile(r"\b(?:st|street|ave|avenue|av|rd|road|blvd|boulevard|dr|drive|ln|lane|way|pkwy|parkway|"
-                        r"hwy|highway|court|pl|place|cir|circle|ter|terrace|trl|trail|broadway|expressway|expy|"
-                        r"turnpike|tpke|freeway|fwy|plaza|sq|square|loop|row|pike|suite|ste|apt|unit|floor)\b",
-                        re.I)
-
-
 @lru_cache(maxsize=1)
 def _city_names() -> frozenset:
     """Lower-case names of the 200 bundled Census cities (data/seed/city_bounds.json)."""
@@ -393,6 +386,14 @@ def lookup(zip5: str | None) -> tuple[float, float, float] | None:
     if not zip5 or not re.fullmatch(r"\d{5}", zip5):
         return None
     return table().get(zip5)
+
+
+def nearest(lat: float, lon: float) -> str:
+    """The ZIP whose middle is nearest a point, "" with none within half a degree: tells the two banks of the Hudson
+    apart, which a city's circle does not."""
+    k = math.cos(math.radians(lat))
+    return min((((a - lat) ** 2 + ((b - lon) * k) ** 2, z) for z, (a, b, _r) in table().items()
+                if abs(a - lat) < .5 and abs(b - lon) < .5), default=(0, ""))[1]
 
 
 def search_radius_m(zip5: str | None) -> int | None:

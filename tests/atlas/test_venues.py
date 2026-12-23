@@ -457,26 +457,34 @@ def test_tz_of():
 
 def test_race_and_fast_retry():
     """Item 3 (2026-11-09): the wait is each server's queue, so every mirror is asked at once and the first good
-    answer wins; a gateway that turns us away in under FAST_FAIL_S is asked again promptly."""
+    answer wins; a gateway that turns us away in under FAST_FAIL_S is asked again promptly. The hanging mirrors wait
+    until the fetch has returned, so its returning is the proof, on a busy machine too (no wall-clock limit)."""
+    waited_for = []
+
+    def hang(mirror, returned):
+        if not returned.wait(60):
+            waited_for.append(V._host(mirror))
     fresh_db()
     V.HEDGE_S = 0.0
+    returned = threading.Event()
 
     def slow_main(mirror, query, timeout):
         CALLS["overpass"].append((mirror, query))
         if "overpass-api.de" in mirror:
-            time.sleep(1.5)
+            hang(mirror, returned)
         elif "private.coffee" in mirror:
             raise RuntimeError("timeout")
         return TOWN
     V._overpass_request = slow_main
-    t0 = time.time()
     r = V.ensure_venues(LAT, LON, 1000)
-    assert r["failed"] == [] and r["loaded"] == 6 and time.time() - t0 < 1.0, (r, time.time() - t0)
+    returned.set()
+    assert r["failed"] == [] and r["loaded"] == 6 and not waited_for, (r, waited_for)
     assert {V._host(m) for m, _ in CALLS["overpass"]} == {V._host(m) for m in V.MIRRORS}, "all asked at once"
 
-    # one mirror answers 504 three times and then works; the others hang: the fetch still lands, quickly
+    # one mirror answers 504 three times and then works; the others hang: the fetch still lands
     fresh_db()
     V.HEDGE_S = 0.0
+    returned2 = threading.Event()
     n = {"vk": 0}
 
     def flaky(mirror, query, timeout):
@@ -486,12 +494,12 @@ def test_race_and_fast_retry():
             if n["vk"] <= 3:
                 raise RuntimeError("HTTP 504")
             return TOWN
-        time.sleep(3)
+        hang(mirror, returned2)
         raise RuntimeError("timeout")
     V._overpass_request = flaky
-    t0 = time.time()
     r = V.ensure_venues(LAT, LON, 1000)
-    assert r["failed"] == [] and r["loaded"] == 6 and time.time() - t0 < 1.5, (r, time.time() - t0)
+    returned2.set()
+    assert r["failed"] == [] and r["loaded"] == 6 and not waited_for, (r, waited_for)
     assert n["vk"] == 4 and V.STATS["maps.mail.ru fail"] == 3 and V.STATS["maps.mail.ru ok"] == 1
     assert not V._health[V.MIRRORS[2]]["fails"], "quick gateway errors earn no cooldown"
 
@@ -721,8 +729,8 @@ def test_zip_codes_from_the_census_file():
             public.resolve_place("Crust and Brew")
             raise AssertionError("a business name is not geocoded on the public server")
         except public.BadInput as e:
-            assert "does not look up business names or street addresses" in str(e), e
-            assert "a US ZIP code" in str(e) and "a US city" in str(e) and e.extra.get("supported_areas"), e
+            assert "a spot or street address needs its city and state" in str(e), e
+            assert "a US ZIP code" in str(e) and "a US city" in str(e), e
     finally:
         os.environ.pop("DEALFINDER_PUBLIC", None)
     assert CALLS["nominatim"] == []
@@ -1498,6 +1506,44 @@ def test_round4_one_business_two_names_merge():
     assert owner["d6"] == "node/5" and owner["d7"] == "node/6", "the same site 1.9 km away is another branch"
 
 
+def test_two_records_of_one_place_and_the_neighbours_that_are_not():
+    con = fresh_db()
+    with con:
+        con.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?,?)", (f"places:{V.tile_of(40.73, -73.98)}",
+                                                                        json.dumps([["Harlem", 40.73, -73.98]])))
+
+    def v(vid_, name, addr="", site="https://x.example", m=0.0, **kw):
+        return {"venue_id": vid_, "name": name, "addr": addr, "website": site, "lat": 40.73 + m / 111_195, "lon": -73.98, **kw}
+    a1, a2 = "510 East 11th Street, New York", "510 E 11th St, New York, NY 10009"
+    same = [(v("n", "11th St. Bar", a1), v("m", "11th Street Bar", a2, None, 5)),             # one address, no site
+            (v("n", "Phebe\u2019s Tavern", a1), v("m", "Phebes", a2, "http://www.x.example/", 3)),
+            (v("n", "Goog Thai Cook Shop"), v("m", "Goog Thai Cook Shop", a1, m=2)),          # one site, one address stated
+            (v("n", "High Grain Brewing"), v("m", "HighGrain Brewing", m=60)),
+            (v("n", "Lido", a1), v("m", "Lido Harlem", a2)), (v("n", "Lido"), v("m", "Lido Restaurant", m=30))]
+    apart = [("two street numbers", v("n", "Illegal Tom's", "1610 16th Street"), v("m", "Illegal Tom's", "1530 16th Street", m=40)),
+             ("two units", v("n", "Kiosk", "9 Mall Road Ste 2"), v("m", "Kiosk", "9 Mall Road Ste 7")),
+             ("two pages of one site", v("n", "Vista", site="https://x.example/north"), v("m", "Vista", site="https://x.example/south")),
+             ("hotel bars", v("n", "Terrace Lounge", a1), v("m", "Lobby Lounge", a2)),
+             ("sister rooms", v("n", "Juniper Bar", a1), v("m", "Juniper Cafe", a2)),
+             ("a unit's own name", v("n", "Caroline", a1), v("m", "Upstairs at Caroline", a2)),
+             ("a word of its own", v("n", "Trench", a1), v("m", "Trench Annex", a2)),
+             ("a food hall and its stall", v("n", "Moo Bar", a1), v("m", "Milk Market", a2)),
+             ("only the name", v("n", "Fan Fare", site=None), v("m", "Fan Fare", site=None, m=20)),
+             ("a longer name with no shared site", v("n", "Lido", a1, None), v("m", "Lido Bar", a2)),
+             ("a longer name further off", v("n", "Lido", a1), v("m", "Lido Bar", a2, m=60)),
+             ("same name, too far", v("n", "Vista"), v("m", "Vista", m=200)),
+             ("a chain's branches without an address", v("n", "Starbucks", brand_key="starbucks"),
+              v("m", "Starbucks", m=60, brand_key="starbucks"))]
+    for a, b in same:
+        assert V.same_place(con, a, b) and V.same_place(con, b, a), (a["name"], b["name"])
+    for why, a, b in apart:
+        assert not V.same_place(con, a, b) and not V.same_place(con, b, a), why
+    # the map's entry stands, whatever the order; each record is compared with it only, so places do not chain
+    row = [v("geo/1", "Vista", a1), v("node/2", "Vista"), v("node/3", "Vista", m=140), v("node/4", "Vista", m=280)]
+    for rows in (row, row[::-1]):
+        assert {k: u["venue_id"] for k, u in V.one_place(con, rows).items()} == {"geo/1": "node/2", "node/3": "node/2"}
+
+
 def test_round5_site_hours_closures_and_name_keys():
     """Round 4 tester findings (2026-11-09): deals served "on" at venues that were shut. OpenStreetMap had hours for
     870 of the 1,441 venues holding deals; the rest come from the venue's own page, in OSM syntax."""
@@ -1977,7 +2023,7 @@ def test_venue_layers_per_tile_and_site_check():
     out = L.ensure_tiles(tiles)
     assert set(out["applied"]) == set(tiles) and not out["failed"], out
     assert sum(a["overture"]["websites"] for a in out["applied"].values()) == 2, out     # Blue Heron's, Eta's
-    assert len(calls) == 3 and out["check"] == {"due": 3, "checked": 3, "ok": 1, "fail": {"parked": 1, "dead": 1}}
+    assert len(calls) == 3 and out["check"] == {"due": 3, "checked": 3, "ok": 1, "fail": {"parked": 1, "unreached": 1}}
     f1, f5 = _facts(con, "node/1"), _facts(con, "overture/ov-5")
     assert f1[("site_check", "sitecheck")] == "ok" and f5[("site_check", "sitecheck")] == "fail:parked"
     assert con.execute("SELECT release, ref FROM venue_facts WHERE venue_id='node/1' AND field='site_check'").fetchone()[:] \
@@ -1996,7 +2042,7 @@ def test_venue_layers_per_tile_and_site_check():
         "Epsilon Noodle Bar", "Hand-pulled noodles and a full bar at 5 Test St. Call 212-555-0105"))
     with con:
         con.execute("UPDATE venue_facts SET at='2026-01-01T00:00:00+00:00' WHERE field='site_check'")
-    assert L.ensure_tiles(tiles)["check"] == {"due": 2, "checked": 2, "ok": 1, "fail": {"dead": 1}}
+    assert L.ensure_tiles(tiles)["check"] == {"due": 2, "checked": 2, "ok": 1, "fail": {"unreached": 1}}
     assert "overture/ov-5" in swept()
     # a refreshed tile runs again; a run that fails leaves the tile as it was, logged, not retried at once
     with con:
@@ -2422,9 +2468,10 @@ def test_site_check_verdicts():
                           "https://pokeworks.com", {"name": "Pokéworks", "places": v["places"]}) == "ok"
     assert L.page_verdict(p(403, "", error="HTTP 403"), url, v) == "fail:blocked"
     assert L.page_verdict(p(0, "", error="disallowed by robots.txt"), url, v) == "fail:blocked"
-    assert L.page_verdict(p(0, "", error="robots.txt unreachable (ConnectError)"), url, v) == "fail:dead"
+    assert L.page_verdict(p(0, "", error="robots.txt unreachable (ConnectError)"), url, v) == "fail:unreached"
     assert L.page_verdict(p(429, "", error="HTTP 429"), url, v) == "fail:busy"
-    assert L.page_verdict(p(0, "", error="ConnectError"), url, v) == "fail:dead"
+    assert L.page_verdict(p(0, "", error="ConnectError"), url, v) == "fail:unreached"
+    assert L.page_verdict(p(404, "", error="HTTP 404"), url, v) == "fail:dead"
     assert L.page_verdict(p(200, "<html><body><div id=root></div></body></html>"), url, v) == "fail:empty"
     # review of #13: a name printed with its "the"; the name only in og:site_name (a logo); a slow robots.txt is
     # tried again soon; a short "coming soon" page; a redirect to a name-fit host that is no place to eat or drink

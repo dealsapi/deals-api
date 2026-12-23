@@ -154,7 +154,7 @@ def test_each_kind_of_failure_gets_its_cause():
     # labels the report prints
     lab = {u: fetch_cause.label({**c[u], "basis": "fetch"}) for u in ALL}
     assert lab["https://plain403.test/"] == "HTTP 403", lab
-    assert lab["https://cf403.test/"] == "challenge: cloudflare (HTTP 403)", lab
+    assert lab["https://cf403.test/"] == "wall: firewall page (cloudflare, HTTP 403)", lab
     assert lab["https://dead.test/"] == "network: dns (at robots.txt)", lab
     assert lab["https://robo.test/about"] == "robots.txt disallows", lab
     assert lab["https://shell.test/"] == "script-only page", lab
@@ -172,9 +172,10 @@ def _snapshot(urls):
 
 
 def test_recording_changes_nothing_the_fetch_does():
-    """Byte-identical results, requests and rests with the note on, off, and failing in every helper."""
+    """Byte-identical results, requests and rests with the note on, off, and failing in every helper. (2026-12-22:
+    challenge_of, edge_of and body_kind also tell a wall from a plain refusal, so they are no recorders any more.)"""
     on = _snapshot(ALL)
-    real = (lf.note_cause, lf.challenge_of, lf.edge_of, lf.body_kind, lf.net_error_kind)
+    real = (lf.note_cause, lf.net_error_kind)
     try:
         lf.note_cause = None                              # (getattr(lf, "note_cause") is None: nothing noted)
         off = _snapshot(ALL)
@@ -182,10 +183,10 @@ def test_recording_changes_nothing_the_fetch_does():
         def boom(*_a, **_k):
             raise RuntimeError("recording broke")
         lf.note_cause = boom
-        lf.challenge_of = lf.edge_of = lf.body_kind = lf.net_error_kind = boom
+        lf.net_error_kind = boom
         broken = _snapshot(ALL)
     finally:
-        lf.note_cause, lf.challenge_of, lf.edge_of, lf.body_kind, lf.net_error_kind = real
+        lf.note_cause, lf.net_error_kind = real
     assert on == off, "recording changed the fetch"
     assert on == broken, "a failing recorder changed the fetch"
 
@@ -278,11 +279,11 @@ def test_site_check_records_fetch_failures_only():
         out = L.check_sites(con, (40.0, -75.001, 40.002, -74.999), time.monotonic() + 10)
     finally:
         L._factory = real
-    assert out["fail"].get("blocked") == 1 and out["fail"].get("dead") == 1, out
+    assert out["fail"].get("blocked") == 1 and out["fail"].get("unreached") == 1, out
     got = {r["owner"]: dict(r) for r in con.execute("SELECT * FROM fetch_cause")}
     assert set(got) == {"o/1", "o/2"}, got            # (Fine Cafe's verdict is a page read: no cause row)
     assert got["o/1"]["verdict"] == "fail:blocked" and got["o/1"]["status"] == 403 and got["o/1"]["source"] == "site_check"
-    assert got["o/2"]["verdict"] == "fail:dead" and got["o/2"]["net_error"] == "dns", got["o/2"]
+    assert got["o/2"]["verdict"] == "fail:unreached" and got["o/2"]["net_error"] == "dns", got["o/2"]
 
 
 def test_report_by_cause_and_area_and_the_job_is_store_only():
@@ -459,6 +460,32 @@ def test_siteground_wall_recorded_as_its_own_vendor():
     assert lf.challenge_of(202, {"sg-captcha": "challenge"}, "") == "siteground"
     assert lf.challenge_of(202, {}, '<meta http-equiv="refresh" content="0;/.well-known/sgcaptcha/?r=%2F">') == "siteground"
     assert lf.challenge_of(202, {}, "<html>accepted</html>") is None
+
+
+# (2026-12-22, City Bob Evans) Imperva's block page answers 200: a page that is nothing but its frame or its script
+IMPERVA_FRAME = ('<html><head><META NAME="ROBOTS" CONTENT="NOINDEX, NOFOLLOW"></head><body style="margin:0px">'
+                 '<iframe id="main-iframe" src="/_Incapsula_Resource?SWUDNSAI=30&xinfo=1-2" frameborder=0>Request '
+                 'unsuccessful. Incapsula incident ID: 123-456</iframe></body></html>')
+IMPERVA_SCRIPT = ('<html><head><META NAME="ROBOTS" CONTENT="NOINDEX, NOFOLLOW"><script src="/_Incapsula_Resource?'
+                  'SWJIYLWA=719d34d31c8e3a6e"></script></head><body></body></html>')
+MENU = ('<html><head><script src="/_Incapsula_Resource?SWJIYLWA=719d"></script></head><body><h1>Happy hour</h1><p>'
+        + "Monday to Friday 3 to 6, five dollar drafts and six dollar wells at the bar. " * 3 + "</p></body></html>")
+APP_SHELL = ('<html><head><script src="/app.js"></script><script src="/_Incapsula_Resource?SWJIYLWA=719d"></script>'
+             '</head><body><div id="root"></div></body></html>')
+
+
+def test_an_imperva_block_page_at_200_is_a_refusal():
+    for body in (IMPERVA_FRAME, IMPERVA_SCRIPT):
+        got = lf.hold_of(200, {}, body, "text/html")
+        assert got and got[0] == "wall", got
+        assert lf.said(200, "blocked: bot wall") == "stop"
+    front = IMPERVA_SCRIPT.replace("<body></body>", "<body>%s</body>")
+    real = [front % x for x in ('<img src="/home.jpg">', '<a href="/menu"></a>', '<iframe src="/menu.html"></iframe>')]
+    real += [IMPERVA_SCRIPT.replace("<head>", "<head>" + x) for x in
+             ('<meta http-equiv="refresh" content="0;url=/home">', '<link rel="canonical" href="/">')]
+    real.append(IMPERVA_SCRIPT.replace("<body></body>", '<frameset><frame src="/main.html"></frameset>'))
+    for body in (MENU, APP_SHELL, *real):
+        assert lf.hold_of(200, {}, body, "text/html") is None, body[:60]
 
 
 if __name__ == "__main__":

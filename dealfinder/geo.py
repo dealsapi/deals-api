@@ -81,16 +81,6 @@ class UnsupportedLocation(ValueError):
     pass
 
 
-def supported_areas() -> list[str]:
-    """Neighborhood slugs (as used in page URLs) plus landmark names, for error messages."""
-    from .web import HOODS
-    # a landmark that is a hood's own point under another name ("utc san diego" = utc, "union square, san francisco"
-    # = union-square) is listed once, as the hood (Fable r9 nice-to-have 12)
-    hood_pts = {tuple(LANDMARKS[k][:2]) for _, k in HOODS.values() if k in LANDMARKS}
-    return sorted(HOODS) + sorted(k for k in LANDMARKS if k.replace(" ", "-") not in HOODS
-                                  and tuple(LANDMARKS[k][:2]) not in hood_pts)
-
-
 # Supported metros = the six cities with neighborhood pages (web.HOODS). Each gazetteer landmark belongs to the metro
 # whose neighborhoods are nearest; a metro's box is its landmarks' extent plus METRO_PAD degrees (~28 km), which
 # covers every serve radius. metro_of() reads them to tell which metro a gazetteer place belongs to.
@@ -232,6 +222,7 @@ METRO_PLACES: dict[str, list[tuple[str, float, float, str]]] = {
             ("koreatown", 40.7476, -73.9865, "Koreatown, Manhattan"), ("little italy", 40.7193, -73.9982, "Little Italy, Manhattan"),
             ("lower east side", 40.7159, -73.9868, "Lower East Side, Manhattan"), ("meatpacking", 40.7408, -74.0081, "Meatpacking District, Manhattan"),
             ("murray hill", 40.7482, -73.9788, "Murray Hill, Manhattan"), ("noho", 40.7259, -73.9940, "NoHo, Manhattan"),
+            ("nolita", 40.7230, -73.9950, "Nolita, Manhattan"),
             ("nomad", 40.7447, -73.9883, "NoMad, Manhattan"), ("soho", 40.7229, -73.9988, "SoHo, Manhattan"),
             ("tribeca", 40.7154, -74.0093, "Tribeca, Manhattan"), ("upper east side", 40.7755, -73.9550, "Upper East Side, Manhattan"),
             ("ues", 40.7755, -73.9550, "Upper East Side, Manhattan"), ("washington heights", 40.8402, -73.9402, "Washington Heights, Manhattan"),
@@ -350,20 +341,6 @@ def metro_place(text: str, metros: set[str] | None = None) -> tuple[str, tuple[f
     return metro, (lat, lon, label)
 
 
-def metro_named(text: str) -> str | None:
-    """The one covered metro a place text points at: by its city/state words, else a METRO_PLACES name found in only
-    one metro ("Wrigley Field" -> chicago). Used by the unsupported-area say ("Within Chicago we cover ...")."""
-    metros, foreign = named_scope(text)
-    if len(metros) == 1 and not foreign:
-        return next(iter(metros))
-    if metros or foreign:
-        return None
-    t = _norm_place(text).replace("-", " ")
-    found = {metro for metro, places in METRO_PLACES.items() for name, *_ in places
-             if name not in AMBIGUOUS_PLACES and re.search(rf"(?<![a-z']){re.escape(name)}(?![a-z'])", t)}
-    return next(iter(found)) if len(found) == 1 else None
-
-
 def _gazetteer(t: str):
     for k in sorted(LANDMARKS, key=len, reverse=True):
         if re.search(rf"\b{re.escape(k)}\b", t):
@@ -379,6 +356,28 @@ def _gazetteer(t: str):
 def _landmark(text: str):
     """(lat, lon, label) from the built-in gazetteer, or None (see _catalog_landmark)."""
     return _catalog_landmark(text)
+
+
+def whole_name(head: str, text: str):
+    """_landmark for the X of "X, City, ST" (text: all of it), only when X is nothing but its name, names within 3 km
+    of it ("SoHo NoHo") and the words people put around one (places.AROUND): never the Hollywood in "6801 Hollywood
+    Blvd", the Oakland in "Oakland Zoo", the Loop in "West Loop" or the Arts District in "Culver City Arts District"."""
+    from .atlas.places import AROUND, km, norm
+    hit = _landmark(text) or _landmark(head)
+    if not hit:
+        return None
+    all_names = [(k, *v[:2]) for k, v in LANDMARKS.items()] + [x[:3] for ps in METRO_PLACES.values() for x in ps]
+    all_names += [(a, *LANDMARKS[k][:2]) for a, k in PLACE_ALIASES.items()] + [(hit[2].split(",")[0], *hit[:2])]
+    near = [(norm(n), (la, lo) == hit[:2]) for n, la, lo in all_names if km(la, lo, *hit[:2]) <= 3]
+    near.sort(key=lambda x: (-len(x[0]), not x[1]))
+    for x in (head, head.split(",")[0]):
+        rest, own = f" {norm(x)} ", False
+        for n, its in near:
+            if f" {n} " in rest:
+                rest, own = rest.replace(f" {n} ", " "), own or its
+        if own and set(rest.split()) <= AROUND:
+            return hit
+    return None
 
 
 def _catalog_landmark(text: str):

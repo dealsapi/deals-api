@@ -187,7 +187,7 @@ def brand_in_words(q: str | None, con=None) -> dict | None:
 
 def nearest_branch(con, keys: list[str], lat: float, lon: float, max_m: float) -> dict | None:
     """The brand's nearest mapped branch within max_m metres: {"name", "addr", "distance_m"}, else None."""
-    from . import store
+    from . import chain_offers, store
     if not keys:
         return None
     dlat = max_m / 111_000.0
@@ -195,13 +195,14 @@ def nearest_branch(con, keys: list[str], lat: float, lon: float, max_m: float) -
     dlon = max_m / (111_000.0 * max(0.2, math.cos(math.radians(lat))))
     marks = ",".join("?" * len(keys))
     try:
-        rows = con.execute(f"SELECT name, addr, lat, lon FROM venues WHERE brand_key IN ({marks}) AND lat BETWEEN ? AND ? "
+        rows = con.execute(f"SELECT venue_id, name, addr, lat, lon FROM venues WHERE brand_key IN ({marks}) AND lat BETWEEN ? AND ? "
                            "AND lon BETWEEN ? AND ?", (*keys, lat - dlat, lat + dlat, lon - dlon, lon + dlon)).fetchall()
     except sqlite3.Error:
         return None
     best = None
-    for name, addr, vlat, vlon in rows:
-        if vlat is None or vlon is None:
+    ghosts = chain_offers.ghost_branches(con) if rows else {}
+    for vid, name, addr, vlat, vlon in rows:
+        if vlat is None or vlon is None or vid in ghosts:
             continue
         d = store.haversine_m(lat, lon, vlat, vlon)
         if d <= max_m and (best is None or d < best["distance_m"]):

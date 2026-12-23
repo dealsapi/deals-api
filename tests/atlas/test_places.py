@@ -201,7 +201,7 @@ def test_city_ask_searches_the_city_extent_and_says_so():
     assert "This is for Las Vegas, NV, within 8 km of its centre." in (r.get("hint") or ""), r.get("hint")
     r = P.deals_near(place="Liberty Bell, Philadelphia, PA")
     assert r["location"]["city"]["fallback_for"] == "Liberty Bell" and r["location"]["city"]["why"] == "lookup_limit"
-    assert "'Liberty Bell' could not be placed" in r["hint"] and "centre of Philadelphia, PA" in r["hint"], r["hint"]
+    assert "NOT near 'Liberty Bell'" in r["hint"] and "centre of Philadelphia, PA" in r["hint"], r["hint"]
     r = P.deals_near(place="Philadelphia, PA", radius_m=1000)
     assert r["location"]["radius_m"] == 1000                     # the caller's radius stands
 
@@ -274,7 +274,8 @@ def test_review_of_97_more_forms_read_offline():
 
 def test_review_of_97_fallback_is_said_first_in_say():
     r = P.deals_near(place="Liberty Bell, Philadelphia, PA")
-    assert r["say"].startswith("'Liberty Bell' was not found just now, so this is near the centre of Philadelphia, PA."), r["say"]
+    assert r["say"].startswith("This answer is NOT near 'Liberty Bell': we could not place it, so it is for the centre of "
+                               "Philadelphia, PA."), r["say"]
     from dealfinder.atlas import search as S
     assert len(r["say"]) <= S.SAY_MAX
 

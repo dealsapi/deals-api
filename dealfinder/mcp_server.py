@@ -23,6 +23,7 @@ import sys
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from . import logsafe
 from . import public as V
 
 PUBLIC = os.environ.get("DEALFINDER_PUBLIC") == "1"
@@ -31,12 +32,13 @@ PUBLIC = os.environ.get("DEALFINDER_PUBLIC") == "1"
 # docs/DECISIONS.md "MCP text is descriptive") the server instructions, like every tool description, describe the
 # server and its data and give no behavioural orders. How a result is meant to be read rides in the result itself
 # (say, guidance, coverage.note, data_note) and in error messages.
-INSTRUCTIONS = """Atlas holds food and drink deals at US places (happy hours, specials, chain offers) read from venues' own
+INSTRUCTIONS = """Deals API holds food and drink deals at US places (specials, chain offers, happy hours) read from venues' own
 pages and chains' official offers.
-- Location: every deals_near call carries near = {"lat", "lon"}, {"place": "..."} (neighbourhood, address, city, ZIP)
+- Location: every deals_near call carries near = {"lat", "lon"}, {"place": "..."} (neighbourhood, city, ZIP)
   or {"here": a handle from locate}. The server has no default location and does not use the caller's IP address.
 - q holds the request in plain words ("family deal", "Taco Bell", "tacos under $10"); filter holds optional ids (food,
-  drinks, max_price, daypart, on_now, deal_kind, diet, venue_kind, channel, avoid, chain, trust).
+  drinks, max_price, daypart, on_now, deal_kind, diet, venue_kind, channel, avoid, chain, trust, audience,
+  group, group_size, family).
 - Answers come from stored results: ten ranked rows, each with when, price, conditions, source and quote; `next`
   holds the arguments for the following page, and trace says how the request was run.
 - Each result carries `say` (a plain-language summary), `coverage` (status "partial": some places
@@ -52,11 +54,11 @@ DEFAULT_WAIT_S = 25          # the same default as GET /v2/deals (docs/ATLAS.md 
 
 from . import tools as _tools     # noqa: E402  (2026-12-21) send_feedback: said only while it is offered
 if _tools.started("FEEDBACK_EFFECTIVE"):
-    INSTRUCTIONS += ("\n- send_feedback reports that a deal helped or was wrong. It is for when the user says so and agrees "
-                     "to send it; it takes fixed fields, no words.")
+    INSTRUCTIONS += ("\n- send_feedback reports that a deal helped or was wrong, or that nothing fitted. It is for when the "
+                     "user says so and agrees to send it; it takes fixed fields, no words.")
 
 from . import policy as _policy   # noqa: E402  AGPL-3.0 section 13: the source link, empty until published
-mcp = MCPServer("dealfinder", title="Dealfinder: food and drink deals near you",
+mcp = MCPServer("deals-api", title="Deals API: restaurant and bar deals near a place",
                 instructions=INSTRUCTIONS + (f"\n- Source code (AGPL-3.0): {_policy.SOURCE_URL}" if _policy.SOURCE_URL else ""))
 
 
@@ -67,8 +69,7 @@ def _guard(fn):
         try:
             return fn(*a, **kw)
         except V.BadInput as e:
-            extra = e.extra.get("supported_areas")
-            raise ToolError(str(e) + (f" Supported areas: {', '.join(extra)}" if extra else "")) from None
+            raise ToolError(str(e)) from None
         except ValueError as e:  # geo.UnsupportedLocation and friends: their text is written for callers
             from .geo import UnsupportedLocation
             if isinstance(e, UnsupportedLocation):
@@ -80,8 +81,23 @@ def _guard(fn):
 
 
 def _bad_input(e: "V.BadInput") -> ToolError:
-    extra = e.extra.get("supported_areas")
-    return ToolError(str(e) + (f" Supported areas: {', '.join(extra)}" if extra else ""))
+    return ToolError(str(e))
+
+
+def _no_ranking_numbers(x):
+    """The answer without the ranker's own numbers (`score`, `rank_tier`, the factors in `why`): no caller can act on them,
+    the rows are already in order, and deals_near leaves them out too. A reason in words (`why.below`) stays; so does all
+    of it with fields=full and on GET /v2/deals, whose web page reads it."""
+    if isinstance(x, list):
+        return [_no_ranking_numbers(v) for v in x]
+    if not isinstance(x, dict):
+        return x
+    x = {k: _no_ranking_numbers(v) for k, v in x.items() if k not in ("score", "rank_tier")}
+    if "why" in x and isinstance(x["why"], dict):
+        x["why"] = {k: v for k, v in x["why"].items() if isinstance(v, str)}
+        if not x["why"]:
+            del x["why"]
+    return x
 
 
 # open_world_hint: a typed place is looked up on the map geocoder (no deal search runs at ask time since 2026-11-24)
@@ -107,9 +123,11 @@ async def deals_near_me(lat: float | str | None = None, lon: float | str | None 
             return _tool_error(str(e) + " Call again with place set to one of: " + " | ".join(alts))
         return _tool_error(str(_bad_input(e)))
     except Exception as e:  # noqa: BLE001 - never a bare "Error executing tool": say what happened and what to do
-        print(f"deals_near_me failed: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"deals_near_me failed: {logsafe.brief(e)}", file=sys.stderr)
         return _tool_error("The deal search is not available right now (a problem on our side, not with your request). "
                            "Try again in a minute.")
+    if fields != "full":
+        out = _no_ranking_numbers(out)
     if out.get("next"):                 # absent on the last page
         out["next"] = {**out["next"], **({"q": q} if q else {}), **({"client": client} if client else {})}
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, separators=(",", ":"), ensure_ascii=False))])
@@ -181,10 +199,10 @@ async def _elicit_place(ctx: "Context | None") -> dict | None:
     from pydantic import BaseModel, Field
 
     class Where(BaseModel):
-        place: str = Field(description="A neighbourhood, address, city or ZIP")
+        place: str = Field(description="A neighbourhood, city or ZIP")
 
     try:
-        got = await ctx.elicit("Where are you? A neighbourhood, address, city or ZIP is enough.", Where)
+        got = await ctx.elicit("Where are you? A neighbourhood, city or ZIP is enough.", Where)
     except Exception:  # noqa: BLE001 - a client that cannot answer: fall back to the tool error
         return None
     if getattr(got, "action", None) == "accept" and getattr(got, "data", None) is not None and got.data.place.strip():
@@ -200,7 +218,7 @@ async def deals_near(near: Any = None, q: Any = None, filter: Any = None, radius
                      food: Any = None, drinks: Any = None, broader: Any = None, max_price: Any = None,
                      daypart: Any = None, on_now: Any = None, deal_kind: Any = None, diet: Any = None,
                      venue_kind: Any = None, channel: Any = None, avoid: Any = None, chain: Any = None,
-                     trust: Any = None, ctx: Context = None) -> CallToolResult:
+                     trust: Any = None, audience: Any = None, group: Any = None, group_size: Any = None, family: Any = None, ctx: Context = None) -> CallToolResult:
     # (types are Any on purpose: public.deals_near_v2 reads loose input, small models' schema echoes included, and
     # answers a real mistake in words; the SDK's own validation error is a stack-like string with a prefix)
     # description and argument schema: dealfinder/tools.py. wait, wait_s and discover: accepted from older callers
@@ -216,7 +234,7 @@ async def deals_near(near: Any = None, q: Any = None, filter: Any = None, radius
     loose = {k: v for k, v in (("food", food), ("drinks", drinks), ("broader", broader), ("max_price", max_price),
                                ("daypart", daypart), ("on_now", on_now), ("deal_kind", deal_kind), ("diet", diet),
                                ("venue_kind", venue_kind), ("channel", channel), ("avoid", avoid), ("chain", chain),
-                               ("trust", trust)) if v is not None}
+                               ("trust", trust), ("audience", audience), ("group", group), ("group_size", group_size), ("family", family)) if v is not None}
     if loose:
         aliased["loose_filter"] = loose
     if near in (None, "", {}) and not V.client_hint_near(hint) and not any(
@@ -233,7 +251,7 @@ async def deals_near(near: Any = None, q: Any = None, filter: Any = None, radius
             return _tool_error(str(e) + " Call again with near.place set to one of: " + " | ".join(alts))
         return _tool_error(str(_bad_input(e)))
     except Exception as e:  # noqa: BLE001 - never a bare "Error executing tool"
-        print(f"deals_near failed: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"deals_near failed: {logsafe.brief(e)}", file=sys.stderr)
         return _tool_error("The deal search is not available right now (a problem on our side, not with your request). "
                            "Try again in a minute.")
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, separators=(",", ":"), ensure_ascii=False))])
@@ -251,7 +269,7 @@ async def locate(place: str | None = None, lat: float | str | None = None, lon: 
             return _tool_error(str(e) + " Call again with place set to one of: " + " | ".join(alts))
         return _tool_error(str(_bad_input(e)))
     except Exception as e:  # noqa: BLE001
-        print(f"locate failed: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"locate failed: {logsafe.brief(e)}", file=sys.stderr)
         return _tool_error("The place lookup is not available right now (a problem on our side). Try again in a minute.")
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, separators=(",", ":"), ensure_ascii=False))])
 
@@ -282,7 +300,7 @@ async def send_feedback(kind: Any = None, deal_id: Any = None, ctx: Context = No
     except feedback.Refused as e:
         return _tool_error(str(e))
     except Exception as e:  # noqa: BLE001 - said plainly, no path, no trace
-        print(f"send_feedback failed: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"send_feedback failed: {logsafe.brief(e)}", file=sys.stderr)
         return _tool_error(f"The report could not be taken right now; write to {feedback.EMAIL}.")
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, separators=(",", ":"), ensure_ascii=False))])
 
@@ -312,7 +330,7 @@ if not PUBLIC and _gq_switch("ATLAS_GRAPH_QUERY", default=False):
         except V.BadInput as e:
             return _tool_error(str(_bad_input(e)))
         except Exception as e:  # noqa: BLE001 - said plainly, no path, no trace
-            print(f"graph_query failed: {type(e).__name__}: {e}", file=sys.stderr)
+            print(f"graph_query failed: {logsafe.brief(e)}", file=sys.stderr)
             return _tool_error("The graph query is not available right now (a problem on our side). Try again in a minute.")
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, separators=(",", ":"),
                                                                                 ensure_ascii=False, default=str))])
@@ -333,7 +351,7 @@ def get_object(type: str | None = None, id: str | None = None, link: str | None 
     except ValueError as e:            # BadInput included: a caller's mistake, said in words
         return _tool_error(str(e))
     except Exception as e:  # noqa: BLE001 - the graph is not readable here: said plainly, no path, no trace
-        print(f"get_object failed: {e.__class__.__name__}: {e}", file=sys.stderr)
+        print(f"get_object failed: {logsafe.brief(e)}", file=sys.stderr)
         return _tool_error("The object store is not available right now (a problem on our side). Try again in a minute.")
     if out is None:
         return _tool_error(f"No {type.strip()[:40]} with id {id.strip()[:80]}. Ids come from `ref` in deals_near results and from "
@@ -357,7 +375,7 @@ async def query_deals(query: Any = None, ctx: Context = None) -> CallToolResult:
             return _tool_error(str(e) + " Call again with near.place set to one of: " + " | ".join(alts))
         return _tool_error(str(_bad_input(e)))
     except Exception as e:  # noqa: BLE001 - never a bare "Error executing tool"
-        print(f"query_deals failed: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"query_deals failed: {logsafe.brief(e)}", file=sys.stderr)
         return _tool_error("The deal search is not available right now (a problem on our side, not with your request). "
                            "Try again in a minute.")
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, separators=(",", ":"), ensure_ascii=False))])

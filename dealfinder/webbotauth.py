@@ -1,7 +1,7 @@
 """Web Bot Auth: signing our fetcher's requests so Cloudflare (and AWS WAF, Akamai, Vercel) can verify who we are.
 
-Off by default in code; the morning job turns it on (ops/atlas-morning.sh, 2026-12-14). `ATLAS_WEB_BOT_AUTH=1` turns
-it on for every request made through livefetch.client() (page reads and robots.txt alike); it then uses ATLAS_WBA_AGENT
+Off by default in code; the scheduled jobs turn it on, with a guard that can stop it (ATLAS_WBA_GUARD,
+below). `ATLAS_WEB_BOT_AUTH=1` turns it on for every request made through livefetch.client() (page reads and robots.txt alike); it then uses ATLAS_WBA_AGENT
 (the https origin hosting our key directory and bot page; default DEFAULT_AGENT, https://dealsapi.dev, live since
 2026-12-14) and a key at ATLAS_WBA_KEY (default KEY_PATH, outside the repo). With the switch on and the key missing,
 client() raises: an owner who turned signing on wants to know it is not happening.
@@ -39,9 +39,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import secrets
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -454,17 +456,41 @@ def bot_page_url(agent: str | None = None) -> str:
     return check_agent(agent or agent_url() or "") + BOT_PAGE_PATH
 
 
-def user_agent(base_ua: str, agent: str | None = None) -> str:
-    """The honest User-Agent, with the bot page URL (agent + BOT_PAGE_PATH) appended once signing names a home for it."""
-    agent = agent or agent_url()
-    if not agent or agent.rstrip("/") in base_ua:
-        return base_ua
-    page = bot_page_url(agent)
-    return base_ua[:-1] + f"; +{page})" if base_ua.endswith(")") else f"{base_ua} (+{page})"
+def user_agent(words: str) -> str:
+    """The label `words` ("name/version (what it is)") with the bot page's address inside its brackets. The one place a
+    crawler or data-client User-Agent is built (livefetch.UA, thirdparty.APP_UA). ATLAS_WBA_AGENT=off turns signing
+    off, not our identity: the page stays at DEFAULT_AGENT."""
+    return f"{words.removesuffix(')')}; +{bot_page_url(agent_url() or DEFAULT_AGENT)})"
+
+
+def training_words() -> str:
+    """What the bot page says about training on page text: the dated note that the page used to promise otherwise, and what
+    is true now (policy.TRAINING_TEXT_FROM; empty = we do not train on pages)."""
+    from . import policy
+    start = policy.TRAINING_TEXT_FROM
+    now = (f"From {start} we may train small AI models of our own on copies of pages first read on or after that day." if start else
+           "We are not training on your pages now; if that changes, we will say so here first.")
+    return f"""<p>{policy.CORRECTION_DATE}: This page used to say that we do not use your pages to train AI models. On 2026-12-21 and 22
+we trained a small test model, in two main runs and short trials on our own computer, with text from a set of about 6,500 pages.
+We never used it in the service. {now}</p>"""
+
+
+def refusal_words(ladder=None, short: bool = False) -> str:
+    """What the bot page says we do after a refusal, from the ladder the crawler climbs (livefetch.LADDER_S): the page
+    cannot promise "for good" once the code asks again."""
+    from dealfinder import livefetch
+    ladder = livefetch.LADDER_S if ladder is None else ladder
+    span = lambda s: f"{s / 3600:g} hours" if s <= 72 * 3600 else f"{s / 86400:g} days"  # noqa: E731
+    steps = [span(s) for s in ladder if s is not None]
+    if short:
+        return ", ".join(steps) + (", then never again" if ladder[-1] is None else ", then once in that time")
+    words = "for " + ", then after another refusal for ".join(steps)
+    return words + ("; after one more, for good (we do not ask again)" if ladder[-1] is None else
+                    f"; after that we ask once every {steps[-1]}")
 
 
 def build_site(out_dir: str | None = None, agent: str | None = None, key=None, contact: str | None = None,
-               now: float | None = None, base_ua: str | None = None, digest: bool = True) -> dict:
+               now: float | None = None, digest: bool = True) -> dict:
     """Write the static site hosted at the agent origin (site/ deploys it to Cloudflare): the signed key directory, a
     `_headers` file (Workers static assets / Pages / Netlify syntax) carrying its media type and signature, the bot
     information page at BOT_PAGE_PATH (bot.html: /bot answers 200) and the home page (index.html)."""
@@ -485,14 +511,12 @@ def build_site(out_dir: str | None = None, agent: str | None = None, key=None, c
         f.write("".join(f"{k}: {v}\n" for k, v in hdrs.items()))
     with open(out_dir.rstrip("/") + ".directory-headers.json", "w") as f:  # the same, for site/worker.js
         json.dump(hdrs, f, indent=1)
-    if base_ua is None:
-        from dealfinder import livefetch
-        base_ua = livefetch.UA
+    from dealfinder.livefetch import UA as ua       # the page shows the label the code sends, never a copy
     contact = contact or os.environ.get("ATLAS_CONTACT") or DEFAULT_CONTACT
-    ua = user_agent(base_ua, agent)
     with open(PAGE_TEMPLATE) as f:
         page = f.read()
-    page = (page.replace("{{AGENT}}", agent).replace("{{BASEUA}}", base_ua).replace("{{UA}}", ua).replace("{{TOKEN}}", ua.split("/", 1)[0])
+    page = (page.replace("{{AGENT}}", agent).replace("{{UA}}", ua).replace("{{TOKEN}}", ua.split("/", 1)[0])
+            .replace("{{TRAINING}}", training_words()).replace("{{REFUSALS}}", refusal_words()).replace("{{REFUSALS_SHORT}}", refusal_words(short=True))
             .replace("{{KEYID}}", thumbprint(key)).replace("{{CONTACT}}", contact)
             .replace("{{DIRECTORY}}", directory_url(agent)))
     with open(os.path.join(out_dir, BOT_PAGE_PATH.strip("/") + ".html"), "w") as f:
@@ -508,6 +532,47 @@ def build_site(out_dir: str | None = None, agent: str | None = None, key=None, c
 # ---- the switch, as livefetch.client() uses it --------------------------------------------------------------------
 
 _SIGNER: dict = {}
+
+# (2026-12-22, docs/DECISIONS.md "Signing on, with a stop") A scheduled job names a marker file (ATLAS_WBA_GUARD) and the
+# usual share of refusing sites (ATLAS_WBA_USUAL); once the marker exists, every process of the run goes unsigned.
+STOP_P = 0.001          # the chance of this many refusals at the usual rate (looked at after every refusal)
+STOP_MIN = 5            # ... and never on fewer refusals: two in a row at the start of a run say nothing
+_GUARD_LOCK = threading.Lock()
+_ASKED: dict = {}       # site -> refused?: its first page answer to a signed request in this process
+
+
+def signing() -> bool:
+    """Is a request sent now signed? The switch is on and this run has not stopped signing."""
+    g = os.environ.get("ATLAS_WBA_GUARD")
+    return enabled() and not (g and os.path.exists(g))
+
+
+def worse(asked: int, refused: int, usual: float) -> bool:
+    """Is `refused` of `asked` clearly more than the usual share? One-sided binomial test at STOP_P."""
+    if refused < STOP_MIN or refused <= asked * usual:
+        return False
+    lg = math.lgamma
+    return sum(math.exp(lg(asked + 1) - lg(i + 1) - lg(asked - i + 1) + i * math.log(usual) +
+                        (asked - i) * math.log1p(-usual)) for i in range(refused, asked + 1)) < STOP_P
+
+
+def note_answer(url: str, refused: bool) -> None:
+    """Count a site's first answer to a signed page request; stop signing for the run when too many refuse. Sites
+    that refused us before do not count."""
+    from . import livefetch as lf
+    g, site = os.environ.get("ATLAS_WBA_GUARD"), lf.site_of(url)
+    if not g or site in _ASKED or lf.ladder_get(site):
+        return
+    with _GUARD_LOCK:
+        _ASKED[site] = refused
+        if not refused or os.path.exists(g):
+            return
+        n, r, usual = len(_ASKED), sum(_ASKED.values()), float(os.environ.get("ATLAS_WBA_USUAL") or 0.01)
+        if worse(n, r, usual):
+            why = f"SIGNING OFF for the rest of this run: {r} of {n} sites refused signed requests, usual {usual:.1%}"
+            print("  !! " + why, file=sys.stderr, flush=True)
+            with open(g, "w", encoding="utf-8") as f:
+                f.write(why + "\n")
 
 
 def signer():
@@ -539,7 +604,8 @@ def signer():
 def request_hook():
     """None when the switch is off; else an httpx async request hook that signs every request it sees (each redirect
     hop is its own request, so @authority is always the host actually asked, read from the Host header sent). Raises
-    when on but not configured."""
+    when on but not configured. Once the run stopped signing (signing()), requests go out unsigned, with the same
+    User-Agent."""
     headers_for = signer()
     if headers_for is None:
         return None
@@ -547,10 +613,23 @@ def request_hook():
     async def sign(request):
         for name in ("Signature", "Signature-Input", "Signature-Agent"):
             request.headers.pop(name, None)
+        if not signing():
+            return
         host = authority_of_host_header(request.headers.get("Host") or authority(request.url), request.url.scheme)
         request.headers.update(headers_for(str(request.url), request.method, host))
 
     return sign
+
+
+async def count_answer(response) -> None:
+    """httpx response hook beside request_hook: feeds note_answer. robots.txt, redirects and throttles say nothing."""
+    st, h = response.status_code, response.headers
+    if response.request.url.path == "/robots.txt" or 300 <= st < 400 or st == 429:
+        return
+    if "Signature" not in response.request.headers:
+        return
+    refused = st in (401, 403, 451) or "challenge" in h.get("cf-mitigated", "") or "sg-captcha" in h
+    note_answer(str(response.request.url), refused)
 
 
 # ---- CLI ----------------------------------------------------------------------------------------------------------
@@ -614,6 +693,10 @@ def main(argv: list[str] | None = None) -> int:
 
         async def go():
             async with livefetch.client(timeout=20) as cl:
+                if a.url != CHECK_URL:               # a site: by the one fetch path, with its opt-outs, rests, robots.txt and pace
+                    from dealfinder.atlas import verify
+                    p = await verify._get(cl, livefetch, a.url, time.monotonic() + 20, cache=False)
+                    return p.status, p.error or p.text[:200]
                 r = await cl.get(a.url)
                 return r.status_code, r.text[:200]
         try:

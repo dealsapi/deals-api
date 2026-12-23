@@ -287,6 +287,69 @@ def test_review77_owner_decisions_win_over_the_hold_both_ways():
     assert con.execute("SELECT COUNT(*) FROM deal_override WHERE deal_id='o2'").fetchone()[0] == 0
 
 
+def test_a_store_that_cannot_be_read_is_an_error_not_a_store_without_holds():
+    """(2026-12-22) Only a missing table or column means "no holds"; a locked or damaged store raises, so no held row is
+    served because its hold could not be read."""
+    import sqlite3
+    from dealfinder.atlas import not_deal, other_location, row_terms
+    readers = (doubt.unpriced_holds, doubt.map_holds, row_terms.holds, not_deal.holds, other_location.holds)
+
+    class Broken:
+        def __init__(self, ex):
+            self.ex = ex
+
+        def execute(self, *a):
+            raise self.ex
+    env = {k: os.environ.get(k) for k in ("ATLAS_NOT_DEAL",)}
+    os.environ.update(ATLAS_NOT_DEAL="1")
+    try:
+        for read in readers:
+            for ex in (sqlite3.OperationalError("no such table: hold"), sqlite3.OperationalError("no such column: g.why")):
+                assert read(Broken(ex), ["d1"]) == {}, read
+            for ex in (sqlite3.OperationalError("database is locked"), sqlite3.OperationalError("disk I/O error"),
+                       sqlite3.DatabaseError("database disk image is malformed")):
+                try:
+                    got = read(Broken(ex), ["d1"])
+                except sqlite3.Error as e:
+                    assert e is ex
+                else:
+                    raise AssertionError((read.__module__, read.__name__, str(ex), got))
+    finally:
+        for k, v in env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
+def test_a_deal_only_on_days_the_venues_own_site_calls_closed_is_held():
+    """"$3 drafts on Tuesdays" on a site whose hours say "Tuesday: closed": the site contradicts itself, not served
+    until the hours or the deal's days change. Hours in doubt (another room's, a bike shop's) or the map's hold nothing."""
+    con = fresh_db()
+    add_deal(con, "d1")
+
+    def held(days, start="16:00", once=None, **mark):
+        con.execute("UPDATE deals SET days=?, start_time=?, valid_from=?, valid_to=?", (days, start, once, once))
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('hours:node/1', ?)", (json.dumps(mark),))
+        con.commit()
+        return doubt.doubts(con, ["d1"]).get("d1")
+    site = {"src": "site", "url": "u", "at": ago(days=1), "closed": [0, 1], "closed_own": True}
+    assert held("[1]", **site) == held("[0, 1]", None, **site) == "closed_day"
+    assert doubt.counts(con)["closed_day"] == 1 and "closed day 1" in refresh._hold_line(doubt.counts(con))
+    assert tiers.load(con, ["d1"])["d1"]["tier"] == "unserved"
+    assert held("[1]", **{**site, "src": "osm", "agree": "site"}) == "closed_day", "the map's hours, backed by the site"
+    assert held("[1, 2]", **site) is None, "one open day left: the answer names that one (rank.open_days_only)"
+    assert held(None, **site) is None, "no days stated"
+    assert held("[1]", "00:00", **site) is None, "after midnight: the evening before"
+    assert held("[1]", once="2026-12-22", **site) is None, "a dated event keeps its date"
+    assert held("[1]", **{**site, "src": "site_doubt", "doubt": True}) is None
+    assert held("[1]", src="osm", closed=[1], closed_own=True) is None, "the map alone"
+    assert held("[1]", **{**site, "closed_own": None}) is None, "a list read before the page's other hours counted"
+    assert held("[1]", **site) == "closed_day"
+    con.execute("INSERT INTO deal_override (at, deal_id, venue_id, status, by) VALUES (?, 'd1', 'node/1', 'restore', "
+                "'owner')", (ago(hours=2),))
+    assert held("[1]", **{**site, "at": ago(hours=1)}) is None, "an owner's restore outlasts the next read of the hours"
+    con.execute("DELETE FROM deal_override")
+    assert held("[1]", **{**site, "closed": [0]}) is None, "the hours changed: the hold is gone"
+
+
 def test_the_first_read_verdict_and_the_guard_modes_are_gone():
     assert not hasattr(refresh, "FIRST_READ") and not hasattr(refresh, "first_read_due")
     assert not hasattr(writer, "REWRITE_GUARD")

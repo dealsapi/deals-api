@@ -9,7 +9,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dealfinder import devsite as d  # noqa: E402
-from dealfinder import growth, guides  # noqa: E402
+from dealfinder import growth, guides, tools  # noqa: E402
 
 
 def _build():
@@ -40,7 +40,8 @@ def test_each_guide_has_setup_example_limits_and_a_dated_source():
         page = _read(out, f"guides/{slug}.html")
         text = d.to_text(page)
         for must in ("one of the tools an AI assistant like Claude can use", "One example ask", "United States only",
-                     "Coverage is still growing", f"checked against", guides.CHECKED, f"ref={tag}"):
+                     "a street address with its city and state",
+                     f"checked against", guides.CHECKED, f"ref={tag}"):
             assert must in text, (slug, must)
         assert "&lt;b&gt;Two&lt;/b&gt;" in page and "<b>Two</b>" not in page
         assert "style=" not in page and all('ld+json' in s for s in re.findall(r"<script([^>]*)>", page))
@@ -68,6 +69,27 @@ def test_samples_parse():
             assert "deals" in json.loads(s)["mcpServers"]
         elif name not in ("claude-code", "http-curl"):
             compile(s, name, "exec")
+
+
+def _public_readme():
+    """The public README: its template here, README.md itself in the published copy."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    template = os.path.join(root, "ops", "public-export", "templates", "README.md")
+    with open(template if os.path.exists(template) else os.path.join(root, "README.md")) as f:
+        return f.read()
+
+
+def test_public_readme_says_what_the_guides_and_the_site_say():
+    readme = _public_readme()
+    for name in ("claude-code", "cursor", "vscode", "http-curl"):
+        assert guides.SAMPLES[name] in readme, f"README differs from guides.SAMPLES[{name!r}]"
+    for tag in ("guide-claude", "guide-chatgpt"):
+        assert f"`{guides.mcp_url(tag)}`" in readme, tag
+    assert not re.search(r"\d[\d,]* restaurants", readme), "a count goes stale: link /coverage, which is rebuilt daily"
+    assert guides.ASK_WORDS in readme and guides.CHECKED in readme
+    assert d.INVITE.format(email=d.HELLO) in " ".join(readme.split())
+    public = {t.name for t in tools.REGISTRY if t.public and not t.switch and t.name not in tools.HIDDEN}
+    assert set(re.findall(r"^\| `(\w+)` \|", readme, re.M)) == public
 
 
 if __name__ == "__main__":

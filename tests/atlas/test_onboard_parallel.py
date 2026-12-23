@@ -174,6 +174,8 @@ def fake_extract(snips, label, now, key, second_read=None):
 lf.client, lf._net_key, discover._extract_rows = fake_client, fake_net, fake_extract
 onboard.PARALLEL_NET_PACE_S_SHIPPED = onboard.PARALLEL_NET_PACE_S
 onboard.PARALLEL_NET_PACE_S = PACE
+# (2026-12-22) every process has a default pace now; this file measures the parallel run's own spacing from none
+lf.NET_PACE_S_SHIPPED, lf.NET_PACE_S = lf.NET_PACE_S, 0.0
 _n = [0]
 
 
@@ -249,7 +251,7 @@ def check_host_and_net_limits(log, max_busy, what, robots_too=False):
 def test_the_shipped_limits():
     assert onboard.PARALLEL_NET_PACE_S_SHIPPED == 0.5 and onboard.PARALLEL_MAX == 4, "docs/LIMITS.md B62 / B63"
     assert lf.NET_SITE_CONCURRENCY == 2, "docs/LIMITS.md B64"
-    assert lf.NET_PACE_S == 0.0, "no per-/24 spacing outside a parallel onboarding (every other job as before)"
+    assert lf.NET_PACE_S_SHIPPED == 0.5, "(2026-12-22) every job holds one start per 0.5 s on a /24, parallel or not"
     assert lf.GAP_S == 0.3 and lf.NET_CONCURRENCY == 4, "B1 / B7 unchanged"
     assert "usage_limit" in onboard.ALL_STOP
 
@@ -493,6 +495,76 @@ def test_a_swallowed_lock_error_does_not_fail_every_later_write():
         a.rollback(), a.close(), b.close()
         seen[iso] = names
     assert seen == {"": ["SQLITE_BUSY", "SQLITE_BUSY_SNAPSHOT"], "IMMEDIATE": ["SQLITE_BUSY", "ok"]}, seen
+
+
+def test_a_late_start_moves_the_next_ones_so_the_gap_is_between_real_starts():
+    """(2026-12-22) page work holds an event loop, so a request can start later than its turn; the next one kept its
+    own turn and went out right behind it (0.28 s for a 0.5 s rule). The /24's spacing counts from the real start, and
+    so does a host's Crawl-delay, also one longer than the spacing."""
+    real, pace, delay = (lf.NET_PACE_S, lf._net_key, lf.crawl_delay), 0.3, 0.8
+    client = types.SimpleNamespace(_transport=types.SimpleNamespace(_pool=types.SimpleNamespace(
+        _network_backend=lf.PublicOnlyBackend())))
+
+    async def key(host):
+        return f"net of {host.split('.', 1)[1]}"
+
+    def starts(hosts, rule):
+        """The first two hosts are asked by a loop that page work then holds past the second one's turn; the third by
+        another loop, whose turn comes right after."""
+        out, planned = [], threading.Event()
+
+        async def ask(host):
+            async with lf.net_slot(client, f"https://{host}/", time.monotonic() + 30) as ok:
+                out.append(time.monotonic() if ok else None)
+
+        async def held():
+            t = [asyncio.create_task(ask(h)) for h in hosts[:2]]
+            await asyncio.sleep(0.05)
+            planned.set()
+            time.sleep(rule * 1.7)
+            await asyncio.gather(*t)
+
+        def other():
+            planned.wait()
+            asyncio.run(ask(hosts[2]))
+        th = threading.Thread(target=other)
+        th.start()
+        asyncio.run(held())
+        th.join()
+        return out
+    lf.NET_PACE_S, lf._net_key, lf.crawl_delay = pace, key, lambda url: delay if "slow" in url else 0.0
+    try:
+        for hosts, rule in ((["a.shared", "b.shared", "c.shared"], pace), (["slow.own"] * 3, delay)):
+            got = starts(hosts, rule)
+            assert None not in got and min(gaps(got)) >= rule - 0.02, (hosts, rule, [round(g, 3) for g in gaps(got)])
+    finally:
+        lf.NET_PACE_S, lf._net_key, lf.crawl_delay = real
+
+
+def test_a_request_that_wakes_past_its_deadline_is_not_sent():
+    """(2026-12-22, review) its caller would give it a last 0.3 s and keep the timeout as the site's robots failure."""
+    real = lf.NET_PACE_S, lf._net_key
+    client = types.SimpleNamespace(_transport=types.SimpleNamespace(_pool=types.SimpleNamespace(
+        _network_backend=lf.PublicOnlyBackend())))
+
+    async def key(host):
+        return "net of past.deadline"
+
+    async def ask(host, s):
+        async with lf.net_slot(client, f"https://{host}/", time.monotonic() + s) as ok:
+            return ok
+
+    async def go():
+        t = [asyncio.create_task(ask("a.deadline", 5)), asyncio.create_task(ask("b.deadline", 0.6))]
+        await asyncio.sleep(0.05)
+        time.sleep(1.0)
+        return await asyncio.gather(*t)
+    lf.NET_PACE_S, lf._net_key = 0.3, key
+    try:
+        assert asyncio.run(go()) == [True, False]
+        assert not lf._NET_BUSY.get("net of past.deadline"), "its slot is given back"
+    finally:
+        lf.NET_PACE_S, lf._net_key = real
 
 
 def test_a_slice_or_a_batch_cut_off_by_the_stores_lock_is_taken_again():

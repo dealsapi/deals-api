@@ -48,12 +48,6 @@ def llm_allowed() -> bool:
     return not _DEPTH["n"] or bool(_DEPTH["allow_llm"])
 
 
-def check_llm(what: str = "a model call") -> None:
-    """Raise NetworkForbidden when a store-only job is in force and model calls are not allowed."""
-    if not llm_allowed():
-        raise NetworkForbidden(f"{what} inside the store-only job `{_DEPTH['job']}`")
-
-
 def _deny(kind: str):
     def f(*a, **k):
         tgt = a[1] if kind == "connect" and len(a) > 1 else (a[0] if a else k)

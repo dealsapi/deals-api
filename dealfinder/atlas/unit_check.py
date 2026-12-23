@@ -31,12 +31,15 @@ import os
 import re
 
 MODEL = os.environ.get("ATLAS_UNIT_CHECK_MODEL") or "sonnet"
+OMITS = "leaves out a condition: "        # how a verdict before 2026-12-22 failed a row for a missing limit alone
 CLASSES = ("deal", "menu_price", "times_only_hh", "per_user", "other_location", "not_a_deal")
 _DAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _DAY_ABBR = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 PROMPT = """You are checking one listing of a restaurant deals guide against the text it was taken from. Be strict: \
-the guide must not print anything the text does not say.
+the guide must not print anything the text does not say. Today is {today}.
+Wrong is: another restaurant's or branch's deal, a deal that is over, no deal at all (a regular menu price, not food or \
+drink), or a stated fact the text contradicts. A limit left out is not wrong: report it in 6.
 
 VENUE: {venue} ({addr})
 PAGE: {url}
@@ -51,7 +54,7 @@ TEXT (lower-cased, cut from the venue's own web page):
 LISTING as a customer would see it:
   {listing}
 
-Answer these about the LISTING, using only the TEXT. The listing shows only what the guide stores: no days listed means EVERY day, no hours means ALL day, no dates means a standing offer; its name does not add a term it leaves out.
+Answer these about the LISTING, using only the TEXT. The listing shows only what the guide stores: days or hours "not listed" are left out, not wrong (report them in 6), no dates means a standing offer; its name does not add a term it leaves out.
 1. stated: does the text state this offer (the same thing on offer)? true / false.
 2. class: what the text's offer is under these rules (the first that fits decides):
    - not_a_deal: a cash discount or card surcharge; an event with no price or discount, tickets, catering or party \
@@ -62,7 +65,7 @@ month", "chef's feature") with no weekday or date stated and no saving; a holida
 price; a set or prix-fixe menu at its normal price every service.
    - per_user: for one person or one time: a sign-up, app-download, first-order, birthday, referral or points reward.
    - times_only_hh: a happy hour with days or hours but no price or discount in the text.
-   - other_location: the text says the offer is at a different branch, outlet or city than the venue above.
+   - other_location: the text says the offer is at, or valid only at, a different branch, outlet or city than the venue above.
    - deal: a price, discount or freebie tied to a time or a condition any customer can meet (a happy hour WITH a \
 price or discount, an item named for a weekday such as "taco tuesday $2 tacos", stated days or hours, dates, "with \
 any entree", "for students / military / seniors", "at the bar", online or pickup orders open to anyone); or an always-on offer that states a saving or a \
@@ -73,17 +76,28 @@ dish under a "specials" or "features" heading, a drinks list, a kids' menu dish 
 serves only on some days or hours at their menu prices (a taco menu "available wed - fri").
 3. prices_right: are all prices and discounts in the listing the ones the text gives for these items? true / false \
 / null when the listing has none.
-4. days_right: are the listing's days (no days listed = every day) the days the text gives for THIS offer (its own \
-line, or the heading or hours line it sits under)? false when the text limits the offer to some days the listing \
-does not keep, or the listing names days the text never names. Fewer of the text's days than it states is fine. On \
+4. days_right: are the days the listing names (null when not listed) days the text gives for THIS offer (its own \
+line, or the heading or hours line it sits under)? false only when the listing names a day the text does not \
+give this offer. Fewer of the text's days than it states is fine. On \
 an events page or calendar, an event's date is not a weekly day: a listing that makes one dated event a weekly or \
-daily offer has wrong days. A brunch, lunch or happy-hour offer whose heading or section names its days keeps them.
-5. hours_right: the same for the listing's hours (no hours = all day): false when the text limits the offer to hours \
-the listing does not keep, or the listing states hours the text does not.
-6. missing_condition: a limit in the text on who can get it or how (bar only, dine-in only, with an entree, members, \
-students, military, a code, a minimum spend, online / app / pickup only) that the listing does not state in its \
-condition, channel or code; else null.
-7. note: one short sentence saying what is wrong, or "ok"."""
+daily offer has wrong days (a food or drink price on a calendar may repeat weekly: null). A brunch, lunch or happy-hour offer whose heading or section names its days keeps them.
+5. hours_right: the same for the hours the listing names ("all day" is one; null when not listed): false only when it names an hour the text \
+does not give this offer; a start or an end left out is not wrong. \
+A meal named without clock hours ("lunch special") is kept when the listing names it. Judge the "when" line, not the \
+headline schedule.
+6. missing_condition: a limit the text puts on THIS offer (its own line, or a line over the whole list it is in) that the \
+listing does not state (bar only, dine-in only, with an entree, members, students, a code, a minimum, online / app / \
+pickup only, one per table, holidays excluded; the days or hours the text keeps it to when the listing has them "not \
+listed", copied with "only" after them), in the text's own words, a few words each, ";" between; else null.
+7. foreign_condition: words of the listing's condition that the text puts on another offer, menu, section or day and not \
+on this one, copied from the listing; else null.
+8. current: is the offer on in this season, by the dates, posting dates and closed periods in the text? true when the \
+text has none; false when it is over or off now; null when you cannot tell.
+9. real: is it a deal on food or drink: a stated saving, a freebie, a happy hour, a price kept for certain days or hours, or \
+a combo or special the restaurant itself offers as a deal? false for plain menu prices (dishes on a menu or board; \
+anything, combos too, priced only "from" or "starting at" an amount with no saving; drinks to take home at their price; \
+whatever the heading) and for an activity; null when you cannot tell.
+10. note: one short sentence saying what is wrong, or "ok"."""
 
 SCAN_PROMPT = """Below is a block of text cut from a restaurant's own web page (lower-cased), with the headings \
 above it. A first reader found NO deal in it. Check that.
@@ -111,8 +125,10 @@ def _schema() -> dict:
     return {"type": "object", "properties": {
         "stated": {"type": "boolean"}, "class": {"type": "string", "enum": list(CLASSES)},
         "prices_right": tf, "days_right": tf, "hours_right": tf,
-        "missing_condition": {"type": ["string", "null"]}, "note": {"type": "string"}},
-        "required": ["stated", "class", "prices_right", "days_right", "hours_right", "missing_condition", "note"]}
+        "missing_condition": {"type": ["string", "null"]}, "foreign_condition": {"type": ["string", "null"]},
+        "current": tf, "real": tf, "note": {"type": "string"}},
+        "required": ["stated", "class", "prices_right", "days_right", "hours_right", "missing_condition",
+                     "foreign_condition", "current", "real", "note"]}
 
 
 def _scan_schema() -> dict:
@@ -150,15 +166,15 @@ def listing(offer: dict) -> str:
     stored = bool(offer.get("stored"))
     for w in offer.get("windows") or []:
         d, s, e = _days(w.get("days")), _clock(w.get("start")), _clock(w.get("end"))
-        t = f"{s} to {e}" if s and e else (f"from {s}" if s else (f"until {e}" if e else ""))
-        if stored:      # (round 2) a stored row is read as the readers read it: no days = every day, no hours = all day
-            whens.append(f"{d or 'every day (no days listed)'} {t or 'all day'}")
+        t = f"{s} to {e}" if s and e else (f"from {s}" if s else (f"until {e}" if e else "all day" if w.get("all_day") else ""))
+        if stored:      # (2026-12-22) what the row leaves out is shown as left out, as an answer shows it: not "every day"
+            whens.append(f"{d or 'days not listed,'} {t or 'hours not listed'}")
         else:
             whens.append(" ".join(x for x in (d, t) if x) or "no days or hours given")
-    none_said = "every day (no days listed), all day" if stored else "no days or hours given"
+    none_said = "days not listed, hours not listed" if stored else "no days or hours given"
     parts.append("when: " + (" | ".join(whens) if whens else none_said))
     h = offer.get("headline")
-    if h:
+    if h and not offer.get("headline_unsaid"):
         hd, hs, he = _days(h.get("days")), _clock(h.get("start")), _clock(h.get("end"))
         ht = " ".join(x for x in (hd, f"{hs} to {he}" if hs and he else (f"from {hs}" if hs else
                                                                           (f"until {he}" if he else ""))) if x)
@@ -193,22 +209,26 @@ def stored_listing(con, deal_id: str) -> dict | None:
         items = []
     items = [i if isinstance(i, dict) else {"name": str(i), "price": None} for i in items or []]
     wins = []
-    for days, st, en, basis in con.execute("SELECT days, start_time, end_time, days_basis FROM time_window WHERE "
-                                           "deal_id=? ORDER BY ord", (deal_id,)):
+    from . import rank, windows
+    said = rank._ALLDAY_ONLY.search(f"{d.get('title')}. {d.get('summary')}")         # as rank.window_views reads it
+    sig = None
+    for days, st, en, basis, hours, sig in con.execute("SELECT days, start_time, end_time, days_basis, hours_basis, sig FROM "
+                                                       "time_window WHERE deal_id=? ORDER BY ord", (deal_id,)):
         try:
             ds = json.loads(days) if days else None
         except ValueError:
             ds = None
         # a window whose days the page does not state carries none (served as every day, judged as not stated)
         wins.append({"days": None if basis == "unstated" else (list(range(7)) if basis == "daily" or not ds else ds),
-                     "start": st, "end": en})
+                     "start": st, "end": en, **({"all_day": True} if said and hours == "all_day" and ds and ds not in [w["days"] for w in wins] else {})})
     try:
         ds = json.loads(d["days"]) if d.get("days") else None
     except ValueError:
         ds = None
-    # the row's own headline schedule (deals.days / start_time / end_time: NULL days = every day), served beside
-    # the per-day windows; a write that kept the windows but lost the headline days is a lost term too
-    head = {"days": ds if ds else list(range(7)), "start": d.get("start_time"), "end": d.get("end_time")}
+    # the row's own headline schedule (deals.days / start_time / end_time), which an answer says only without windows
+    # that match the row (windows.attach): beside them it is shown to nobody, nor here
+    head = {"days": ds, "start": d.get("start_time"), "end": d.get("end_time")}
+    unsaid = bool(sig) and sig == windows.row_sig(windows._with_tags(con, [dict(d)])[0])
     if not wins and (ds or d.get("start_time") or d.get("end_time")):
         wins = [{"days": ds, "start": d.get("start_time"), "end": d.get("end_time")}]
     gates = [v for (v,) in con.execute("SELECT value FROM tags WHERE deal_id=? AND dim='gate' ORDER BY value",
@@ -225,7 +245,7 @@ def stored_listing(con, deal_id: str) -> dict | None:
     return {"title": title, "label": title, "summary": summary if summary and summary != title else None,
             "items": items, "windows": wins, "valid_from": d.get("valid_from"), "valid_to": d.get("valid_to"),
             "gates": gates, "conditions": "; ".join(conds) or None, "channel": d.get("channel"),
-            "code": d.get("code"), "headline": head, "stored": True}
+            "code": d.get("code"), "headline": head, "headline_unsaid": unsaid, "stored": True}
 
 
 def unit_words(unit: dict) -> str:
@@ -233,7 +253,7 @@ def unit_words(unit: dict) -> str:
     words around a quote the listing cites from outside the block. Lower-cased, single spaces. Pure."""
     s = " ".join([str(unit.get("body") or "")] + [str(x) for x in unit.get("breadcrumb") or []] +
                  [str(unit.get("hours") or "")] + [str(x) for x in unit.get("footnotes") or []] +
-                 [str(unit.get("context") or "")])
+                 [str(unit.get("context") or "")] + [t for _u, t in unit.get("cited") or []])
     return re.sub(r"\s+", " ", s.lower())
 
 
@@ -305,12 +325,18 @@ def judge(ans: dict) -> tuple[str, str]:
     for k, name in (("prices_right", "prices"), ("days_right", "days"), ("hours_right", "hours")):
         if ans.get(k) is False:
             wrong.append(f"{name} do not match the text")
-    if ans.get("missing_condition"):
-        wrong.append(f"leaves out a condition: {str(ans['missing_condition'])[:100]}")
+    for k, why in (("current", "over, or not on in this season"), ("real", "not a deal on food or drink")):
+        if ans.get(k) is not True:
+            wrong.append(why if ans.get(k) is False else f"cannot tell: {why}")
     if wrong:
         note = str(ans.get("note") or "").strip()
         return "fail", "; ".join(wrong) + (f" ({note[:160]})" if note and note.lower() != "ok" else "")
     return "pass", "ok"
+
+
+def cited_text(unit: dict) -> str:
+    """The row's other cited pages, as both readers see them. Pure."""
+    return "".join(f"\nANOTHER PAGE THE LISTING CITES ({u}):\n{t}\n" for u, t in unit.get("cited") or [])
 
 
 def check(venue: dict, unit: dict, offer: dict, model: str | None = None, asker=None) -> dict:
@@ -324,12 +350,19 @@ def check(venue: dict, unit: dict, offer: dict, model: str | None = None, asker=
     out["facts"] = f
     if f:
         return dict(out, verdict="fail", reason="not in the unit's text: " + ", ".join(f))
-    prompt = PROMPT.format(venue=venue.get("name") or "?", addr=venue.get("addr") or "address unknown",
+    context = f"  more of the same page, around the words the listing cites:\n{unit['context']}\n" if unit.get("context") else ""
+    context += cited_text(unit)
+    if unit.get("elsewhere"):
+        context += (f"\nAnother listing from this same page was refused as another place's: {unit['elsewhere']}\nDecide whether "
+                    "that holds for the whole page, and so for this offer too, or only for that listing.\n")
+        if unit.get("own_address"):
+            context += (f"The page prints the checked venue's own address too: {' ... '.join(unit['own_address'])}\nThen a page title "
+                        "or web address that names another place is not enough: the text must keep this offer to that place.\n")
+    prompt = PROMPT.format(today=out["at"][:10], venue=venue.get("name") or "?", addr=venue.get("addr") or "address unknown",
                            url=unit.get("url") or "?", crumb=" > ".join(unit.get("breadcrumb") or []) or "(none)",
                            hours=unit.get("hours") or "(none)", foot=" | ".join(unit.get("footnotes") or []) or "(none)",
                            body=str(unit.get("body") or ""), listing=listing(offer),
-                           context=("  more of the same page, around the words the listing cites:\n" +
-                                    str(unit["context"]) + "\n") if unit.get("context") else "")
+                           context=context)
     ans, meta = (asker or _ask)(prompt, _schema(), model or MODEL)
     out["cost_usd"] = meta.get("cost_usd")
     if ans is None:

@@ -32,6 +32,8 @@ from dealfinder.atlas import fsq, national as N, onboard as O, store, venues as 
 fsq.FSQ_DIR = TMP / "fsq"
 N.QUIET = ""                    # no quiet window unless a test sets one (the suite may run at any hour)
 N.BIG_CITIES = TMP / "no-big-cities.json"   # the 100k+ order only where a test sets its own list
+N.METROS = TMP / "no-metros.json"           # ... and the metros'
+N.METROS.write_text('{"metros": []}')
 REL = "2026-11-17"
 
 
@@ -149,6 +151,10 @@ def test_coverage_national_and_per_area():
         con.execute("INSERT INTO deals (deal_id, scope, venue_id, title, trust, status, last_checked) VALUES "
                     "(?,?,?,?,?,?,?)", (f"d{i}", "venue", "node/1", "t", "stated", "active",
                                         (now - timedelta(days=age)).isoformat()))
+        con.execute("INSERT INTO deal_tier (deal_id, tier, page_checked) VALUES (?,?,?)",
+                    (f"d{i}", "stated", (now - timedelta(days=age)).isoformat()))
+    con.execute("INSERT INTO deals (deal_id, scope, venue_id, title, trust, status, last_checked) VALUES "
+                "('held', 'venue', 'node/2', 't', 'stated', 'active', ?)", (now.isoformat(),))    # no tier: not shown
     a = O.resolve("census:0600001")
     con.execute("INSERT INTO onboarded_area (area_key, name, status, tiles) VALUES (?,?,?,?)",
                 (a.key, a.name, "partial", json.dumps(a.tiles())))
@@ -171,7 +177,7 @@ def test_run_batches_skips_complete_and_stops_when_busy():
     con = fresh_db()
     q = {"built_at": store.now_iso(), "venues_est": 0, "sites_est": 0, "areas": 5, "queue": [
         {"spec": f"census:06000{i}0", "key": f"census:06000{i}0", "name": f"T{i}", "venues_est": 10 - i,
-         "sites_est": 5} for i in range(5)]}
+         "sites_est": 5, "at": [0, 0]} for i in range(5)]}
     Path(os.environ["ATLAS_NATIONAL_QUEUE"]).write_text(json.dumps(q))
     con.execute("INSERT INTO onboarded_area (area_key, name, status) VALUES ('census:0600010', 'T1', 'complete')")
     con.commit()
@@ -211,7 +217,8 @@ def test_run_batches_skips_complete_and_stops_when_busy():
 
 def _queue(n=3):
     q = {"built_at": store.now_iso(), "venues_est": 0, "sites_est": 0, "areas": n, "queue": [
-        {"spec": f"census:07000{i}0", "key": f"census:07000{i}0", "name": f"Q{i}", "venues_est": 10, "sites_est": 5}
+        {"spec": f"census:07000{i}0", "key": f"census:07000{i}0", "name": f"Q{i}", "venues_est": 10, "sites_est": 5,
+         "at": [0, 0]}
         for i in range(n)]}
     Path(os.environ["ATLAS_NATIONAL_QUEUE"]).write_text(json.dumps(q))
 
@@ -370,7 +377,7 @@ def test_big_cities_first_by_population_then_the_rest():
     was = N.BIG_CITIES
     try:
         N.BIG_CITIES = seed
-        q = N.load_queue(path)
+        q = N.load_queue(path, build=False)
         assert [c["key"] for c in q["queue"]][:3] == ["census:0600002", "census:4009050", "census:0600001"]
         assert q["areas"] == 4
         con = fresh_db()
@@ -429,6 +436,96 @@ def test_the_committed_first_list_names_census_places():
     assert len(keys) == len(set(keys)) and all(re.fullmatch(r"census:\d{7}", k) for k in keys), keys
     assert keys and all(a.get("why") and a.get("name") for a in f["areas"])     # its order is data, not a rule
     assert N.first_areas(ROOT / "data" / "seed" / "national_first.json") == f["areas"]
+
+
+def _metros(*ms):
+    """A metro list for N.METROS: (name, square), most people first."""
+    path = TMP / "metros.json"
+    path.write_text(json.dumps({"metros": [{"name": n, "rings": square(*box)} for n, box in ms]}))
+    return path
+
+
+def test_metros_come_before_the_rest_whatever_the_city_limits():
+    # three metros by population, and one too small to be among the top ones; a suburb, or open ground, is in the metro
+    # its venues are in
+    def row(key, sites, lat, lon):
+        return {"spec": key, "key": key, "name": key, "kind": "place", "venues_est": sites, "sites_est": sites, "at": [lat, lon]}
+    rows = [row("census:0000001", 900, 50, 50), row("census:0000002", 90, 1.5, 1.5), row("census:0000003", 80, 3.5, 3.5),
+            row("census:0000004", 70, 7.5, 7.5), row("census:0000005", 60, 5.5, 5.5), row("bbox:3.0,3.0,3.1,3.1", 9, 3.1, 3.1),
+            row("census:0000006", 5, 3.2, 3.9), row("census:0000007", 1, 5.1, 5.1),
+            {k: v for k, v in row("census:0000008", 0, 0, 0).items() if k != "at"}]
+    was = N.METROS, N.TOP_METROS
+    try:
+        N.METROS = _metros(("Most", (1, 1, 2, 2)), ("Second", (3, 3, 4, 4)), ("Third", (5, 5, 6, 6)), ("Small", (7, 7, 8, 8)))
+        N.TOP_METROS = 3
+        got = lambda first: [c["key"][-3:] for c in N.order(rows, [], first)]
+        # the priority cities' metros in the file's order (a small one too), then the others by population, then the rest
+        p3, p4 = ({"key": f"census:000000{i}", "priority": True} for i in (6, 4))
+        assert got([p4, p3]) == ["004", "006", "003", "3.1", "002", "005", "007", "001", "008"], got([p4, p3])
+        assert [c["key"][-1] for c in N.order(rows, [], [p4, p3]) if c["lead"]] == ["4", "6", "3", "1"]
+        # a named area that is not a priority city moves inside its metro and before the rest, never its metro
+        assert got([{"key": "census:0000007"}]) == ["002", "003", "3.1", "006", "007", "005", "001", "004", "008"]
+        assert [c["key"][-1] for c in N.order([rows[0], rows[4]], [], [])] == ["5", "1"]       # few areas, many metros
+        N.METROS = TMP / "no-such-file.json"
+        assert got([])[0] == "001"
+    finally:
+        N.METROS, N.TOP_METROS = was
+
+
+def test_a_queue_file_from_before_the_metros_is_rebuilt_at_once():
+    osm_extract()
+    fsq_extract([])
+    path = TMP / "old-queue.json"
+    q = N.build_queue(out=path, log=lambda *_: None)
+    small = next(c for c in q["queue"] if c["key"] == "census:0600001")
+    assert small["at"] == [32.71, -117.19]                                # where its venues are
+    for c in q["queue"]:
+        c.pop("at", None)
+    path.write_text(json.dumps(q))
+    assert not any("at" in c for c in N.load_queue(path, build=False)["queue"])
+    assert any("at" in c for c in N.load_queue(path, log=lambda *_: None)["queue"])
+    assert any("at" in c for c in json.loads(path.read_text())["queue"])
+
+
+def test_a_block_with_few_venues_joins_only_inside_a_top_metro():
+    osm_extract()                       # the lonely diner: one venue at 34.501, -115.501, in no Census place
+    fsq_extract([])
+    was = N.METROS
+    try:
+        for box, n in (((34, -116, 35, -115), 2), ((40, -90, 41, -89), 1)):
+            N.METROS = _metros(("M", box))
+            q = N.build_queue(out=TMP / "blocks.json", log=lambda *_: None)
+            assert sum(c["kind"] == "block" for c in q["queue"]) == q["blocks"] == n, (box, q["queue"])
+    finally:
+        N.METROS = was
+
+
+def test_an_unread_area_comes_before_one_already_read():
+    con = fresh_db()
+    old = (datetime.now(timezone.utc) - timedelta(days=N.RETRY_D + 1)).isoformat()
+    for k, screened in (("census:r1", 97), ("census:r2", 40), ("census:r3", 97)):
+        con.execute("INSERT INTO onboarded_area (area_key, name, status, sites, screened, last_run_at) VALUES (?,?,?,?,?,?)",
+                    (k, k, "partial", 100, screened, old))
+    con.execute("INSERT INTO meta VALUES ('reopen:census:r3', ?)", (store.now_iso(),))
+    con.commit()
+    q = {"queue": [{"key": f"census:{k}", "venues_est": 9} for k in ("r1", "r2", "r3", "new", "small")]}
+    q["queue"][-1]["venues_est"] = 1
+    # r1 is read but for its leftovers: last. r2 was cut short and r3 was reopened: both keep their place
+    assert [c["key"][7:] for c in N.to_read(con, q, set(), 0)] == ["r2", "r3", "new", "small", "r1"]
+    assert [c["key"][7:] for c in N.to_read(con, q, {"census:r2"}, 5)] == ["r3", "new", "r1"]
+    # in a priority city's metro it keeps its place: only its own run maps and first reads its new venues
+    q["queue"][0]["lead"] = True
+    assert [c["key"][7:] for c in N.to_read(con, q, set(), 0)] == ["r1", "r2", "r3", "new", "small"]
+
+
+def test_the_committed_metros_hold_their_cities():
+    ms = N.metros(ROOT / "data" / "seed" / "metros.json")
+    pops = [m["pop2024"] for m in json.loads((ROOT / "data" / "seed" / "metros.json").read_text())["metros"]]
+    assert len(ms) >= N.TOP_METROS and pops == sorted(pops, reverse=True)
+    metro = lambda lat, lon: next((a.name for a in ms if a.contains(lat, lon)), None)
+    assert metro(32.2226, -110.9747) == metro(32.3909, -110.9665) == "Tucson, AZ"           # downtown; Oro Valley
+    assert metro(37.7793, -122.4193).startswith("San Francisco") and metro(40.7357, -74.1724).startswith("New York")
+    assert metro(39.0, -117.0) is None
 
 
 def test_a_nearly_screened_area_counts_and_rests_then_is_taken_again():
@@ -494,7 +591,8 @@ def test_jobs_lift_the_open_file_limit():
 def test_maintenance_once_the_first_pass_is_done_within_a_daily_budget():
     con = fresh_db()
     q = {"built_at": store.now_iso(), "venues_est": 0, "sites_est": 0, "areas": 2, "queue": [
-        {"spec": "census:0800010", "key": "census:0800010", "name": "M1", "venues_est": 10, "sites_est": 5},
+        {"spec": "census:0800010", "key": "census:0800010", "name": "M1", "venues_est": 10, "sites_est": 5,
+         "at": [0, 0]},
         {"spec": "census:0800020", "key": "census:0800020", "name": "M2", "venues_est": 10, "sites_est": 5}]}
     Path(os.environ["ATLAS_NATIONAL_QUEUE"]).write_text(json.dumps(q))
     old = "2026-12-01T00:00:00+00:00"

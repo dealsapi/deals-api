@@ -17,14 +17,14 @@ model, nothing written. First match wins:
   staple             an always-on single item (rank.everyday_of: no days, hours or end date; basis
                      everyday_value; an everyday combo stays a deal) whose own words pass none of the always-on test of
                      docs/eval/QUESTIONS_v2.md: no saving, none of deal / value / special price / everyday or daily
-                     special / bundle, and not several items or a quantity under a "specials" word
+                     special / bundle, and not several items or a quantity under a "specials" word; or a row of
+                     several items, each priced at $5 or more, whose summary itself says it is the everyday price
   (A third kind, set_meal, for set menus at their usual price, was removed on 2026-12-08, tag parked/menu-set-meals:
   blind reads A 13/16 and B 5/11 right; a set menu stays a deal.)
 
 ATLAS_MENU_SPLIT=0 serves every row among `deals` as before (the split is a read-time view: nothing is stored)."""
 from __future__ import annotations
 
-import os
 from ..switches import switch as _switch
 import re
 
@@ -32,7 +32,8 @@ from . import rank as _rank
 
 CHEAP_MAX = 5.0             # (owner, 2026-12-07) a single item under $5 stays a deal: "super cheap stuff would work"
 LABELS = {"menu_price": "menu price: what it costs here, not a deal",
-          "staple": "menu price: an everyday price, no saving stated (not a deal)"}
+          "staple": "menu price: an everyday price, no saving stated (not a deal)",
+          "menu_item": "regular menu price, not a deal"}
 SAVING_BASIS = {"below_regular", "percent_off", "amount_off", "free_with_purchase", "signup_reward"}
 KINDS = ("menu_price", "staple")
 
@@ -64,6 +65,8 @@ _CONDITION = re.compile(r"\bwith (?:a |an |any |the |your )?(?:[$£€]\s?\d+\+?
 # test's (b); a specials / happy-hour / events page makes a set meal an offer, and a combo listed there passes (c)
 _DEAL_PAGE = re.compile(r"deal|value|promo|offer|coupon|discount|saving", re.I)
 _SPECIAL_PAGE = re.compile(r"special|happy|event|happening|weekly|promo|deal|offer|feature", re.I)
+# the row's own summary: "on the everyday menu", "a standing lunch-menu price", "its menu price"
+_SAYS_EVERYDAY = re.compile(r"\b(?:every ?day|standing|standard)(?: [\w-]+){0,2} (?:menu|prices?)\b|\b(?:its|the) menu price\b", re.I)
 _MEAL_WORDS = re.compile(r"\bmeal\b|\bcombo\b|\bplatter\b|\bwith\b[^.;]*(?:\band\b|&)|\+|\b\d+\s?(?:pc|pcs|pieces?)\b", re.I)
 
 
@@ -192,7 +195,11 @@ def kind(d: dict) -> str | None:
         # (blind read A, 2026-12-07) a single item only: 11 of 13 plain single items were menu prices by both readers,
         # an everyday combo 8 of 23 (its page lists it under "deals" / "specials" headings the row's words do not
         # carry), so a combo stays a deal
-        if not _single(d):
+        # (2026-12-22) ... unless the row itself says it is the everyday price: its items are then menu neighbours
+        if not _single(d) and (_rank._basis(d) & {"bundle_price", "combo", "standing_value_menu"}
+                               or min([_num(i.get("price")) or 0 for i in _rank._jlist(d.get("items"))
+                                       if isinstance(i, dict)] or [0]) < CHEAP_MAX      # (a combo's parts carry no price)
+                               or not _SAYS_EVERYDAY.search(str(d.get("summary") or ""))):
             return None
         return None if _passes_always_on(d) else "staple"
     return None

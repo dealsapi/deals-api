@@ -39,7 +39,6 @@ import hashlib
 import json
 import math
 import os
-import subprocess
 import sys
 import time
 import urllib.error
@@ -49,6 +48,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .. import keychain
 from ..switches import switch as _switch
 
 SEED = Path(__file__).resolve().parents[2] / "data" / "seed" / "event_rules.json"
@@ -311,13 +311,12 @@ class ScoresAdapter:
 
 
 def keychain_key() -> str | None:
-    """The provider key from the login Keychain (never printed or logged); None when there is none."""
+    """The provider key from the login Keychain (never printed or logged); None when there is none. A locked Keychain
+    raises (keychain.Locked): the step fails and is seen, it is not skipped as "no key"."""
     try:
-        r = subprocess.run(["security", "find-generic-password", "-a", KEYCHAIN[0], "-s", KEYCHAIN[1], "-w"],
-                           capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
+        return keychain.read(KEYCHAIN[1], KEYCHAIN[0])
+    except (OSError, keychain.Missing):
         return None
-    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
 
 class BallDontLie(ScoresAdapter):

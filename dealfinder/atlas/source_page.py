@@ -33,7 +33,6 @@ Reads only, except restore(apply=True / undo) which writes and commits."""
 from __future__ import annotations
 
 import json
-import os
 from ..switches import switch as _switch
 import zlib
 from datetime import datetime, timedelta, timezone

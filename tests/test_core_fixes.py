@@ -146,25 +146,6 @@ def test_r9_place_in_a_covered_metro_is_rescoped_to_that_metro():
     assert hit is not None and G.metro_of(hit[0], hit[1]) == "houston" and "Houston" in hit[2], hit
     assert G._landmark("Wrigley Field") == (41.9484, -87.6553, "Wrigley Field, Chicago")
     assert G._landmark("chinatown") is None  # in several covered metros: needs the city
-    assert G.metro_named("Wrigleyville") == "chicago" and G.metro_named("Austin, TX") is None
-
-
-def test_r9_unsupported_say_inside_a_covered_metro_names_its_areas():
-    from dealfinder import public as V
-    e = V.BadInput("unsupported near: not a supported area", place_text="Andersonville, Chicago")
-    say = V.unsupported_answer(e)["say"]
-    assert "Within Chicago we cover" in say and "nothing for" not in say, say
-    e2 = V.BadInput("unsupported near: not a supported area", place_text="Boise, ID")
-    assert "nothing for Boise, ID yet" in V.unsupported_answer(e2)["say"]
-
-
-def test_r11_unsupported_area_list_has_no_aliases():
-    from dealfinder.geo import supported_areas, LANDMARKS
-    from dealfinder.web import HOODS
-    a = supported_areas()
-    assert len(a) == len(set(a))
-    pts = [tuple(LANDMARKS[x][:2]) if x in LANDMARKS else tuple(LANDMARKS[HOODS[x][1]][:2]) for x in a]
-    assert len(pts) == len(set(pts)), [x for x in a]
 
 
 # ------------------------------------------------------------------------------- text sanitizer (safety.screen)
@@ -286,7 +267,7 @@ def test_mcp_deals_near_me_errors_are_plain_and_results_compact():
     from dealfinder import mcp_server as M, public as PUB
     run = lambda **kw: asyncio.run(M.deals_near_me(**kw))  # noqa: E731
     for kw, msg in [(dict(lat=91, lon=0), "lat must be between -90 and 90"), (dict(lat="abc", lon=1), "lat must be a number"),
-                    (dict(), "pass lat and lon, or place (a neighbourhood, address or city)"),
+                    (dict(), "pass lat and lon, or place (a neighbourhood, city or ZIP)"),
                     (dict(q="deals near me"), "'near me' needs the device's coordinates: send lat and lon, or name a place"),
                     (dict(lat=1, lon=1, limit=99), "limit must be between 1 and 25 (25 is the most one call returns; "
                                                    "follow `next` for more)"),
@@ -303,14 +284,23 @@ def test_mcp_deals_near_me_errors_are_plain_and_results_compact():
     finally:
         PUB.deals_near = real
     assert r.is_error and "not available right now" in r.content[0].text and "secret" not in r.content[0].text
+    # (2026-12-22) the ranker's own numbers stay out unless fields=full; a reason in words stays
+    row = lambda: {"id": "a", "title": "$5 tacos", "score": 0.4, "rank_tier": 2, "why": {"value": 0.9, "below": "deals on now"}}  # noqa: E731
+    PUB.deals_near = lambda **kw: {"deals": [row(), {**row(), "why": {"value": 0.9}}], "farther": row()}
+    try:
+        lean, full = (json.loads(run(lat=1, lon=1, **kw).content[0].text) for kw in ({}, {"fields": "full"}))
+    finally:
+        PUB.deals_near = real
+    one = {"id": "a", "title": "$5 tacos", "why": {"below": "deals on now"}}
+    assert lean == {"deals": [one, {"id": "a", "title": "$5 tacos"}], "farther": one} and full["deals"][0] == row(), (lean, full)
     assert "Error executing tool" not in r.content[0].text
     assert len(M.INSTRUCTIONS.encode()) < 1500 and len((M.deals_near_me.__doc__ or "").encode()) < 1000
 
 
 def test_personal_use_tools_skill_and_plugin():
     """Personal-use PR (audit 2026-11-17): a private server lists deals_near_me and log_outcome only; the tool texts
-    and the skill never send an agent to check_order; the plugin points at a configurable URL defaulting to the local
-    server and has a marketplace manifest so it installs locally."""
+    never send an agent to check_order. The public plugin works for a stranger at once: the hosted server under a
+    registered channel tag, no settings, no token."""
     import asyncio
     from dealfinder import mcp_server as M
     from dealfinder.atlas import store as AS
@@ -320,8 +310,7 @@ def test_personal_use_tools_skill_and_plugin():
     dated = {"send_feedback"} if T.started("FEEDBACK_EFFECTIVE") else set()      # policy.py date
     assert names == {"deals_near", "locate", "log_outcome", "describe_ontology", "get_object"} | dated, names
     assert {"deals_near_me", "query_deals"} <= {t.name for t in M.mcp._tool_manager.list_tools()}
-    skill = (ROOT / "plugin/dealfinder/skills/before-you-order/SKILL.md").read_text()
-    for t in (M.INSTRUCTIONS, M.deals_near_me.__doc__, skill):
+    for t in (M.INSTRUCTIONS, M.deals_near_me.__doc__):
         assert "check_order" not in t and "log_outcome" in t + M.INSTRUCTIONS and "menu_price" in t
     assert "opt-in" in M.deals_near_me.__doc__        # (deals_near takes no client id: plan PR 13)
     # (2026-12-15, Claude directory review criteria) the tool texts and the server instructions describe; they give no
@@ -330,16 +319,21 @@ def test_personal_use_tools_skill_and_plugin():
     for t in [M.INSTRUCTIONS, *(x.description for x in T.REGISTRY)]:
         assert "ask them" not in t and "Never guess" not in t and "never guess" not in t, t[:120]
     assert "no default location" in M.INSTRUCTIONS
-    assert "no default location" in M.deals_near_me.__doc__ and "never guesses" in skill and "ask them" in skill
-    # (plan PR 18) the skill teaches the location-first contract: deals_near with near, the filter, locate
-    assert "`deals_near`" in skill and "`near`" in skill and "`filter`" in skill and "`locate`" in skill
-    assert "IP" in skill and "radius_note" in skill
-    mcp_json = json.loads((ROOT / "plugin/dealfinder/.mcp.json").read_text())["mcpServers"]["atlas-deals"]
-    manifest = json.loads((ROOT / "plugin/dealfinder/.claude-plugin/plugin.json").read_text())
-    assert "REPLACE" not in mcp_json["url"] and mcp_json["url"] == "${user_config.atlas_url}"
-    assert manifest["userConfig"]["atlas_url"]["default"] == "http://localhost:8791/mcp"
-    market = json.loads((ROOT / "plugin/.claude-plugin/marketplace.json").read_text())
-    assert [p["source"] for p in market["plugins"]] == ["./dealfinder"]
+    assert "no default location" in M.deals_near_me.__doc__
+    # the skill names only tools and arguments the public server has
+    from dealfinder import growth
+    plugin = ROOT / "plugin/deals-api"
+    skill = (plugin / "skills/find-food-deals/SKILL.md").read_text()
+    args = next(t for t in T.REGISTRY if t.name == "deals_near").params
+    assert "`deals_near`" in skill and all(f"`{a}`" in skill and a in args for a in ("near", "q", "at", "radius_mi"))
+    assert "log_outcome" not in skill and "Atlas" not in skill and "localhost" not in skill
+    server = json.loads((plugin / ".mcp.json").read_text())["mcpServers"]["deals-api"]
+    base, _, tag = server["url"].rpartition("/")
+    assert base == "https://api.dealsapi.dev/mcp" and tag in growth.channel_tags() and "headers" not in server
+    manifest = json.loads((plugin / ".claude-plugin/plugin.json").read_text())
+    market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())
+    assert "userConfig" not in manifest
+    assert [(p["name"], p["source"]) for p in market["plugins"]] == [(manifest["name"], "./plugin/deals-api")]
     # the "did this help" log: validated, written to the Atlas store, summed by `jobs outcomes`
     assert M.log_outcome(used="yes", deal_id="abc123", saved="4.50", note="happy hour was on") ["ok"]
     assert M.log_outcome(used=False, note="it had ended")["ok"]
@@ -750,7 +744,7 @@ def test_robots_fetch_status_rules():
     """robots.txt answers: 4xx (no file) allows, as RFC 9309 2.3.1.3 says, but 429 is a rate limit and refuses like a
     5xx or a timeout; a 200 is parsed whatever its content type (a real file served as text/html is obeyed, an HTML
     soft-404 has no records and allows); a file over MAX_ROBOTS_BYTES refuses the host (review of #32: fail closed);
-    five redirects are followed, a sixth refuses."""
+    MAX_REDIRECTS redirects are followed, one more refuses."""
     import asyncio
     import time as _t
     from dealfinder import livefetch as lf
@@ -772,8 +766,8 @@ def test_robots_fetch_status_rules():
             return lf.httpx.Response(200, text="<html><body><h1>Page not found</h1></body></html>",
                                      headers={"content-type": "text/html"})
         if h.startswith("hop"):
-            n = int(h[3])
-            return lf.httpx.Response(301, headers={"location": f"https://hop{n + 1}.test/robots.txt"}) if n < 9 else \
+            n = int(h[3:].split(".")[0])
+            return lf.httpx.Response(301, headers={"location": f"https://hop{n + 1}.test/robots.txt"}) if n < 99 else \
                 lf.httpx.Response(200, text=rules)
         if h == "huge.test":
             return lf.httpx.Response(200, text="User-agent: *\n" + ("#" * 999 + "\n") * 600 + "Disallow: /private\n")
@@ -797,8 +791,8 @@ def test_robots_fetch_status_rules():
         assert asyncio.run(go("https://soft404.test/private")) == (True, None)
         ok, why = asyncio.run(go("https://huge.test/menu"))  # the rule sits past 512 KiB: the whole host refused
         assert not ok and "cap" in why, why
-        assert asyncio.run(go("https://hop4.test/private"))[0] is False and asyncio.run(go("https://hop4.test/m"))[0]
-        ok, why = asyncio.run(go("https://hop3.test/m"))  # 6 redirects
+        assert asyncio.run(go(f"https://hop{99 - lf.MAX_REDIRECTS}.test/private"))[0] is False and asyncio.run(go(f"https://hop{99 - lf.MAX_REDIRECTS}.test/m"))[0]
+        ok, why = asyncio.run(go(f"https://hop{98 - lf.MAX_REDIRECTS}.test/m"))  # one redirect too many
         assert not ok and "too many redirects" in why, why
     finally:
         lf.CACHE.robots.clear()
@@ -833,6 +827,44 @@ def test_fetch_same_host_redirect_obeys_robots():
         lf.CACHE.robots.clear()
 
 
+def test_a_compressed_body_is_unpacked_or_named_unreadable():
+    """(2026-12-22) Senor Bean's page, with its happy hour, came gzipped and without Content-Encoding: stored as "not a
+    venue". Popeyes sends br, which we do not ask for and cannot unpack: an error, never a page's words."""
+    import asyncio
+    import gzip
+    import time as _t
+    from dealfinder import livefetch as lf
+    from dealfinder.atlas import layers, verify
+    html = "<title>Senor Bean</title><p>Happy Hour Mon-Fri 4-8pm at our caf\u00e9</p>" + "<p>tacos and drinks</p>" * 20
+    zipped = gzip.compress(html.encode())
+    dense = html.replace("Happy", "\u6b22\u8fce" * 900 + " Happy").encode("gbk", "ignore")     # (its charset not named)
+
+    def handler(req):
+        p = req.url.path
+        if p == "/robots.txt":
+            return lf.httpx.Response(404)
+        body, enc = {"/bare": (zipped, None), "/twice": (gzip.compress(zipped), "gzip"), "/plain": (html.encode(), None),
+                     "/latin": (html.encode("latin-1"), None), "/cut": (zipped[:-12], None),
+                     "/bomb": (gzip.compress(b"a" * 20_000_000), None), "/gbk": (dense, None),
+                     "/br": (bytes(range(256)) * 9, "br"), "/brlatin": (bytes(range(256)) * 9, "br")}[p]
+        return lf.httpx.Response(200, content=body, headers={"content-type": "text/html" + (
+            "; charset=iso-8859-1" if p == "/brlatin" else ""), **(
+            {"content-encoding": enc} if enc else {})})
+
+    async def go(path):
+        async with lf.httpx.AsyncClient(transport=lf.httpx.MockTransport(handler)) as c:
+            return await verify._get(c, lf, f"https://z{path[1:]}.test{path}", _t.monotonic() + 5, cache=False)
+
+    for path in ("/bare", "/twice", "/plain", "/latin", "/cut", "/gbk"):
+        p = asyncio.run(go(path))
+        assert "Happy Hour Mon-Fri 4-8pm" in p.text and not p.error, (path, p.error, p.text[:60])
+    assert len(asyncio.run(go("/bomb")).text) <= lf.MAX_BYTES
+    for path in ("/brlatin", "/br"):
+        p = asyncio.run(go(path))
+        assert p.error == "unreadable body (br)" and not p.text, (path, p.error, p.text[:40])
+    assert layers.page_verdict(p, "https://zbr.test/br", {"name": "Popeyes"}) == "fail:empty"
+
+
 def test_requests_to_one_shared_network_are_capped():
     """(2026-11-19) Squarespace answered 429 to an audit's 24 robots.txt reads at once, and the sweep keeps up to
     SWEEP_CONCURRENCY sites in flight (one per host, nothing per shared network). net_slot caps requests in flight per
@@ -846,6 +878,7 @@ def test_requests_to_one_shared_network_are_capped():
     async def key(host):
         return "198.185.159.0/24" if host.endswith(".squarespace.example") else None
     lf._net_key = key
+    pace, lf.NET_PACE_S = lf.NET_PACE_S, 0.0                        # the cap on requests in flight, not their spacing
     try:
         real = lf.client()
         peak, cur = [0], [0]
@@ -911,6 +944,7 @@ def test_requests_to_one_shared_network_are_capped():
             lf._robots_ok = old_ok
     finally:
         lf._net_key = old
+        lf.NET_PACE_S = pace
 
 
 def test_production_fetcher_is_the_checked_one():
@@ -1043,8 +1077,8 @@ def test_review35_robots_rests_and_pacing_through_the_production_fetcher():
             if h == "huge.test":
                 return lf.httpx.Response(200, text="User-agent: *\n" + ("#" * 999 + "\n") * 600 + "Disallow: /private\n")
             if h.startswith("hop"):
-                n = int(h[3])
-                return lf.httpx.Response(301, headers={"location": f"https://hop{n + 1}.test/robots.txt"}) if n < 9 else \
+                n = int(h[3:].split(".")[0])
+                return lf.httpx.Response(301, headers={"location": f"https://hop{n + 1}.test/robots.txt"}) if n < 99 else \
                     lf.httpx.Response(200, text=rules)
             if h == "rate.test":
                 return lf.httpx.Response(429, headers={"retry-after": "7200"})
@@ -1079,11 +1113,11 @@ def test_review35_robots_rests_and_pacing_through_the_production_fetcher():
     try:
         p = get("https://huge.test/menu")[0]
         assert "robots" in p.error and "cap" in p.error and pages() == [], (p.error, asked)
-        assert get("https://hop4.test/private")[0].error.startswith("disallowed") and get("https://hop4.test/m")[0].text
-        p = get("https://hop3.test/m")[0]
-        assert "too many redirects" in p.error and pages() == ["https://hop4.test/m"], (p.error, pages())
+        assert get(f"https://hop{99 - lf.MAX_REDIRECTS}.test/private")[0].error.startswith("disallowed") and get(f"https://hop{99 - lf.MAX_REDIRECTS}.test/m")[0].text
+        p = get(f"https://hop{98 - lf.MAX_REDIRECTS}.test/m")[0]
+        assert "too many redirects" in p.error and pages() == [f"https://hop{99 - lf.MAX_REDIRECTS}.test/m"], (p.error, pages())
         n = len(asked)
-        assert "too many redirects" in get("https://hop3.test/other")[0].error and len(asked) == n, "cached refusal"
+        assert "too many redirects" in get(f"https://hop{98 - lf.MAX_REDIRECTS}.test/other")[0].error and len(asked) == n, "cached refusal"
         p = get("https://rate.test/menu")[0]
         assert "429" in p.error and "https://rate.test/menu" not in pages()
         assert lf._REST["rate.test"][0] - _t.time() > 7000, lf._REST       # Retry-After 2 h, longer than REST_S
@@ -1131,7 +1165,7 @@ def test_local_screen_a_rate_limiting_platform_rests_as_a_network():
         lf._NET_OF["wix.test"] = (_t.time(), other)
         assert lf.net_resting(key) and not lf.net_resting(other)
         assert lf.STATS["refused"].get(f"{key} 429", 0) >= 3 and lf.STATS["net_rest"].get(key) == 1
-        assert screen.reason_of({"code": "x", "error": lf.NET_BUSY_WHY}, 0) is None
+        assert lf.said(0, lf.NET_BUSY_WHY) is None and screen.reason_of({"code": "f", "error": lf.NET_BUSY_WHY}, 0) is None
     finally:
         lf._NET_REST.clear()
         lf._NET_429.clear()

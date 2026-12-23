@@ -24,7 +24,7 @@ States (exactly one per venue, first that applies):
   checked_none              the site was read and showed no offer: page_watch outcome screened_none, error
                             `no_offers`; `checked` is that read's date
   unreadable                a read was tried and the site could not be read: screened_none with error refused,
-                            robots, failed, unreadable (the offer page is an image or scan), script_only, dead,
+                            robots, failed, unreadable (the offer page is an image or scan), script_only, unreached, dead,
                             parked, closed (the site says the venue closed) or not_own_site (the website on file is
                             another business's), or a watched page whose last read was refused / failed (review of
                             #99: not a fetch our own pacing put off, "paced: ..." / "robots.txt not read: ...": no read
@@ -56,10 +56,11 @@ INDEX_TTL_S = 300.0
 OFFER_OUTCOMES = ("new", "changed", "unchanged_304", "unchanged_hash", "thin", "rebaselined", "linked")
 # (review of #99) a `failed` watch row whose error is our own pacing, not the site: no read was made
 OWN_DEFERRALS = ("paced:", "robots.txt not read")
-UNREAD_ERRORS = ("refused", "robots", "failed", "unreadable", "script_only", "dead", "parked", "closed", "not_own_site")
+UNREAD_ERRORS = ("refused", "robots", "failed", "unreadable", "script_only", "unreached", "dead", "parked", "closed",
+                 "not_own_site")
 WHY_TEXT = {"refused": "the site refused our reader", "robots": "the site's robots.txt asks readers to stay out",
             "failed": "its page could not be fetched", "unreadable": "its offer page is an image or a scan",
-            "script_only": "the site shows nothing without scripts", "dead": "the website is down",
+            "script_only": "the site shows nothing without scripts", "unreached": "the website did not answer", "dead": "the website is down",
             "parked": "the web address is parked", "closed": "the site says the venue has closed",
             "not_own_site": "the website on file is not the venue's own", "held": "offers found, held until confirmed"}
 NEVER_SCREENED = "2000-01-01T00:00:00+00:00"   # site_finder.NEVER_SCREENED: an enrolled site's checked_at, no read made
@@ -156,7 +157,7 @@ def _resting_refusals(con, hosts: dict, now: float | None = None) -> None:
             until, at = float(s.get("until") or 0), float(s.get("at") or 0)
         except (ValueError, TypeError, AttributeError):
             continue
-        why = {"refusal": "refused", "robots": "robots"}.get(s.get("kind"))
+        why = {"refusal": "refused", "wall": "refused", "never": "refused", "robots": "robots"}.get(s.get("kind"))
         if not why or until <= now or not at:
             continue
         iso = datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")

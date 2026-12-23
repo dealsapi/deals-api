@@ -198,6 +198,18 @@ def test_endpoints_answer_in_public_mode():
         assert r.status_code == 200 and not r.json()["result"].get("isError"), r.text[:300]
         r = mcp_call(c, "describe_ontology", {})
         assert r.status_code == 200 and not r.json()["result"].get("isError"), r.text[:300]
+        # (Claude directory policy 2B, 5B) nothing here describes a tool this server does not offer; dishes come alone
+        spec = next(t for t in tl if t["name"] == "describe_ontology")
+        assert "graph_query" not in r.text and '"graph"' not in json.dumps(spec), spec
+        assert mcp_call(c, "describe_ontology", {"section": "graph"}).json()["result"].get("isError")
+        assert c.get("/v2/ontology?section=graph", headers=fresh_ip()).status_code == 400
+        d = json.loads(mcp_call(c, "describe_ontology", {"section": "dishes"}).json()["result"]["content"][0]["text"])
+        assert d["dishes"]["nodes"] and "object_types" not in d, list(d)
+        # no tool promises to place a street address; locate says when it could not place one
+        assert "address" not in json.dumps([t for t in tl if t["name"] in ("locate", "deals_near")]).lower()
+        got = json.loads(mcp_call(c, "locate", {"place": "350 5th Ave, New York, NY 10118"}).json()["result"]["content"][0]["text"])
+        assert "NOT near" in got["note"] and "note" not in json.loads(
+            mcp_call(c, "locate", {"place": "92104"}).json()["result"]["content"][0]["text"]), got
         # get_object is public for the product's object types (read-only); the logs and lineage internals are not
         r = mcp_call(c, "get_object", {"type": "Dish", "id": "burger"})
         assert r.status_code == 200 and not r.json()["result"].get("isError"), r.text[:300]
@@ -259,14 +271,14 @@ def test_market_bank_skips_our_own_checks():
 def test_free_text_geocode_refused():
     with client() as c:
         r = mcp_call(c, "deals_near_me", {"place": "742 Evergreen Terrace"})
-        assert r.json()["result"]["isError"] and "Supported areas" in r.text
+        assert r.json()["result"]["isError"] and "city and state" in r.text
         r = mcp_call(c, "deals_near_me", {"q": "tacos near 742 Evergreen Terrace"})
         assert r.json()["result"]["isError"]
         for url in ("/v2/deals?place=1600+Pennsylvania+Ave", "/v2/deals?q=pizza+near+Paris+France", "/v2/deals?q=pizza+near+me"):
             r = c.get(url, headers=fresh_ip())
             assert r.status_code == 400 and "lat" in r.json()["message"], (url, r.text[:200])
         r = c.get("/v2/deals?place=1600+Pennsylvania+Ave", headers=fresh_ip()).json()
-        assert "downtown-brooklyn" in r["supported_areas"]
+        assert "couldn't find" in r["say"] and "ZIP" in r["say"] and "supported_areas" not in r, r
     assert not _blocked, _blocked
 
 
@@ -334,7 +346,7 @@ def test_app_page_has_its_own_narrow_csp():
                                   "https://github.com/dealsapi/deals-api")) for u in srcs), srcs
     assert "Nothing is stored about you" not in page and "https://dealsapi.dev/privacy" in page
     assert all(u.startswith("/app/static/") for u in re.findall(r'<script[^>]*src="([^"]+)"', page))
-    for label in ("Use my location", "Happy hour", "Breakfast", "Late night", "Show me different ones", 'for="place"', 'for="q"',
+    for label in ("Use my location", "Happy hour", "Breakfast", "Late night", "Show more", 'for="place"', 'for="q"',
                   'aria-live="polite"', "OpenStreetMap contributors"):
         assert label in page, label
     assert "innerHTML" not in js.text and "eval(" not in js.text and "document.write" not in js.text
@@ -423,6 +435,20 @@ def test_get_mcp_is_405_not_a_held_stream():
                    headers={"accept": "application/json, text/event-stream", "content-type": "application/json",
                             "mcp-protocol-version": "2025-06-18", **fresh_ip()})
         assert r.status_code == 200 and '"deals_near"' in r.text and "check_order" not in r.text, r.status_code
+
+
+def test_a_browser_on_the_mcp_url_is_sent_to_the_quickstart():
+    """(2026-12-22) a reader who opens the MCP address in a browser got a bare 405. MCP clients see no change."""
+    page = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    with client() as c:
+        for path in ("/mcp", "/mcp/", "/mcp/devto"):
+            r = c.get(path, headers={"accept": page, **fresh_ip()}, follow_redirects=False)
+            assert r.status_code == 303 and r.headers["location"] == "https://dealsapi.dev/quickstart", (path, r.status_code)
+            for accept in ("text/event-stream", "application/json, text/event-stream", "text/event-stream, text/html", "*/*"):
+                r = c.get(path, headers={"accept": accept, **fresh_ip()}, follow_redirects=False)
+                assert r.status_code == 405 and r.json() == {"error": "method_not_allowed"}, (path, accept)
+        r = c.put("/mcp", headers={"accept": page, **fresh_ip()}, follow_redirects=False)
+        assert r.status_code == 405
 
 
 def test_mcp_dns_rebinding_and_cors():
@@ -518,7 +544,6 @@ def test_axos_entry_removed():
     word = "ax" + "os"
     assert not any(word in k or word in v[2].lower() for k, v in geo.LANDMARKS.items())
     assert geo._landmark("280 Park Ave, New York")[2] == "280 Park Ave, Midtown East"
-    assert "280 park ave" in geo.supported_areas()
     hits = []
     tracked = TRACKED
     for d in ("dealfinder", "docs", "tests", "research", "plugin", "ops"):
@@ -571,6 +596,19 @@ def test_trust_proxy_default_and_global_bucket():
     c = TestClient(serve.Harden(INNER, rate_per_min=3, trust_hops=0), raise_server_exceptions=False)
     codes = [c.get("/robots.txt", headers={"x-forwarded-for": f"198.51.100.{i}"}).status_code for i in range(6)]
     assert codes.count(429) >= 2, codes  # hops=0: rotating XFF does not create new buckets
+    # Claude's connector service sends many people's calls from one address: half the server-wide limit, still bounded;
+    # a neighbour of the published ranges, and a client writing such an address itself, get the ordinary limit
+    k = TestClient(serve.Harden(INNER, rate_per_min=3, trust_hops=1, global_per_min=40), raise_server_exceptions=False)
+    n = lambda ip, tries: sum(k.get("/robots.txt", headers={"x-forwarded-for": ip}).status_code == 200 for _ in range(tries))  # noqa: E731
+    assert (n("160.79.112.1", 5), n("160.79.104.9, 198.51.100.77", 5), n("160.79.104.9", 25)) == (3, 3, 20)
+    # two busy addresses there share that half, so an ordinary caller is still answered; two headers read as one list
+    k = TestClient(serve.Harden(INNER, rate_per_min=3, trust_hops=1, global_per_min=40), raise_server_exceptions=False)
+    assert (n("160.79.104.9", 15) + n("153.61.216.7", 15), n("198.51.100.77", 3)) == (20, 3)
+    two = {"type": "http", "client": ("127.0.0.1", 1), "headers": [(b"x-forwarded-for", b"160.79.104.9"),
+                                                                   (b"x-forwarded-for", b"198.51.100.77")]}
+    assert serve._peer_ip(two, 1) == "198.51.100.77"
+    origins = serve.transport_security().allowed_origins
+    assert "https://claude.ai" in origins and "https://claude.com" in origins and "*" not in origins
     g = TestClient(serve.Harden(INNER, rate_per_min=1000, trust_hops=1, global_per_min=5), raise_server_exceptions=False)
     codes = [g.get("/robots.txt", headers={"x-forwarded-for": f"203.0.113.{i}"}).status_code for i in range(9)]
     assert codes[:5] == [200] * 5 and codes[5:].count(503) == 4, codes
@@ -784,11 +822,16 @@ def test_round3_api_hygiene():
         assert len(json.dumps(tl)) < 8300 + (1000 if T.started("FEEDBACK_EFFECTIVE") else 0), len(json.dumps(tl))
         assert len(json.dumps(next(t for t in tl if t["name"] == "deals_near"))) < 5100
         # unknown REST params are named, not dropped silently
+        # (2026-12-22, dealfinder/who.py) group, group_size and family: read, carried to the next page, and checked
+        two = c.get(f"/v2/deals?lat={lat}&lon={lon}&group_size=6&family=true&limit=1", headers=fresh_ip()).json()
+        assert [two["understood"]["query"].get(k) for k in ("group", "group_size", "family")] == [True, 6, True]
+        assert "group_size=6&family=true" in two["next"], two["next"]
+        assert c.get(f"/v2/deals?lat={lat}&lon={lon}&family=x", headers=fresh_ip()).status_code == 400
         # REST and MCP agree: an unknown parameter is a 400 naming it and the valid ones, never silently dropped
         bad = c.get(f"/v2/deals?lat={lat}&lon={lon}&cuisine=sushi&max_price=5", headers=fresh_ip())
         body = bad.json()
         assert bad.status_code == 400 and body["error"] == "unknown_parameter" and body["unknown"] == ["cuisine", "max_price"], body
-        assert "unknown parameters: cuisine, max_price" in body["message"] and "lat, limit, lon, place, q" in body["message"]
+        assert "unknown parameters: cuisine, max_price" in body["message"] and "family, fields, format, group, group_size, lat, limit, lon, place, q" in body["message"]
         assert body["valid"] == sorted(body["valid"]) and {"lat", "lon", "q", "when", "wait", "fields"} <= set(body["valid"])
         assert c.get(f"/v2/deals?lat={lat}&lon={lon}&category=food", headers=fresh_ip()).status_code == 400
     assert inspect.signature(mcp_server.deals_near_me).parameters["wait"].default == mcp_server.DEFAULT_WAIT_S == 25, \

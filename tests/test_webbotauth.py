@@ -12,11 +12,17 @@ import asyncio
 import base64
 import json
 import os
+import re
 import stat
+import subprocess
 import sys
 import tempfile
+import types
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+_TMP = tempfile.mkdtemp(prefix="webbotauth_")          # never the machine's store or its shared rests
+os.environ.update({"DEALFINDER_ATLAS_DB": os.path.join(_TMP, "atlas.db"), "ATLAS_REST_FILE": os.path.join(_TMP, "rests.json")})
 
 from cryptography.hazmat.primitives import serialization  # noqa: E402
 
@@ -209,8 +215,7 @@ def test_keygen_outside_repo_only():
 
 def test_site_build():
     with tempfile.TemporaryDirectory() as d:
-        r = w.build_site(d, "https://bot.example.com", KEY, contact="ops@example.com", now=1_800_000_000,
-                         base_ua="dealfinder-live/0.2 (+x)")
+        r = w.build_site(d, "https://bot.example.com", KEY, contact="ops@example.com", now=1_800_000_000)
         body = open(os.path.join(d, ".well-known", "http-message-signatures-directory"), "rb").read()
         assert json.loads(body)["keys"][0]["kid"] == KEYID
         hdr = open(os.path.join(d, "_headers")).read()
@@ -219,7 +224,8 @@ def test_site_build():
         assert 'tag="http-message-signatures-directory"' in hdr and "Content-Digest: sha-256=:" in hdr
         page = open(os.path.join(d, "bot.html")).read()          # served at /bot (BOT_PAGE_PATH)
         assert "{{" not in page and "ops@example.com" in page and KEYID in page
-        assert "dealfinder-live/0.2 (+x; +https://bot.example.com/bot)" in page
+        from dealfinder.livefetch import UA
+        assert f"<pre>{UA}</pre>" in page and page.count("dealfinder-live/") == 1    # the code's own label, once
         assert "User-agent: dealfinder-live\nDisallow: /" in page
         assert "https://bot.example.com/.well-known/http-message-signatures-directory" in page
         home = open(os.path.join(d, "index.html")).read()
@@ -228,7 +234,7 @@ def test_site_build():
         assert not r["contact_missing"]
         env = os.environ.pop("ATLAS_CONTACT", None)
         try:   # no contact given: the role address on our domain, never a placeholder
-            r = w.build_site(d, "https://bot.example.com", KEY, contact=None, now=1_800_000_000, base_ua="ua/1 (+x)")
+            r = w.build_site(d, "https://bot.example.com", KEY, contact=None, now=1_800_000_000)
             assert not r["contact_missing"] and w.DEFAULT_CONTACT in open(os.path.join(d, "bot.html")).read()
         finally:
             if env is not None:
@@ -238,13 +244,82 @@ def test_site_build():
     assert "{{CONTACT}}" in tpl and "@" not in tpl
 
 
+def test_bot_page_says_what_the_crawler_does():
+    """(2026-12-22, an internal legal note (not published)) the refusal steps come from livefetch.LADDER_S, the copies'
+    limits are page_store's, and two claims that were untrue stay off the page."""
+    from dealfinder import livefetch as lf
+    from dealfinder.atlas import page_store
+    assert w.refusal_words((72 * 3600.0, 30 * 86400.0, None)) == \
+        "for 72 hours, then after another refusal for 30 days; after one more, for good (we do not ask again)"
+    monthly = (86400.0, 30 * 86400.0)
+    assert "for good" not in w.refusal_words(monthly) and "once every 30 days" in w.refusal_words(monthly)
+    assert "never" not in w.refusal_words(monthly, short=True)
+    with tempfile.TemporaryDirectory() as d:
+        w.build_site(d, "https://bot.example.com", KEY, contact="ops@example.com", now=1_800_000_000)
+        page = " ".join(open(os.path.join(d, "bot.html")).read().split())
+    assert w.refusal_words() in page and w.refusal_words(short=True) in page and lf.LADDER_S
+    assert page_store.KEEP == 3 and page_store.RETAIN_D == 30 and "newest three versions" in page and "after 30 days" in page
+    from dealfinder import policy
+    flat = lambda: " ".join(w.training_words().split())  # noqa: E731
+    assert 'href="#changes"' in page.split("<h2>What we keep</h2>")[1].split("<h2>")[0]
+    assert flat() in page.split('<h2 id="changes">Changes</h2>')[1] and "We do not use your pages to train" not in page and "without notice" not in page
+    assert "fixed end date" in page and "two weeks more" not in page
+    old = policy.TRAINING_TEXT_FROM
+    try:
+        policy.TRAINING_TEXT_FROM = "2027-02-03"
+        assert "From 2027-02-03 we may train" in flat() and "not training" not in flat()
+        policy.TRAINING_TEXT_FROM = ""
+        assert "We are not training on your pages now; if that changes, we will say so here first." in flat()
+        assert f"{policy.POLICY_EFFECTIVE}: This page used to say" in flat() and "we may" not in flat()
+        lab = str(Path(__file__).resolve().parents[1] / "lab" / "finetune")       # ... and the scripts do stop
+        for cmd in ([sys.executable, "common.py", "may-train", "common.py"], [sys.executable, "01_build_dataset.py"],
+                    [sys.executable, "05_build_run2.py"], [sys.executable, "06_train_long.py", "--trial"]):
+            p = subprocess.run(cmd, cwd=lab, capture_output=True, text=True, timeout=60, env={**os.environ, "FT_DATA": tempfile.gettempdir()})
+            assert p.returncode == 3 and "no training on page text" in p.stderr, (cmd, p.returncode, p.stderr[-300:])
+        assert "may-train" in open(os.path.join(lab, "03_train.sh")).read()
+    finally:
+        policy.TRAINING_TEXT_FROM = old
+    assert "does not fetch from delivery or ordering platforms" not in page
+
+
+def test_a_check_of_a_site_obeys_its_opt_out_and_rests():
+    import contextlib
+    import io
+    from dealfinder import livefetch as lf
+    asked = []
+    real, env = lf.client, {k: os.environ.get(k) for k in ("ATLAS_WEB_BOT_AUTH", "ATLAS_WBA_AGENT", "ATLAS_REST_FILE")}
+    lf.client = lambda **kw: lf.httpx.AsyncClient(transport=lf.httpx.MockTransport(
+        lambda r: asked.append(str(r.url)) or lf.httpx.Response(200 if r.url.path != "/robots.txt" else 404, text="ok " * 60)))
+    try:
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+            os.environ["ATLAS_REST_FILE"] = os.path.join(d, "rests.json")
+            lf.rest("https://waits.example/", 403, f"{lf.WALL_WHY} (unclear)", kind="wall")
+            run = lambda u: w.main(["check", "--agent", "https://bot.example.com", "--url", u])     # noqa: E731
+            assert run("https://waits.example/") == 1 and not asked, asked
+            assert run("https://open.example/") == 0 and "https://open.example/" in asked, (asked, out.getvalue())
+            asked.clear()
+            assert run(w.CHECK_URL) == 0 and asked == [w.CHECK_URL], asked
+    finally:
+        lf.client = real
+        lf._REST.pop("waits.example", None)
+        lf._LADDER.pop("waits.example", None)
+        for k, v in env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
 def test_switch_off_by_default_and_hook():
     from dealfinder import livefetch as lf
     env = {k: os.environ.pop(k) for k in ("ATLAS_WEB_BOT_AUTH", "ATLAS_WBA_AGENT", "ATLAS_WBA_KEY") if k in os.environ}
     try:
         assert not w.enabled() and w.request_hook() is None
         assert w.agent_url() == w.DEFAULT_AGENT == "https://dealsapi.dev"     # (2026-12-14) the live origin
-        assert w.user_agent(lf.UA) == lf.UA[:-1] + "; +https://dealsapi.dev/bot)"
+        assert lf.UA.startswith("dealfinder-live/") and lf.UA.endswith("; +https://dealsapi.dev/bot)"), lf.UA
+        assert w.user_agent("x/1 (y)") == "x/1 (y; +https://dealsapi.dev/bot)"
+        os.environ["ATLAS_WBA_AGENT"] = "off"                      # signing cannot be on; the label keeps its page
+        assert w.user_agent("x/1 (y)") == "x/1 (y; +https://dealsapi.dev/bot)"
+        os.environ["ATLAS_WBA_AGENT"] = "https://bot.example.com"  # the setting decides the address
+        assert w.user_agent("x/1 (y)") == "x/1 (y; +https://bot.example.com/bot)"
+        del os.environ["ATLAS_WBA_AGENT"]
         c = lf.client()
         assert not c.event_hooks["request"] and c.headers["User-Agent"] == lf.UA
         os.environ["ATLAS_WEB_BOT_AUTH"] = "1"
@@ -267,7 +342,7 @@ def test_switch_off_by_default_and_hook():
             os.environ["ATLAS_WBA_KEY"] = p
             os.environ["ATLAS_WBA_KEY"] = "~/" + os.path.relpath(p, os.path.expanduser("~"))   # a ~ path works
             c = lf.client()
-            assert c.headers["User-Agent"] == lf.UA[:-1] + "; +https://bot.example.com/bot)"
+            assert c.headers["User-Agent"] == lf.UA
             assert len(c.event_hooks["request"]) == 1
             req = c.build_request("GET", "https://Venue.Example:443/specials")
             asyncio.run(c.event_hooks["request"][-1](req))
@@ -337,7 +412,7 @@ def test_signer_matches_the_hook():
 
 
 def test_render_signs_every_browser_request_when_on():
-    """(2026-12-11) atlas/render.py: with the switch on the browser context carries the bot-page User-Agent and every
+    """(2026-12-11) atlas/render.py: the browser context carries our User-Agent; with the switch on every
     request the route lets through (the page and its sub-requests, each for its own host) is signed; off: unchanged."""
     from dealfinder import livefetch as lf
     from dealfinder.atlas import render
@@ -350,8 +425,12 @@ def test_render_signs_every_browser_request_when_on():
         def __init__(self, url, rtype="document"):
             self.request, self.sent = Req(url, rtype), None
 
-        def continue_(self, headers=None):
-            self.sent = ("continue", headers)
+        def fetch(self, url=None, headers=None, **kw):
+            self.sent = ("sent", headers)
+            return Resp()
+
+        def fulfill(self, **kw):
+            pass
 
         def abort(self):
             self.sent = ("abort", None)
@@ -391,6 +470,9 @@ def test_render_signs_every_browser_request_when_on():
         def route(self, pat, fn):
             self.fn = fn
 
+        def route_web_socket(self, pat, fn):
+            pass
+
         def new_page(self):
             return Page(self)
 
@@ -418,20 +500,191 @@ def test_render_signs_every_browser_request_when_on():
     try:
         out, ctx = one()
         assert out["html"] and ctx.ua == lf.UA
-        assert [x.sent for x in ctx.routes] == [("continue", None), ("continue", None), ("abort", None)]
+        assert [x.sent for x in ctx.routes] == [("sent", {"accept": "*/*"})] * 2 + [("abort", None)]
         with tempfile.TemporaryDirectory() as d:
             _signing_env(d)
             out, ctx = one()
-            assert out["html"] and ctx.ua == lf.UA[:-1] + "; +https://bot.example.com/bot)"
+            assert out["html"] and ctx.ua == lf.UA
             page, script, image = ctx.routes
             assert image.sent == ("abort", None)
             for r in (page, script):
                 kind, hdrs = r.sent
-                assert kind == "continue" and hdrs["accept"] == "*/*"
+                assert kind == "sent" and hdrs["accept"] == "*/*"
                 assert w.verify_request(r.request.url, hdrs, PUB), r.request.url
             assert not w.verify_request(page.request.url, script.sent[1], PUB)   # each signed for its own host
     finally:
         _clear_env(env)
+
+
+def test_worse_needs_a_clear_gap():
+    assert not w.worse(0, 0, 0.01) and not w.worse(5000, 0, 0.01)
+    assert not w.worse(5000, 60, 0.01)                # about the usual share
+    assert not w.worse(20, 4, 0.01)                   # too few to say
+    assert w.worse(51, 7, 0.01)                       # 12-15: 7 of 51 Cloudflare sites
+    assert w.worse(190, 8, 0.01)                      # ... 8 of all 190
+    assert w.worse(12000, 480, 0.01) and not w.worse(2000, 95, 0.04) and w.worse(2000, 140, 0.04)
+
+
+def test_guard_stops_signing_for_the_run():
+    """Once signed requests are refused clearly more often than usual, every process sharing the marker sends exactly
+    what an unsigned run sends. Sites that refused us before are not counted."""
+    from dealfinder import livefetch as lf
+    keys = ("ATLAS_WEB_BOT_AUTH", "ATLAS_WBA_AGENT", "ATLAS_WBA_KEY", "ATLAS_WBA_GUARD", "ATLAS_WBA_USUAL", "ATLAS_REST_FILE")
+    env = {k: os.environ.pop(k) for k in keys if k in os.environ}
+    seen = {}
+
+    def handler(request):
+        signed = "Signature" in request.headers
+        seen[request.url.host] = signed
+        assert request.headers["User-Agent"] == lf.UA
+        return lf.httpx.Response(403 if signed else 200, text="x")
+
+    def ask(hosts, path="/"):
+        async def go():
+            c = lf.client()
+            c._transport = lf.httpx.MockTransport(handler)
+            for h in hosts:
+                await c.get(f"https://{h}{path}")
+            await c.aclose()
+        asyncio.run(go())
+
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            _signing_env(d)
+            os.environ["ATLAS_REST_FILE"] = os.path.join(d, "rests.json")
+            hosts = [f"venue{i}.example" for i in range(40)]
+            ask(hosts)
+            assert all(seen.values()) and not w._ASKED                  # no guard: always signed, nothing counted
+            g = os.environ["ATLAS_WBA_GUARD"] = os.path.join(d, "off")
+            os.environ["ATLAS_WBA_USUAL"] = "0.04"
+            ask(hosts, "/robots.txt")
+            lf.ladder_step("old.example", 403, "HTTP 403")
+            ask(["old.example", "www.old.example"])
+            assert not w._ASKED and w.signing()                         # robots.txt and an old refusal: not counted
+            ask(hosts)
+            assert "SIGNING OFF" in open(g).read() and not w.signing()
+            assert seen[hosts[0]] and not seen[hosts[-1]]               # the run went on, unsigned
+    finally:
+        for k in keys:
+            os.environ.pop(k, None)
+        w._ASKED.clear()
+        lf._LADDER.pop("old.example", None)
+        lf._REST.pop("old.example", None)
+        _clear_env(env)
+
+
+def test_every_fetch_path_sends_the_full_label_and_signs():
+    """(2026-12-22) Each way the crawler asks a site (watch.fetch, which also reads linked files; the sweep; the site
+    check; the sitemap probe; page reads; the render's robots check), through the real livefetch.client(): the page,
+    each redirect hop and every robots.txt carry the label with the bot page, and with the switch on a valid signature
+    for the host asked. The rendered page's own requests: test_render_signs_every_browser_request_when_on."""
+    import time
+    from dealfinder import livefetch as lf
+    from dealfinder.atlas import discover, layers, render, rescreen, verify, watch
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        p, h = req.url.path, req.url.host
+        if p == "/robots.txt" and not h.startswith("www."):
+            return lf.httpx.Response(301, headers={"location": f"https://www.{h}/robots.txt"})
+        if p == "/robots.txt":
+            return lf.httpx.Response(200, text="User-agent: *\nDisallow: /private\n")
+        if p == "/go":
+            return lf.httpx.Response(302, headers={"location": f"https://www.{h}/menu"})
+        return lf.httpx.Response(200, html="<p>happy hour 4-6pm</p>")
+
+    def transport(**kw):
+        t = lf.httpx.MockTransport(handler)
+        t._pool = types.SimpleNamespace()
+        return t
+
+    async def by_factory(factory, url):
+        async with factory() as get:
+            await get(url, time.monotonic() + 5)
+
+    async def no_net(host):
+        return None
+
+    def rendered(host):
+        r = render.Renderer()
+        assert r.robots_ok(f"https://{host}/go")
+        r._ex.shutdown(wait=False)
+
+    paths = {"watch": lambda h: watch.fetch([{"url": f"https://{h}/go"}, {"url": f"https://{h}/menu.pdf"}]),
+             "sweep": lambda h: lf.run(by_factory(discover._fetch_factory, f"https://{h}/go")),
+             "check": lambda h: lf.run(by_factory(layers._factory, f"https://{h}/go")),
+             "sitemap": lambda h: rescreen.probe_sitemaps([(f"https://{h}/", f"https://{h}")], time.monotonic() + 5),
+             "pages": lambda h: verify._fetch_pages([f"https://{h}/go"]),
+             "render": rendered}
+    env = {k: os.environ.pop(k) for k in ("ATLAS_WEB_BOT_AUTH", "ATLAS_WBA_AGENT", "ATLAS_WBA_KEY") if k in os.environ}
+    real = lf.httpx.AsyncHTTPTransport, lf._net_key
+    lf.httpx.AsyncHTTPTransport, lf._net_key = transport, no_net
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            for signed in (False, True):
+                if signed:
+                    _signing_env(d)
+                for name, go in paths.items():
+                    seen.clear()
+                    go(f"{name}{int(signed)}.example")
+                    asked = {r.url.path for r in seen}
+                    assert "/robots.txt" in asked and len(seen) >= 2, (name, asked)
+                    assert name in ("render", "sitemap") or {"/go", "/menu"} <= asked, (name, asked)
+                    assert name != "watch" or "/menu.pdf" in asked, asked
+                    for r in seen:
+                        assert r.headers["User-Agent"] == lf.UA and w.BOT_PAGE_PATH in lf.UA, (name, str(r.url))
+                        assert ("Signature" in r.headers) is signed, (name, str(r.url))
+                        assert not signed or w.verify_request(str(r.url), dict(r.headers), PUB), (name, str(r.url))
+    finally:
+        lf.httpx.AsyncHTTPTransport, lf._net_key = real
+        _clear_env(env)
+
+
+def _sources():
+    for top in ("dealfinder", "ops"):
+        for root, _dirs, names in os.walk(os.path.join(w.REPO, top)):
+            for n in names:
+                if n.endswith(".py"):
+                    p = os.path.join(root, n)
+                    yield os.path.relpath(p, w.REPO), open(p, encoding="utf-8").read()
+
+
+def test_no_second_way_to_send_a_label():
+    """A crawler or data-client label is written only inside webbotauth.user_agent(...), and page requests leave only
+    through livefetch.client() and the render's browser: so none can go out without the bot page's address."""
+    from dealfinder.atlas import thirdparty
+    assert thirdparty.APP_UA.endswith(w.BOT_PAGE_PATH + ")")
+    labels, clients = [], []
+    for path, src in _sources():
+        for m in re.finditer(r"""["']dealfinder-(?:live|atlas)/\d""", src):
+            assert src[:m.start()].endswith("user_agent("), f"{path}: a label built outside webbotauth.user_agent"
+            labels.append(path)
+        clients += [path] * len(re.findall(r"(?:AsyncClient|new_context|httpx\.Client)\(", src))
+    assert sorted(labels) == ["dealfinder/atlas/thirdparty.py", "dealfinder/livefetch.py"], labels
+    assert sorted(clients) == ["dealfinder/atlas/render.py", "dealfinder/livefetch.py"], clients
+
+
+def test_nothing_we_send_or_publish_says_prototype():
+    """(2026-12-22, the owner) Every string in the code (labels, pages, llms.txt, API and MCP text, tool descriptions)
+    and every file published or sent as it is. Module notes and comments are internal; `Array.prototype` is JavaScript."""
+    import ast
+    rx = re.compile(r"(?<![.\w])prototype", re.I)
+    for path, src in _sources():
+        if not rx.search(src):
+            continue
+        tree = ast.parse(src)
+        note = tree.body[0].value if ast.get_docstring(tree) is not None else None
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Constant) and n is not note and isinstance(n.value, str):
+                assert not rx.search(n.value), f"{path}:{n.lineno}"
+    for top in ("docs/bot", "docs/outreach", "plugin", "site", "workers"):
+        for root, dirs, names in os.walk(os.path.join(w.REPO, top)):
+            dirs[:] = [x for x in dirs if x != "node_modules"]
+            for n in names:
+                if n.endswith((".html", ".md", ".json", ".jsonc", ".js", ".txt", ".css", ".svg")):
+                    p = os.path.join(root, n)
+                    assert not rx.search(open(p, encoding="utf-8").read()), p
 
 
 def test_published_directory_is_public_only():

@@ -42,12 +42,9 @@ them, held() reads no not_deal mark, as_deal / rank read no stored meal period; 
 from __future__ import annotations
 
 import json
-import os
 from ..switches import switch as _switch
 import re
 
-KINDS_CHANGE = ("meal_period", "channel")
-KINDS_HOLD = ("not_deal",)
 CLASSES = ("per_user", "private_event", "ticketed", "holiday_menu", "gift_card", "everyday_price", "no_price")
 ALL_DAY_BREAKFAST = {"breakfast", "coffee", "bakery", "cafe", "donut", "bagel"}   # registry kinds: breakfast all day
 HEADING_BACK = 160         # the page text this far before the offer's quote is read for its breakfast heading

@@ -26,7 +26,7 @@ import json
 import os
 
 from . import page_set, store, tiers
-from .wrong_site import _ident_row, _owner_rows, _put, _snapshots_by_site, _tier_row
+from .wrong_site import _ident_row, _owner_rows, _snapshots_by_site, _tier_row
 
 
 def class_ids(con) -> list[str]:

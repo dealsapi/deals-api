@@ -34,7 +34,9 @@ newer deal_change). Reasons, first match wins:
                      venue's own site: a closed place's site often still states its address (Ghost Burger; map_holds)
   map_renamed        (review of #83) the map has the venue's OSM id under another business's name (why 'renamed'; 30
                      of 32 renames on that reload were a different business at the same node). Clears when the old
-                     name is back on the map, or by an owner restore
+                     name is back on the map, by an owner restore, or (2026-12-22) while the deal's own page, read
+                     since the rename or shortly before it, opens with the new name and still states the deal
+                     (renamed_page)
   (not held)         (2026-11-29, Geofabrik A/B) venue_map_gone why 'remapped': the id is gone but the same business is
                      on the map under a new id within venues.REMAP_M (redrawn as its building, or the reverse). (review
                      of #85) Same folded name, same category, no different street address, one candidate, and a new id
@@ -67,6 +69,9 @@ newer deal_change). Reasons, first match wins:
                      own name). Marked at the write point or by `jobs hold-other-location --apply`; applies while
                      the row still cites the marked page. An owner restore after the mark wins.
                      ATLAS_HOLD_BRANCH=0: off
+  closed_day         (2026-12-22) every weekday the row states is one the venue's own site calls closed ("Tuesday:
+                     closed"), its hours not in doubt (closed_day_holds). Lifts when the hours or the row's days change,
+                     and by an owner restore for good
 
 Not held: `kept:rotating` (the upcoming-days widget rule said the absence is not evidence; the rule is gone since
 the rolling parser, #78, and old rows so marked are left as they are) and any other `kept:` mark this module does
@@ -107,7 +112,8 @@ ALL_UNVERIFIED = _MODE == "all"
 DAYS_UNLOCATED = re.compile(r"unlocated: days \[[^\]]*\]: not stated for this offer on the page(?! \(found near)|"
                             r"days_erased")
 REASONS = ("dead_page", "verdict_unapplied", "rewrite_unlocated", "open_miss", "notice", "map_gone", "map_renamed",
-           "no_stated_offer", "still_on_page", "terms_doubt", "not_a_deal", "other_location")
+           "no_stated_offer", "still_on_page", "terms_doubt", "not_a_deal", "other_location", "closed_day")
+OPENING_CHARS = 100          # (2026-12-22) a page's title and first heading, where a site says whose it is (renamed_page)
 STILL_ON_PAGE_HOW = "held:still_on_page"   # (review of #88) page_set.STILL_ON_PAGE_HOW: absent twice, quote still on page
 PAGESET_ABSENT_HOW = "pageset:absent"     # page_set.ABSENT_HOW: left out of ONE page-set read, held until the next
 NOTICE_HOW = "kept:notice"   # (review of #79) rolling.hold_notice: its page lists it under a notice ("postponed: ...")
@@ -297,6 +303,7 @@ def doubts_since(con, deal_ids: list[str], now: str | None = None) -> dict[str, 
     for did, (_cause, at) in other_location.holds(con, [d for d in ids if d not in out]).items():
         out[did] = other_location.REASON
         since[did] = at
+    out |= dict.fromkeys(closed_day_holds(con, [d for d in ids if d not in out]), "closed_day")   # (no start: a restore stays)
     mh = map_holds(con, ids)
     if out:
         # (review of #77) the owner's latest word wins: a restore made after the doubt began lifts the hold
@@ -325,7 +332,7 @@ def unpriced_holds(con, deal_ids: list[str]) -> dict[str, str]:
     price, discount or freebie in any quote line or structured item (still_on_page.row_offer_stated): a later read
     that gives the row a priced quote or item lifts it by itself. ATLAS_HOLD_UNPRICED=0: none. Reads only."""
     import json
-    from . import holds as _holds, still_on_page as sop
+    from . import holds as _holds, still_on_page as sop, store
     if not sop.hold_unpriced_on() or not deal_ids:
         return {}
     out: dict[str, str] = {}
@@ -333,7 +340,9 @@ def unpriced_holds(con, deal_ids: list[str]) -> dict[str, str]:
         chunk = deal_ids[i:i + 500]
         try:
             marks = _holds.many(con, sop.UNPRICED_KEY, chunk)        # (plan PR 21) the typed hold table
-        except Exception:  # noqa: BLE001 - a store without the hold table: no such hold
+        except Exception as e:  # noqa: BLE001 - a store without the hold table: no such hold
+            if not store.absent(e):
+                raise                   # (2026-12-22) unread holds are not "no holds": a held row could be served
             return {}
         for did, v in marks.items():
             r = con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone()
@@ -350,12 +359,115 @@ def unpriced_holds(con, deal_ids: list[str]) -> dict[str, str]:
     return out
 
 
+def hours_trusted(info: dict) -> bool:
+    """Stored hours (meta 'hours:<venue_id>' = `info`) read off the venue's own site, or the map's that its site
+    agrees with, and not in doubt. The map's alone often leave a day out (Wynkoop: no Saturday; its site says "open
+    daily"), so they never decide a deal's days."""
+    src = str(info.get("src") or ("site" if info else "osm"))
+    return (src == "site" or (src == "osm" and bool(info.get("agree")))) and not info.get("doubt")
+
+
+def said_closed(info: dict) -> set[int]:
+    """The weekdays the venue's own site calls closed, by stored hours that are trusted. `closed_own` (2026-12-22): the
+    list was made without the days its pages also give opening hours for; an older list may be another place's."""
+    return set(info.get("closed") or ()) if info.get("closed_own") and hours_trusted(info) else set()
+
+
+def closed_day_holds(con, deal_ids: list[str]) -> set[str]:
+    """(2026-12-22, docs/DECISIONS.md "Deals on a closed day") The rows whose every stated
+    weekday is one the venue's own site calls closed (said_closed). Not a dated event, nor a window from after midnight (the evening before). Reads only."""
+    import json
+    from . import rank
+    out: set[str] = set()
+    for i in range(0, len(deal_ids), 500):
+        chunk = deal_ids[i:i + 500]
+        for did, days, start, detail in con.execute(
+                "SELECT d.deal_id, d.days, d.start_time, h.detail FROM deals d JOIN venue_hours h USING (venue_id) WHERE "
+                f"d.deal_id IN ({','.join('?' * len(chunk))}) AND d.scope='venue' AND d.days IS NOT NULL AND "
+                "NOT (d.valid_to IS NOT NULL AND d.valid_from IS d.valid_to) AND h.detail LIKE '%\"closed\"%'", chunk):
+            stated, begins = set(json.loads(days)), rank._hm(start)
+            if stated and stated <= said_closed(json.loads(detail)) and \
+                    (begins is None or begins >= rank.SMALL_HOURS * 60):
+                out.add(did)
+    return out
+
+
+def _says(page: str, name: str) -> bool:
+    return bool(name) and f" {name} " in f" {page} "
+
+
+def renamed_page(con, did: str, old: str | None, new: str | None, since: str | None) -> str | None:
+    """(2026-12-22, docs/DECISIONS.md "A renamed venue") The url of a page that shows the deal is the business's now on
+    the map as `new` (a rename, or a new business whose own deal this is), or None. All of:
+      - a page of the venue's own site the deal cites, its newest text read after `since` (when we first saw the
+        rename) or at most tiers.STALE_DAYS before it, no later check that could not read it, and no word that the
+        place closed (layers.CLOSED). The map lags the sites: a page that already gave the new name says as much as
+        one read later
+      - that text still states the deal (still_on_page.still_on) and carries the new name whole
+      - the site calls itself that: the new name is in the opening of the page, or of the site's home page read as
+        recently. A name only further down is a tenant, a sister restaurant, a piece of news or an ingredient
+      - the new name has a word of its own (other_location.distinctive) and is not made of the names of places around
+        it alone (layers.place_words: "Nomad", "Hudson Yards")
+      - the old name is ruled out: neither whole on the page, nor one of its own words in either opening or within
+        still_on_page.LINE_MAX characters of the deal's quote (further off it may be a dish). An old name with no word
+        of its own cannot be ruled out. Two names that share every such word, and it is no place (Castell Rooftop
+        Lounge / Castell Terrace), may have the old one whole on the page, only not in an opening or near the quote
+      - the site's home page does not say the place closed
+    When in doubt the hold stays. Not caught: such a shared word, and "formerly" of the old name further down the page.
+    Reads only."""
+    from urllib.parse import urljoin
+    from . import layers, other_location as ol, page_store, still_on_page as sop, tiers
+    from .venues import _fold_name, _stem
+    was, name, began = _fold_name(old), _fold_name(new).removeprefix("the "), _utc(since)
+    at = con.execute("SELECT v.lat, v.lon FROM deals d JOIN venues v USING (venue_id) WHERE d.deal_id=?", (did,)).fetchone()
+    if not began or not at:
+        return None
+    places = layers._PLACE_GENERIC | layers.place_words(con, (at[0], at[1], at[0], at[1]))
+    words = set(name.split())
+    if all({w, _stem(w)} & places for w in words) or not ol.distinctive(name, ol.NOT_PLACE):
+        return None
+    old_own = {w for w in was.split() if ol.distinctive(w, ol.NOT_PLACE | places) and _stem(w) not in places}
+    if not old_own:
+        return None
+    left = old_own - words
+    oldest = began - timedelta(days=tiers.STALE_DAYS)
+
+    def read(url: str) -> tuple[str, str] | None:
+        got = page_store.newest(con, url)
+        if not got or (_utc(got[1]) or oldest) <= oldest or layers.CLOSED.search(got[0]):
+            return None
+        us = sop._alts(url)
+        bad = con.execute(f"SELECT 1 FROM page_watch WHERE url IN ({','.join('?' * len(us))}) AND "
+                          "outcome IN ('failed', 'thin', 'refused', 'skipped') AND checked_at > ?", (*us, got[1])).fetchone()
+        return None if bad else (got[0], _fold_name(got[0]))
+
+    for url, quote in con.execute("SELECT url, quote FROM evidence WHERE deal_id=? AND kind='venue_site'", (did,)).fetchall():
+        page = read(url)
+        if not page or not _says(page[1], name) or not sop.still_on([quote], [(url, sop.text_index(page[0]))]):
+            continue
+        home = read(urljoin(url, "/"))
+        openings = [p[1][:OPENING_CHARS] for p in (page, home) if p]
+        if not any(_says(o, name) for o in openings):
+            continue
+        front = page_store.newest(con, urljoin(url, "/"))
+        if front and layers.CLOSED.search(front[0]):
+            continue
+        q = _fold_name(quote)
+        near = [page[1][max(0, m.start() - sop.LINE_MAX):m.end() + sop.LINE_MAX]
+                for m in re.finditer(re.escape(q), page[1])] or [page[1]]      # (not found as folded: anywhere)
+        if any(_says(t, w) for t in openings + near for w in (was, *left)) or (left and _says(page[1], was)):
+            continue
+        return url
+    return None
+
+
 def map_holds(con, deal_ids: list[str]) -> dict[str, tuple[str, str]]:
     """(review of #83) {deal_id: (reason, since)} of rows whose venue is listed in venue_map_gone (venues._store_tiles):
-    `map_renamed` (the map has the venue's OSM id under another business's name) until the old name is back or the
-    owner restores the row; `map_gone` (the map data no longer has the venue: deleted, closed, retagged or untagged in
-    OSM; the extract cannot tell these apart) until the map has the venue again (or the same business under a new id:
-    'remapped') or the owner restores the row. (2026-11-29) A 'remapped' listing holds nothing.
+    `map_renamed` (the map has the venue's OSM id under another business's name) until the old name is back, the owner
+    restores the row, or the deal's own page shows it is the renamed business's (renamed_page, run for these rows
+    only); `map_gone` (the map data no longer has the venue: deleted, closed, retagged or untagged in OSM; the extract
+    cannot tell these apart) until the map has the venue again (or the same business under a new id: 'remapped') or the
+    owner restores the row. (2026-11-29) A 'remapped' listing holds nothing.
     (review of #85) A read of the venue's own site no longer clears a `map_gone` hold. It did when the row was confirmed
     since the hold began on a site whose identity `matches`; on the 2026-11-26 data all three held venues that rule
     could have released were closed in OSM (Whisk & Whiskey `disused:amenity`; Ghost Burger `disused:amenity`,
@@ -363,17 +475,23 @@ def map_holds(con, deal_ids: list[str]) -> dict[str, tuple[str, str]]:
     and phone; Naanwise `construction:amenity` under a new name). A small restaurant's site outlives it, so neither "the
     site still matches" nor "the site states the venue's address" (Ghost Burger's does) shows the place is open.
     Reads only."""
+    from . import store
     out: dict[str, tuple[str, str]] = {}
     for i in range(0, len(deal_ids), 500):
         chunk = deal_ids[i:i + 500]
         try:
             rows = con.execute(
-                f"SELECT d.deal_id, COALESCE(g.why, 'gone'), g.first_at FROM deals d JOIN venue_map_gone g "
+                f"SELECT d.deal_id, COALESCE(g.why, 'gone'), g.first_at, g.old_name, g.name FROM deals d "
+                f"JOIN venue_map_gone g "
                 f"ON g.venue_id=d.venue_id AND COALESCE(g.why, 'gone') <> 'remapped' "
                 f"WHERE d.deal_id IN ({','.join('?' * len(chunk))})", chunk).fetchall()
-        except Exception:  # noqa: BLE001 - a store without venue_map_gone (or its why column): no map hold
+        except Exception as e:  # noqa: BLE001 - a store without venue_map_gone (or its why column): no map hold
+            if not store.absent(e):
+                raise                   # (2026-12-22) unread holds are not "no holds": a held row could be served
             return {}
-        for did, why, since in rows:
+        for did, why, since, old, new in rows:
+            if why == "renamed" and renamed_page(con, did, old, new, since):
+                continue
             out[did] = ("map_renamed" if why == "renamed" else "map_gone", str(since or ""))
     return out
 
@@ -399,7 +517,8 @@ def counts(con, now: str | None = None) -> dict:
         "deal_refresh r WHERE r.deal_id=d.deal_id) OR EXISTS (SELECT 1 FROM deal_change c WHERE c.old_deal_id=d.deal_id "
         "AND c.status IN ('unverified','held')) OR EXISTS (SELECT 1 FROM venue_map_gone g WHERE g.venue_id=d.venue_id) "
         "OR " + _hx("hold_unpriced:") + (" OR " + _hx("hold_terms:") if _terms_on() else "") +
-        " OR " + _hx("hold_not_deal:") + " OR " + _hx("hold_branch:") + ")")]
+        " OR " + _hx("hold_not_deal:") + " OR " + _hx("hold_branch:") +
+        " OR EXISTS (SELECT 1 FROM venue_hours h WHERE h.venue_id=d.venue_id AND h.detail LIKE '%\"closed\"%'))")]
     got = doubts(con, ids, now)
     out: dict = {k: 0 for k in REASONS}
     for r in got.values():

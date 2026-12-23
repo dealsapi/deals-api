@@ -24,6 +24,7 @@ import asyncio
 import hashlib
 import html as _html
 import json
+import math
 import os
 from ..switches import switch as _switch
 import re
@@ -50,7 +51,7 @@ PAGE_BUDGET_S = 20.0        # per page, robots.txt included
 MIN_CHARS = 200             # less main text than this: a script-rendered shell, hash is blind ("thin")
 # (2026-12-06, docs/DECISIONS.md "A throttle is not a refusal") 429 is no longer a refusal here: it is a throttle
 # (livefetch.throttle), reported as {"throttled": True, "skipped": True} and asked again on a later run
-REFUSED = (401, 403, 451)
+REFUSED = (401, 403, 406, 451)
 REFUSED_REST_H = 72         # a host (or shared-platform path) that refused this job is not asked again for this long
 # a page that changes this often needs no faster check; one that never changes is checked at most this rarely
 MIN_INTERVAL_H, MAX_INTERVAL_H = 12, 24 * 7
@@ -134,6 +135,8 @@ def normalise(raw: str, verdict: bool = False, every_copy: bool = False) -> list
     after: set[tuple[str, str]] = set()     # (line before, block) pairs seen (VERDICT_REPEATS)
     prev = ""
     for line in t.split("\n"):
+        if not line or line.isspace():      # (2026-12-21) nine lines in ten: dropped below anyway, after ten regexes
+            continue
         s = verify._fold(line)
         for rx in _JUNK:
             s = rx.sub(" ", s)
@@ -479,6 +482,39 @@ def ladder_sync(con, write: bool = True) -> dict:
         lf.ladder_put(put)
         out["backfilled"] = len(put)
         con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (LADDER_META + "backfilled", store.now_iso()))
+    if write and not con.execute("SELECT 1 FROM meta WHERE k=?", (LADDER_META + "never",)).fetchone():
+        # (2026-12-22, owner decisions) once per DB: walls on record wait (livefetch.wall_kind); a host at its second step
+        # that itself, by no wall, refused a page once more, a first rest or longer after it, refused three times (the rest was lost
+        # from the file, so the ladder did not count it). From then on the ladder counts. The log undoes it.
+        from . import fetch_cause
+        now, put, walls, log = time.time(), {}, {}, []
+        groups = fetch_cause.refusals(con, held_only=True, walls=walls)
+        for u, at, *cause in con.execute("SELECT p.url, p.checked_at, f.status, f.error, f.challenge, f.edge, f.body FROM page_watch p "
+                                         "JOIN fetch_cause f ON f.url=p.url AND f.at=p.checked_at AND f.stage='http' WHERE p.outcome='refused'"):
+            if fetch_cause._refusal(int(cause[0] or 0), cause[1] or "", *cause[2:]) != ("blocked", None):
+                continue                                     # (a wall is no refusal)
+            h, path = lf._rest_keys(u)
+            s = lf.ladder_get(path or h) or db.get(path or h) or {}
+            if s.get("level") == len(lf.LADDER_S) - 1 and s.get("kind") == "refusal" and \
+                    datetime.fromisoformat(at).timestamp() > float(s["at"]) + lf.LADDER_S[0]:
+                groups[path or h] = min(groups.get(path or h, "told"), "told", key=fetch_cause.GROUPS.index)
+        for k, g in groups.items():
+            old = lf.ladder_get(k) or db.get(k) or {}
+            if g not in ("wall", "told") or float(old.get("until") or 0) >= lf.FOREVER:
+                continue
+            lvl = len(lf.LADDER_S) if g == "told" else int(old.get("level") or 0)
+            put[k] = {"n": lvl, "first": round(now, 1), "status": 403, **old, "level": lvl, "at": round(now, 1),
+                      "until": lf.FOREVER, **({"kind": "wall", "why": f"{lf.WALL_WHY} ({walls[k]})"} if g == "wall" else
+                                              {"kind": "never", "why": "refused three times (on record)"})}
+            log.append(json.dumps({"kind": "ladder", "key": k, "before": old or {"level": 0, "until": 0, "status": 0}, "after": put[k]}))
+            out["walls" if g == "wall" else "stopped"] = out.get("walls" if g == "wall" else "stopped", 0) + 1
+        if log:
+            out["log"] = str(store.DB.parent / "logs" / f"ladder-marks-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.jsonl")
+            os.makedirs(os.path.dirname(out["log"]), exist_ok=True)
+            with open(out["log"], "w") as fh:
+                fh.write("\n".join(log))
+        lf.ladder_put(put)
+        con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (LADDER_META + "never", store.now_iso()))
     have = lf.ladder_all()
     for k, s in have.items():
         if lf._stamp(s) > lf._stamp(db.get(k)) and write:
@@ -504,7 +540,7 @@ def hosts_report(con=None, sync: bool = True) -> dict:
     for k, s in lf.ladder_all().items():
         lvl = int(s.get("level") or 0)
         until = float(s.get("until") or 0)
-        state = "do_not_ask" if lvl >= len(lf.LADDER_S) else "resting" if lvl and until > now else \
+        state = "waiting: wall" if s.get("kind") == "wall" and until > now else "do_not_ask" if lvl >= len(lf.LADDER_S) else "resting" if lvl and until > now else \
             "cleared" if not lvl else "rested"
         rows.append({"key": k, "state": state, "level": lvl, "n": s.get("n"), "status": s.get("status"),
                      "why": s.get("why"), "kind": s.get("kind"),
@@ -512,7 +548,7 @@ def hosts_report(con=None, sync: bool = True) -> dict:
                      "until": None if state != "resting" else
                      datetime.fromtimestamp(until, timezone.utc).isoformat(timespec="minutes"),
                      "cleared": s.get("cleared"), "by": s.get("by")})
-    host_keys = {r["key"] for r in rows if r["state"] in ("do_not_ask", "resting")}
+    host_keys = {r["key"] for r in rows if r["state"] in ("do_not_ask", "waiting: wall", "resting")}
     deals: dict[str, int] = {}
     if host_keys:
         for u, n in con.execute("SELECT r.url, COUNT(*) FROM deal_refresh r JOIN deals d USING(deal_id) WHERE "
@@ -524,7 +560,7 @@ def hosts_report(con=None, sync: bool = True) -> dict:
                     break
     for r in rows:
         r["active_deals"] = deals.get(r["key"], 0)
-    order = {"do_not_ask": 0, "resting": 1, "rested": 2, "cleared": 3}
+    order = {"do_not_ask": 0, "waiting: wall": 1, "resting": 2, "rested": 3, "cleared": 4}
     rows.sort(key=lambda r: (order[r["state"]], -(r["level"] or 0), r["key"]))
     counts: dict = {}
     for r in rows:
@@ -668,9 +704,21 @@ def brand_item(url: str, **kw) -> dict:
     return {"url": url, **kw, "budget_s": BRAND_PAGE_BUDGET_S, "req_timeout_s": BRAND_REQ_TIMEOUT_S}
 
 
+def _refused_us(con, brand_key: str) -> bool:
+    """The chain's last brand job (meta `brandpages:<key>`) met a refusal, a bot wall or a robots.txt it may not pass."""
+    r = con.execute("SELECT v FROM meta WHERE k=?", (f"brandpages:{brand_key}",)).fetchone()
+    try:
+        pages = json.loads(r[0]).get("pages") or [] if r else []
+    except ValueError:
+        pages = []
+    return any(re.match(r"blocked:|resting:refused", str(p.get("outcome") or "")) for p in pages)
+
+
 def chain_targets(con, brand_keys: list[str] | None = None) -> list[dict]:
     """Every registry page of every chain (or of `brand_keys`), archive-only pages left out (never fetched from the
-    site), plus brand evidence pages on the chain's own domains."""
+    site), the standing offer pages of the seed chains the registry lacks (chain_offers.seed_offer_pages), plus brand
+    evidence pages on the chain's own domains."""
+    from . import chain_offers
     src = verify._brand_sources()
     out, seen = [], set()
     for sq, b in src["pages"].items():
@@ -682,6 +730,13 @@ def chain_targets(con, brand_keys: list[str] | None = None) -> list[dict]:
                 continue
             seen.add(p["url"])
             out.append({"url": p["url"], "scope": "brand", "owner": bk, "kind": p.get("kind")})
+    for bk, urls in chain_offers.seed_offer_pages().items():
+        if _refused_us(con, bk):        # its last read was turned away: not asked again by this route
+            continue
+        for u in urls:
+            if u not in seen and (not brand_keys or bk in brand_keys):
+                seen.add(u)
+                out.append({"url": u, "scope": "brand", "owner": bk, "kind": "deals"})
     for r in con.execute("SELECT DISTINCT d.brand_key, e.url FROM evidence e JOIN deals d USING(deal_id) "
                          "WHERE d.scope='brand' AND e.kind='brand_site' AND d.status='active'"):
         if r["url"] not in seen and not verify.archived(r["url"]) and (not brand_keys or r["brand_key"] in brand_keys):
@@ -699,13 +754,14 @@ def _quotes(con, scope: str, owner: str, url: str) -> list[str]:
 
 # ------------------------------------------------------------------------------------------------------- the job
 REREAD_DAYS = 7.0          # a chain with no brand job for this long gets one even when no page changed (2026-12-10)
-REREAD_PER_PASS = 25       # ... at most this many per pass, the longest unread first (about a cent each)
+REREAD_PER_PASS = 25       # ... at most this many per pass, or the chains' daily share of REREAD_DAYS when that is more,
+#                            the longest unread first (about 0.2 cents each: 169 brand jobs, 12-15 to 12-22)
 
 
 def reread_due(con, brand_keys: list[str], now: datetime, days: float = REREAD_DAYS) -> list[str]:
     """(2026-12-10, chain audit) The chains among `brand_keys` whose last brand job (meta `brandpages:<key>`) is older
-    than `days`, longest first, at most REREAD_PER_PASS. A page whose hash never changes is never extracted again, so
-    an offer one extraction dropped stayed dropped (TGI Fridays' 50-cent wings Mondays: on its page since November,
+    than `days`, longest first, at most REREAD_PER_PASS (or their daily share, if more). A page whose hash never
+    changes is never extracted again, so an offer one extraction dropped stayed dropped (TGI Fridays' 50-cent wings Mondays: on its page since November,
     extracted on the 12-10 re-read), and a chain read only from archived copies (McDonald's: its pages are never
     fetched by the watch) kept a capture past ARCHIVE_MAX_DAYS and the sweep ended its offers."""
     due = []
@@ -717,7 +773,7 @@ def reread_due(con, brand_keys: list[str], now: datetime, days: float = REREAD_D
             at = None
         if at is None or (now - at).total_seconds() >= days * 86400:
             due.append((at.isoformat() if at else "", bk))
-    return [bk for _, bk in sorted(due)[:REREAD_PER_PASS]]
+    return [bk for _, bk in sorted(due)[:max(REREAD_PER_PASS, math.ceil(len(set(brand_keys)) / days))]]
 
 
 def run(targets: list[dict], dry_run: bool = False, extract: bool = False, due_only: bool = False,

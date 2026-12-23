@@ -265,9 +265,27 @@ def test_a_merge_never_erases_stored_days():
     con = fresh()
     did = write(con, row(items=[{"name": "house white wine", "price": None}], price=None), HIGH_SIDE,
                 HS_QUOTE.replace("$2.99", "$3.99"))
+    con.execute("UPDATE deals SET items='[]'")              # no price stored: the second row's title replaces the first's
     W.fold_into(con, did, {"title": "House white $3.99", "items": [{"name": "house white wine", "price": 3.99}],
                            "price": 3.99, "days": None, "_dayparts": [], "_categories": [], "_gates": []}, [], "confirmed")
     assert json.loads(con.execute("SELECT days FROM deals WHERE deal_id=?", (did,)).fetchone()[0]) == [0, 1, 2, 3]
+
+
+def test_a_merge_never_mixes_two_schedules():
+    """(2026-12-22) the title that replaces the stored one brings its whole schedule: "4-5-6 every day" landed on an early
+    bird's Mon-Fri, and a cocktail night of Dec 28 on a happy hour's days without its date."""
+    def fold(**d):
+        con = fresh()
+        did = write(con, row(items=[{"name": "house white wine", "price": None}], price=None), HIGH_SIDE,
+                    HS_QUOTE.replace("$2.99", "$3.99"))
+        con.execute("UPDATE deals SET items='[]'")
+        W.fold_into(con, did, {"title": "Pints $5", "items": [{"name": "pint", "price": 5}], "price": 5, "days": None,
+                               "_dayparts": [], "_categories": [], "_gates": [], **d}, [], "confirmed")
+        r = con.execute("SELECT days, start_time, end_time, valid_to FROM deals WHERE deal_id=?", (did,)).fetchone()
+        return (*r, bool(con.execute("SELECT 1 FROM tags WHERE deal_id=? AND value='days_unstated'", (did,)).fetchone()))
+    assert fold(_markers=[]) == (None, None, None, None, False), "every day"
+    assert fold(start_time="21:00", _markers=["days_unstated"]) == (None, "21:00", None, None, True)
+    assert fold(valid_from="2026-12-28", valid_to="2026-12-28", _markers=["days_unstated"])[3] == "2026-12-28"
 
 
 def test_ingest_skips_a_held_rewrite():

@@ -13,7 +13,9 @@ what order, and runs them without a person:
   place_pop_100k.json: Census Vintage 2024 estimates, 342 places; the owner's bar is any random US city of that size).
   The rest is ordered by expected venue websites (max of the two sources' counts), most first: venue counts
   are measured where the venues are; the Census cartographic file carries no population, and population only stands
-  in for venue density. Written to QUEUE (data/cache/national/queue.json), rebuilt when older than QUEUE_MAX_AGE_D.
+  in for venue density. (2026-12-22) The areas of the largest metros come before all of that (`metro_rank`), and an
+  area never read before one already read (`to_read`). Written to QUEUE (data/cache/national/queue.json), rebuilt when
+  older than QUEUE_MAX_AGE_D.
 * **Loop** (`run`): the areas not yet complete, in queue order, PARALLEL at a time through onboard.run_parallel (one
   process, every crawl rule of livefetch / verify._get unchanged: robots.txt, honest User-Agent, per-host pace and
   Crawl-delay, per-/24 slots and spacing, the refusal ladder). Each batch takes the morning lock for at most HOLD_MIN
@@ -47,9 +49,13 @@ from . import onboard as O, store, venues as V
 ROOT = V.ROOT
 QUEUE = Path(os.environ.get("ATLAS_NATIONAL_QUEUE") or ROOT / "data" / "cache" / "national" / "queue.json")
 BIG_CITIES = ROOT / "data" / "seed" / "place_pop_100k.json"   # Census places of 100k+ (ops/seeds/build_place_pop.py)
-# (2026-12-16) areas the queue takes before everything else, in file order (cities a test or the owner named, and the
-# metros picked to onboard next); an entry already onboarded is skipped like any other
+# (2026-12-16) areas the queue takes before the 100k+ places, in file order (cities a test or the owner named, and the
+# metros picked to onboard next); the metros of its `priority` cities lead the queue (metro_rank). An entry already
+# onboarded is skipped like any other
 FIRST = Path(os.environ.get("ATLAS_NATIONAL_FIRST") or ROOT / "data" / "seed" / "national_first.json")
+# (2026-12-22, the owner: a city is its metro area, not its city limits) Census metropolitan areas, most people first
+METROS = ROOT / "data" / "seed" / "metros.json"               # (ops/seeds/build_metros.py)
+TOP_METROS = 100                # the queue takes this many first, after those of the priority cities (FIRST)
 QUEUE_MAX_AGE_D = 35
 MAINT_HOURS = float(os.environ.get("ATLAS_NATIONAL_MAINT_HOURS") or 3)   # maintenance mode's budget a UTC day
 # shares of that budget: the rescreen's daily slice, then the stale-site finder, then the areas with new venues
@@ -62,7 +68,7 @@ RETRY_D = 7                     # ... and the loop takes it again (its leftover 
 # first (Jacksonville: 336 s for 1 site read) before any new city
 SETTLED_READ = 5
 SETTLED_SHARE = 0.02            # the OSM extract is rebuilt every ~18-24 days and Foursquare monthly
-BLOCK_MIN_VENUES = 5            # a block outside every Census place joins the queue with this many venues
+BLOCK_MIN_VENUES = 5            # a block outside every Census place joins the queue with this many (in a top metro: any)
 PARALLEL = 4                    # areas at once (onboard.PARALLEL_MAX, LIMITS B63)
 LANES = 4                       # slices in flight per area (2 until 2026-12-21; the fetch ceilings B24, B62-B64 are
                                 # process-wide and apart, so more lanes overlap model waits, not requests to a host)
@@ -163,6 +169,7 @@ def build_queue(osm_path: str | None = None, fsq_release: str | None = None, cen
             c = counts.setdefault(a.key, {"spec": a.key, "key": a.key, "name": f"{a.name}, {a.state}",
                                           "kind": "place", "lsad": a.lsad})
         c[src] = c.get(src, 0) + 1
+        c["_lat"], c["_lon"] = c.get("_lat", 0) + lat, c.get("_lon", 0) + lon
         if site:
             c[src + "_site"] = c.get(src + "_site", 0) + 1
 
@@ -177,16 +184,17 @@ def build_queue(osm_path: str | None = None, fsq_release: str | None = None, cen
     log(f"  national: {n['fsq']:,} Foursquare venues placed ({time.monotonic() - t0:.0f} s)")
     rows = []
     for c in counts.values():
+        m = c.get("osm", 0) + c.get("fsq", 0)
+        c["at"] = [round(c.pop("_lat") / m, 4), round(c.pop("_lon") / m, 4)]      # where its venues are (metro_rank)
         for k in ("osm", "osm_site", "fsq", "fsq_site"):
             c.setdefault(k, 0)
         c["venues_est"] = max(c["osm"], c["fsq"])
         c["sites_est"] = max(c["osm_site"], c["fsq_site"])
-        if c["kind"] == "block" and c["venues_est"] < BLOCK_MIN_VENUES:
-            continue
         rows.append(c)
     # places first within equal counts: a named city's report reads better than a block's
     rows.sort(key=lambda c: (-c["sites_est"], -c["venues_est"], c["kind"] != "place", c["key"]))
-    rows = order(rows)                 # 100k+ places first, by population
+    # the largest metros, then 100k+ places by population, then the rest
+    rows = [c for c in order(rows) if c["kind"] != "block" or c["venues_est"] >= BLOCK_MIN_VENUES or c["metro"] is not None]
     q = {"built_at": store.now_iso(), "osm_extract": V._extract_date(osm_path), "fsq_release": fsq_release,
          "points": n, "areas": len(rows), "places": sum(c["kind"] == "place" for c in rows),
          "blocks": sum(c["kind"] == "block" for c in rows),
@@ -219,6 +227,12 @@ def settled(report: str | None, sites: int | None) -> bool:
     return int(m.group(1)) <= max(SETTLED_READ, SETTLED_SHARE * (sites or 0))
 
 
+def reopened(con) -> set[str]:
+    """(2026-12-22) Areas `jobs unreached` found due sites in (meta reopen:<area_key>, when) and no run took since."""
+    return {k for k, in con.execute("SELECT area_key FROM onboarded_area a JOIN meta m ON m.k='reopen:' || a.area_key "
+                                    "WHERE m.v > COALESCE(a.last_run_at, '')")}
+
+
 def done_areas(con, now: datetime | None = None) -> set[str]:
     """Areas the loop does not take again now: complete, or with DONE_SHARE of their sites screened and a run within
     RETRY_D days. An area stays 'partial' while a few sites are resting or failing; re-reading only those every run
@@ -238,7 +252,7 @@ def done_areas(con, now: datetime | None = None) -> set[str]:
             recent = False
         if recent and sites and ((screened or 0) >= DONE_SHARE * sites or settled(report, sites)):
             out.add(key)
-    return out
+    return out - reopened(con)
 
 
 def onboarded(con) -> set[str]:
@@ -263,11 +277,33 @@ def first_areas(path: Path | None = None) -> list[dict]:
         return []
 
 
+def metros(path: Path | None = None) -> list:
+    """The Census metropolitan areas (METROS) as onboard.Area, most people first."""
+    try:
+        return [O.Area(m["rings"], m["name"], m["name"], "metro") for m in json.loads((path or METROS).read_text())["metros"]]
+    except (OSError, ValueError, KeyError) as ex:
+        _log(f"  ! national: no metro order ({type(ex).__name__}: {ex})")
+        return []
+
+
+def metro_rank(rows: list[dict], first: list[dict]) -> dict[str, int]:
+    """{area key: its metro's place in the queue}: the metros of the `priority` cities in FIRST's order, then the
+    TOP_METROS by population. An area, a block too, is in the metro its venues are in (their mean position, `at`)."""
+    ms = metros()
+    of = {c["key"]: next((i for i, m in enumerate(ms) if m.contains(*c["at"])), None) for c in rows if c.get("at")}
+    lead = [of.get(a["key"]) for a in first if a.get("priority")]
+    turn = dict.fromkeys([m for m in lead if m is not None] + list(range(len(ms))[:TOP_METROS]))
+    rank = {m: n for n, m in enumerate(turn)}
+    return {k: rank[m] for k, m in of.items() if m in rank}
+
+
 def order(rows: list[dict], big: list[dict] | None = None, first: list[dict] | None = None) -> list[dict]:
     """(2026-12-15, owner's bar: 10 real deals in the first 10 in a random US city of 100k+) every place of 100,000+
     people first, largest first, each with its population; then the rest in their own order (expected websites). A
     100k+ place the counts never saw (no venue in either source) still gets a row. (2026-12-16) The FIRST areas
-    (data/seed/national_first.json) go ahead of all of them."""
+    (data/seed/national_first.json) go ahead of all of them. (2026-12-22) Ahead of that whole order the areas of the
+    largest metros (`metro_rank`), one metro after the other, each in the same order inside. Each row gets its metro's
+    place (`metro`, or None) and whether that metro is a priority city's (`lead`)."""
     big = sorted(big if big is not None else big_cities(), key=lambda b: (-b["pop2024"], b["geoid"]))
     rank = {f"census:{b['geoid']}": i for i, b in enumerate(big)}
     have = {c["key"] for c in rows}
@@ -285,24 +321,24 @@ def order(rows: list[dict], big: list[dict] | None = None, first: list[dict] | N
     # (2026-12-16) the FIRST areas ahead of all, in their file's order (a row of their own if the counts never saw one)
     first = first_areas() if first is None else first
     pos = {a["key"]: i for i, a in enumerate(first)}
-    if not pos:
-        return out
     have = {c["key"] for c in out}
     out += [{"spec": a["key"], "key": a["key"], "name": a.get("name") or a["key"], "kind": "place", "osm": 0,
              "osm_site": 0, "fsq": 0, "fsq_site": 0, "venues_est": 0, "sites_est": 0}
             for a in first if a["key"] not in have]
-    return sorted((c for c in out if c["key"] in pos), key=lambda c: pos[c["key"]]) + \
-        [c for c in out if c["key"] not in pos]
+    metro = metro_rank(out, first)
+    lead = {metro.get(a["key"]) for a in first if a.get("priority")} - {None}
+    out = [{**c, "metro": metro.get(c["key"]), "lead": metro.get(c["key"]) in lead} for c in out]
+    return sorted(out, key=lambda c: (metro.get(c["key"], math.inf), pos.get(c["key"], len(pos))))
 
 
 def load_queue(path: Path | None = None, build: bool = True, log=_log) -> dict:
-    """The queue file, rebuilt when older than QUEUE_MAX_AGE_D; always in `order` (a file written before the 100k+
-    order is read in it too)."""
+    """The queue file, rebuilt when older than QUEUE_MAX_AGE_D or from before 2026-12-22 (no `at`: 10 s, once);
+    always in `order` (a file written before the 100k+ order is read in it too)."""
     path = path or QUEUE
     try:
         q = json.loads(path.read_text())
         age = datetime.now(timezone.utc) - datetime.fromisoformat(q["built_at"])
-        if age <= timedelta(days=QUEUE_MAX_AGE_D) or not build:
+        if age <= timedelta(days=QUEUE_MAX_AGE_D) and any("at" in c for c in q["queue"]) or not build:
             q["queue"] = order(q["queue"])
             q["areas"] = len(q["queue"])
             return q
@@ -451,7 +487,7 @@ def _backup_once_a_day(con, log) -> str:
 def first_pass_done(con, q: dict) -> bool:
     """Every area of the queue onboarded once (`onboarded`), or resting as `settled` (`done_areas`): else a queue of
     only settled areas would end every run 'queue done' and never reach maintenance."""
-    ok = onboarded(con) | done_areas(con)
+    ok = (onboarded(con) | done_areas(con)) - reopened(con)
     return all(c["key"] in ok for c in q["queue"])
 
 
@@ -672,9 +708,7 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
             break
         if weekly_share_stop(out, log):
             break
-        done = done_areas(con)
-        todo = [c for c in q["queue"] if c["key"] not in done and c["key"] not in tried
-                and c["venues_est"] >= min_venues]
+        todo = to_read(con, q, tried, min_venues)
         if not todo:
             out["stopped"] = "queue done"
             break
@@ -694,9 +728,7 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
             if (max_areas is not None and len(tried) >= max_areas) or deadline - time.monotonic() <= 0 or \
                     in_quiet(now(), qspec) or morning_wants() or weekly_share_stop(out, log):
                 return None
-            ok = done_areas(store.connect())
-            c = next((c for c in q["queue"] if c["key"] not in ok and c["key"] not in tried
-                      and c["venues_est"] >= min_venues), None)
+            c = next(iter(to_read(store.connect(), q, tried, min_venues)), None)
             if c is None:
                 return None
             tried.add(c["key"])
@@ -722,7 +754,7 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         out["sites_read"] += int(r.get("sites_read") or 0)
         _progress(con, out, t0)
         why = r.get("stopped")
-        if why in ("usage_limit", "upkeep_daily", "interrupted"):
+        if why in ("usage_limit", "upkeep_daily", "interrupted", "names_down"):
             out["stopped"] = why
             break
     out["wall_s"] = round(time.monotonic() - t0, 1)
@@ -734,6 +766,16 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         except Exception as ex:  # noqa: BLE001 - the loop's work is done; the report can be run again
             out["coverage_report"] = f"failed: {type(ex).__name__}: {ex}"[:200]
     return out
+
+
+def to_read(con, q: dict, tried: set[str], min_venues: int) -> list[dict]:
+    """The areas to take now, in queue order, but one already `onboarded` (only leftovers and re-reads, due again after
+    RETRY_D) after every area that is not: each week the largest cities' leftovers went before all new ground. An area
+    `reopened` for due sites keeps its place, and so does one in a priority city's metro (`lead`): only an area's own
+    run maps and first reads its new venues."""
+    done, again = done_areas(con), onboarded(con) - reopened(con)
+    left = [c for c in q["queue"] if c["key"] not in done and c["key"] not in tried and c["venues_est"] >= min_venues]
+    return sorted(left, key=lambda c: c["key"] in again and not c.get("lead"))
 
 
 def open_files() -> str:
@@ -760,11 +802,14 @@ def _site_keys_read(con) -> set[str]:
 
 
 def _venue_rows(con) -> list[dict]:
-    from . import discover
-    deals: dict[str, str] = {}
-    for vid, last in con.execute("SELECT venue_id, MAX(COALESCE(last_confirmed, last_checked)) FROM deals WHERE "
-                                 "status='active' AND scope='venue' GROUP BY venue_id"):
-        deals[vid] = last or ""
+    """Every food venue: its site, whether it was read, its active deals and those shown (tier confirmed or stated)."""
+    from . import discover, tiers
+    from .query import TIERS
+    deals: dict[str, list] = {}
+    for vid, did, last in con.execute("SELECT venue_id, deal_id, COALESCE(last_confirmed, last_checked) FROM deals WHERE "
+                                      "status='active' AND scope='venue'"):
+        deals.setdefault(vid, []).append((did, last or ""))
+    tier = tiers.load(con, [d for ds in deals.values() for d, _ in ds])
     read = _site_keys_read(con)
     chain: dict[str, bool] = {}
     out = []
@@ -775,9 +820,12 @@ def _venue_rows(con) -> list[dict]:
         bk = r["brand_key"]
         if bk and bk not in chain:
             chain[bk] = O._national(bk)
-        out.append({"lat": r["lat"], "lon": r["lon"], "source": r["source"], "chain": bool(bk and chain[bk]),
+        ds = deals.get(r["venue_id"], ())
+        shown = [at for d, at in ds if (tier.get(d) or {}).get("tier") in TIERS]
+        out.append({"amenity": r["amenity"], "url": url, "deals": [d for d, _ in ds], "shown": len(shown),
+                    "lat": r["lat"], "lon": r["lon"], "source": r["source"], "chain": bool(bk and chain[bk]),
                     "site": bool(url), "read": bool(key and (key in read or discover._site_key(url) in read)),
-                    "deal_at": deals.get(r["venue_id"])})
+                    "deal_at": max(shown, default=None)})
     return out
 
 
@@ -793,7 +841,7 @@ def _tally(vs, now: datetime) -> dict:
     site = sum(v["site"] for v in vs)
     ind_site = sum(v["site"] and not v["chain"] for v in vs)
     read = sum(v["read"] for v in vs if v["site"] and not v["chain"])
-    deals = sum(bool(v["deal_at"]) for v in vs)
+    deals = sum(bool(v["shown"]) for v in vs)
     return {"venues": n, "chain_branches": sum(v["chain"] for v in vs), "with_site": site,
             "independent_with_site": ind_site, "screened": read,
             "screened_pct": round(100 * read / ind_site, 1) if ind_site else None,
@@ -804,8 +852,36 @@ def _tally(vs, now: datetime) -> dict:
             "by_source": {s: sum(v["source"] == s for v in vs) for s in sorted({v["source"] or "osm" for v in vs})}}
 
 
+def area_venues(con, vs: list[dict]) -> tuple[list[dict], list[list[dict]]]:
+    """The onboarded areas, and the venues (_venue_rows) inside each one's boundary. Raises without the Census place file
+    (onboard.CENSUS_DIR)."""
+    areas = [dict(r) for r in con.execute("SELECT area_key, name, status, tiles, last_run_at FROM onboarded_area")]
+    T = V.TILE_DEG
+    tile_areas: dict[str, list[int]] = {}
+    objs = []
+    for i, a in enumerate(areas):
+        # no boundary, no report: whole map tiles instead moved 21 areas in or out of line unseen (2026-12-22)
+        objs.append(O.resolve(a["area_key"], fetch=False))
+        for t in json.loads(a.get("tiles") or "[]"):
+            tile_areas.setdefault(t, []).append(i)
+    per: list[list[dict]] = [[] for _ in areas]
+    for v in vs:
+        t = f"{math.floor(v['lat'] / T)}_{math.floor(v['lon'] / T)}"
+        for i in tile_areas.get(t, ()):
+            if objs[i].covers(v["lat"], v["lon"]):
+                per[i].append(v)
+    return areas, per
+
+
 def coverage(con=None, now: datetime | None = None, queue: dict | None = None) -> dict:
     """National and per onboarded area coverage (see the module doc)."""
+    return coverage_of(con, now, queue)[0]
+
+
+def coverage_of(con=None, now: datetime | None = None, queue: dict | None = None) -> tuple[dict, dict[str, list[dict]]]:
+    """(the coverage report with `health`, atlas/city_health.py; {area key: its venues})."""
+    from . import city_health
+    from .unreached import SAMPLE_KEY
     con = con or store.connect()
     now = now or datetime.now(timezone.utc)
     vs = _venue_rows(con)
@@ -818,24 +894,9 @@ def coverage(con=None, now: datetime | None = None, queue: dict | None = None) -
         nat["us_venues_est"] = q["venues_est"]
         nat["us_sites_est"] = q["sites_est"]
         nat["map_pct_of_us"] = round(100 * nat["venues"] / q["venues_est"], 1) if q["venues_est"] else None
-    areas = [dict(r) for r in con.execute("SELECT area_key, name, status, tiles, last_run_at FROM onboarded_area")]
-    T = V.TILE_DEG
-    tile_areas: dict[str, list[int]] = {}
-    objs = []
-    for i, a in enumerate(areas):
-        try:
-            obj = O.resolve(a["area_key"] if a["area_key"].startswith(("census:", "bbox:")) else a["name"], fetch=False)
-        except (ValueError, OSError):
-            obj = None
-        objs.append(obj)
-        for t in json.loads(a.get("tiles") or "[]"):
-            tile_areas.setdefault(t, []).append(i)
-    per: list[list[dict]] = [[] for _ in areas]
-    for v in vs:
-        t = f"{math.floor(v['lat'] / T)}_{math.floor(v['lon'] / T)}"
-        for i in tile_areas.get(t, ()):
-            if objs[i] is None or objs[i].covers(v["lat"], v["lon"]):
-                per[i].append(v)
+    areas, per = area_venues(con, vs)
+    city_health.venue_flags(con, vs)
+    health = city_health.report(con, areas, per, {c["key"]: c["venues_est"] for c in (q or {}).get("queue", ())})
     rows = []
     for a, pv in zip(areas, per):
         rows.append({"area": a["name"], "key": a["area_key"], "status": a["status"], "last_run": a["last_run_at"],
@@ -844,7 +905,9 @@ def coverage(con=None, now: datetime | None = None, queue: dict | None = None) -
     in_areas = sum(len(p) for p in per)
     return {"at": now.isoformat(timespec="seconds"), "national": nat, "areas_onboarded": len(areas),
             "areas_complete": sum(a["status"] == "complete" for a in areas), "venue_area_rows": in_areas,
-            "big_cities": big_status(con), "areas": rows}
+            "big_cities": big_status(con), "areas": rows, "health": health,
+             "falsely_marked": [r[0] for r in con.execute("SELECT v FROM meta WHERE k=?", (SAMPLE_KEY,))]}, \
+        {a["area_key"]: p for a, p in zip(areas, per)}
 
 
 def big_status(con, big: list[dict] | None = None) -> dict:
@@ -886,12 +949,14 @@ def write_coverage(con=None, out_dir: Path | None = None) -> str:
              f"100k+ cities (Census Vintage 2024): {b.get('complete', 0)}/{b.get('total', 0)} onboarded (complete or "
              f"{DONE_SHARE:.0%} of sites screened), "
              f"{b.get('started', 0)} started, {b.get('not_started', 0)} not started; next: {b.get('next')}", "",
-             "| | national |", "|---|---|"]
+             *(x for line in c["falsely_marked"] for x in (line, "")), "| | national |", "|---|---|"]
     for k in ("us_venues_est", "us_sites_est", "venues", "map_pct_of_us", "chain_branches", "with_site",
               "independent_with_site", "screened", "screened_pct", "with_deals", "deals_read_1d_pct",
               "deals_read_7d_pct", "deals_median_age_d", "by_source"):
         if k in n:
             lines.append(f"| {k} | {n[k]} |")
+    from . import city_health
+    lines += city_health.text(c["health"])
     lines += ["", "| area | status | venues | with site | indep. sites | screened | % | with deals | read 7 d % | "
                   "median age d |", "|---|---|---|---|---|---|---|---|---|---|"]
     for r in c["areas"]:

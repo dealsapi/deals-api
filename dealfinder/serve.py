@@ -46,11 +46,13 @@ import os
 import sys
 import threading
 import time
-import traceback
 from collections import OrderedDict
 from urllib.parse import parse_qsl, urlencode
 
+from . import logsafe
+
 client_ip: contextvars.ContextVar[str | None] = contextvars.ContextVar("client_ip", default=None)
+cross_site: contextvars.ContextVar[bool] = contextvars.ContextVar("cross_site", default=False)   # a browser on another website
 
 PUBLIC = os.environ.get("DEALFINDER_PUBLIC") == "1"
 # (2026-11-27, docs/DECISIONS.md "Pacing limits removed") the request limits guard a PUBLIC server against abuse; on
@@ -62,6 +64,14 @@ MAX_BODY = int(os.environ.get("MCP_MAX_BODY") or 64 * 1024)
 MAX_QUERY = 8192  # exclude= may carry up to 600 eight-character ids (about 5.4 KB)
 MAX_RESPONSE = int(os.environ.get("MAX_RESPONSE_BYTES") or 1024 * 1024)
 GLOBAL_RATE_PER_MIN = os.environ.get("GLOBAL_RATE_PER_MIN")
+# (2026-12-22, docs/DECISIONS.md "Shared addresses get a larger limit") Claude's connector service calls every MCP server
+# from these published ranges, shared by all its customers, so one address there is many people (they share ONE bucket:
+# separate ones would let two busy addresses there use up the server-wide limit):
+# https://platform.claude.com/docs/en/api/ip-addresses (read 2026-12-22). Together they may use half the server-wide limit.
+SHARED_NETS = tuple(ipaddress.ip_network(n) for n in ("160.79.104.0/21", "153.61.208.0/20"))
+# browser pages allowed to call /mcp besides our own hosts: Claude's web app (strict Origin checks are a cause of failed
+# connections, https://claude.com/docs/connectors/building/testing.md)
+CLIENT_ORIGINS = ("https://claude.ai", "https://claude.com")
 
 
 def _rate(v, public: bool, public_default: int) -> int:
@@ -91,6 +101,7 @@ MAX_SESSIONS = 64
 FRAME_ANCESTORS = "'self' https://huggingface.co https://*.huggingface.co https://*.hf.space"
 CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; script-src 'none'; connect-src 'self'; "
        f"base-uri 'none'; form-action 'none'; frame-ancestors {FRAME_ANCESTORS}")
+QUICKSTART = "https://dealsapi.dev/quickstart"
 SECURITY_HEADERS = [(b"content-security-policy", CSP.encode()), (b"x-content-type-options", b"nosniff"),
                     (b"referrer-policy", b"strict-origin-when-cross-origin"),
                     (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
@@ -177,12 +188,18 @@ def _peer_ip(scope, hops: int) -> str:
     peer = (scope.get("client") or ("unknown", 0))[0]
     if hops <= 0:
         return peer
-    for k, v in scope.get("headers") or []:
-        if k == b"x-forwarded-for":
-            parts = [p.strip() for p in v.decode("latin-1").split(",") if p.strip()]
-            if len(parts) >= hops:
-                return parts[-hops][:64]
-    return peer
+    # every X-Forwarded-For header, in order, is one list (RFC 9110 5.3): the proxy's own entry is at its end
+    parts = [p.strip() for k, v in scope.get("headers") or [] if k == b"x-forwarded-for"
+             for p in v.decode("latin-1").split(",") if p.strip()]
+    return parts[-hops][:64] if len(parts) >= hops else peer
+
+
+def _shared(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in n for n in SHARED_NETS)
 
 
 async def _send_json(send, status: int, body: dict, extra: list | None = None):
@@ -196,6 +213,14 @@ async def _send_json(send, status: int, body: dict, extra: list | None = None):
 def _market_internal():
     from .atlas import market
     return market.INTERNAL
+
+
+def _via_assistant(headers: dict, scope: dict):
+    """Marks the request as an AI assistant's (growth.via_assistant): answered, never banked. The token to reset, or None."""
+    from . import growth
+    from .atlas import market
+    q = (scope.get("query_string") or b"")[:MAX_QUERY].decode("latin-1")
+    return market.VIA_MCP.set(True) if growth.via_assistant(headers, q) or growth.follow_up(scope) else None
 
 
 def _is_internal_check(headers: dict, peer: str) -> bool:
@@ -257,6 +282,8 @@ class Harden:
         global_per_min = _rate(GLOBAL_RATE_PER_MIN if global_per_min is None else global_per_min, guarded, 600)
         self.bucket = TokenBucket(rate_per_min) if rate_per_min else None
         self.all = TokenBucket(global_per_min, max_keys=1) if global_per_min else None
+        # never below the ordinary limit; the server-wide bucket still bounds everybody
+        self.shared = TokenBucket(max(rate_per_min, global_per_min // 2)) if rate_per_min and global_per_min else self.bucket
         self.hops = trust_hops
         self.body_timeout = body_timeout
 
@@ -267,9 +294,12 @@ class Harden:
         ip = _peer_ip(scope, self.hops)
         token = client_ip.set(ip)
         headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        cross_site.set(headers.get("sec-fetch-site") == "cross-site")
         # (2026-12-15, atlas/market.py) our own smoke / health checks are answered but never banked as demand
         internal = _is_internal_check(headers, (scope.get("client") or ("", 0))[0])
         mtok = _market_internal().set(internal)
+        # (2026-12-22, /privacy) an assistant that calls the HTTP API instead of /mcp is not banked either
+        vtok = _via_assistant(headers, scope)
         # (2026-12-21, dealfinder/growth.py) usage attribution: one hit line per request, written after the answer.
         # /mcp/<tag> is the per-channel MCP URL a listing carries: the same endpoint as /mcp
         hit = _growth_begin(scope, headers, ip)
@@ -280,17 +310,18 @@ class Harden:
         if hit is not None:
             send, receive = _growth_wrap(hit, status, send, receive)
         authed = self.token is not None and self._authed(headers)
-        key = "token" if authed else ip
+        key = "token" if authed else "shared" if _shared(ip) else ip
         try:
-            ok, wait = self.bucket.take(key) if self.bucket else (True, 0.0)
-            left = int((self.bucket.keys.get(key) or (0, 0))[0]) if self.bucket else 0
-            rate_headers = [(b"x-ratelimit-limit", str(int(self.bucket.burst)).encode()),
-                            (b"x-ratelimit-remaining", str(max(0, left)).encode())] if self.bucket else []
+            bucket = self.shared if key == "shared" else self.bucket
+            ok, wait = bucket.take(key) if bucket else (True, 0.0)
+            left = int((bucket.keys.get(key) or (0, 0))[0]) if bucket else 0
+            rate_headers = [(b"x-ratelimit-limit", str(int(bucket.burst)).encode()),
+                            (b"x-ratelimit-remaining", str(max(0, left)).encode())] if bucket else []
             if not ok:
                 return await _send_json(send, 429, {
                     "error": "rate_limited", "retry_after_s": int(wait) + 1,
-                    "message": f"limit is {int(self.bucket.burst)} requests per minute per client (a burst of "
-                               f"{int(self.bucket.burst)}, refilled one every {60 / max(1.0, self.bucket.burst):g} s); "
+                    "message": f"limit is {int(bucket.burst)} requests per minute per client (a burst of "
+                               f"{int(bucket.burst)}, refilled one every {60 / max(1.0, bucket.burst):g} s); "
                                f"retry in {int(wait) + 1} s"},
                     [(b"retry-after", str(int(wait) + 1).encode()), *rate_headers])
             ok, wait = self.all.take("*") if self.all else (True, 0.0)
@@ -314,6 +345,10 @@ class Harden:
             is_call = path.startswith("/v2/tools/")
             allowed = ("POST", "DELETE") if is_mcp else ("POST",) if is_call else ("GET", "HEAD")
             if method not in allowed and not (method == "OPTIONS" and self.public and path.startswith(CORS_PATHS)):
+                accept = headers.get("accept", "").lower()
+                if is_mcp and self.public and method in ("GET", "HEAD") and "text/html" in accept and "text/event-stream" not in accept:
+                    # a person's browser (MCP clients ask for text/event-stream): how to connect, not a bare 405
+                    return await _send_json(send, 303, {"see": QUICKSTART}, [(b"location", QUICKSTART.encode())])
                 return await _send_json(send, 405, {"error": "method_not_allowed"})
             for k, v in scope.get("headers") or []:
                 if k == b"content-length":
@@ -336,6 +371,8 @@ class Harden:
                 _growth_finish(hit, status["st"], internal)
             client_ip.reset(token)
             _market_internal().reset(mtok)
+            if vtok is not None:
+                vtok.var.reset(vtok)
 
     def _authed(self, headers: dict) -> bool:
         auth = headers.get("authorization", "")
@@ -420,10 +457,10 @@ class Harden:
 
         try:
             await self.app(scope, limited if limit_body else receive, wrapped)
-        except Exception:
+        except Exception as e:
             if dropped:
                 return  # we already answered (408/413); the app tripping over the disconnect is expected
-            traceback.print_exc(file=sys.stderr)  # server log only; the client gets a generic body
+            print(logsafe.trace(e), file=sys.stderr)  # server log only, no message; the client gets a generic body
             if not started:
                 await _send_json(send, 500, {"error": "internal_error"})
 
@@ -478,7 +515,7 @@ def transport_security():
     hosts = sorted(allowed_hosts() - {"127.0.0.1", "localhost", "::1"})  # PUBLIC_HOSTS and a specific HOST
     local = ["127.0.0.1:*", "localhost:*", "[::1]:*", "127.0.0.1", "localhost"]
     allowed = hosts + [h + ":*" for h in hosts if ":" not in h] + local
-    origins = [f"https://{h}" for h in hosts] + ["http://127.0.0.1:*", "http://localhost:*"]
+    origins = [f"https://{h}" for h in hosts] + list(CLIENT_ORIGINS) + ["http://127.0.0.1:*", "http://localhost:*"]
     if PUBLIC and not hosts:
         print("warning: PUBLIC_HOSTS is empty; /mcp only accepts Host: localhost", file=sys.stderr)
     return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=allowed, allowed_origins=origins)
@@ -522,6 +559,8 @@ def main():
     if err:
         sys.exit(err)
     wrapped, inner = build_app()
+    if PUBLIC:
+        logsafe.install()
     try:                    # (review of PR #37) a fresh checkout has no local OSM extract: say so at start
         from .atlas import venues as _v
         why = _v.extract_status()

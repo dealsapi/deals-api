@@ -14,6 +14,12 @@ retired). An active venue row is held, reason `third_party_only`, while
     (page_confirmed = 1) that is the venue's own site (the same site as its website, tiers.site_key; or a host
     named for the business, verify._name_in_host) or the brand's own page / release (kind brand_site / press, as
     for chain offers).
+(2026-12-22, docs/DECISIONS.md "Not the venue's own word") And, whatever its trust, while
+  - every page its facts were confirmed on is a generated place page (layers.GENERATED_HOSTS: one subdomain per business,
+    made by a directory, which the name-in-host test above took for the venue's own) or a deal-listing site's
+    (verify.DEAL_LISTING_HOSTS), or
+  - the extraction's own summary says the offer is a customer's remark (said_by_customer: "per a customer review quoted
+    on the page"), on whatever site: "$1 tacos every Tuesday" was a diner's sentence of unknown date.
 It is served again by itself as soon as an own source is added (the refresh confirming it on the venue's page, or
 `jobs own-source --apply` below). The owner's word wins: a `rejected` / `unserved` decision as always (tiers.load
 applies it after this), and a latest decision of `restore` lifts this hold. ATLAS_THIRD_PARTY_LOCAL=0 turns the rule
@@ -29,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from ..switches import switch as _switch
 from datetime import datetime, timezone
 
@@ -75,11 +82,36 @@ def own_source(e: dict, venue: dict | None) -> bool:
     return is_own_page(e.get("url"), venue)
 
 
+# the summary's own words for where the offer was read; not an offer that asks FOR a review ("leave a Google review")
+_REMARK = re.compile(r"\breviews? (?:page|on|quoted|says?|mentions?|describes?)\b|\b(?:customer|guest|diner|yelp|google|"
+                     r"tripadvisor|\d{4}) reviews?\b|\breviewers?\b|\bin a review\b|\btestimonial", re.I)
+_ASKS_FOR = re.compile(r"\b(?:leav\w+|writ\w+|post\w*|giv\w+|submit\w*|rat\w+|check\w*[- ]in|mention\w*|add\w*|shar\w+)\b"
+                       r"[^.]{0,60}\b(?:review|yelp|google|facebook|tripadvisor)|\breview us\b", re.I)
+
+
+def said_by_customer(row: dict) -> bool:
+    """The row's own title or summary says a customer's review states the offer. Pure."""
+    words = f"{row.get('title') or ''}. {row.get('summary') or ''}"
+    return bool(_REMARK.search(words)) and not _ASKS_FOR.search(words)
+
+
+def generated_only(evidence: list[dict]) -> bool:
+    """Every page the deal's facts were confirmed on is a directory's: a generated place page, or a site that lists many
+    businesses' deals (verify.DEAL_LISTING_HOSTS). Pure."""
+    from . import layers, verify
+    hosts = [verify.host_of(e.get("url")) for e in evidence if e.get("page_confirmed")]
+    return bool(hosts) and all(verify._in(h, layers.GENERATED_HOSTS + verify.DEAL_LISTING_HOSTS) for h in hosts)
+
+
 def third_party_only(row: dict, evidence: list[dict], venue: dict | None) -> bool:
     """THE rule for one local row (see the module doc). Pure."""
-    if row.get("scope") != "venue" or row.get("trust") == "confirmed":
+    if row.get("scope") != "venue":
         return False
     ev = [e for e in evidence or [] if isinstance(e, dict) and e.get("url")]
+    if said_by_customer(row) or generated_only(ev):
+        return True
+    if row.get("trust") == "confirmed":
+        return False
     return bool(ev) and not any(own_source(e, venue) for e in ev)
 
 
@@ -108,15 +140,19 @@ def held(con, deal_ids: list[str], force: bool = False) -> dict[str, str]:
     it. {} when the rule is off (force: judged anyway). Reads only."""
     if not (ON or force) or not deal_ids:
         return {}
-    from . import doubt
+    from . import doubt, layers, verify
     cand: dict[str, dict] = {}
+    # a `confirmed` row is read only when its words or a host it cites could make it one of the two 2026-12-22 cases
+    gen = " OR ".join(f"e.url LIKE '%.{h}%' OR e.url LIKE '%//{h}%'" for h in layers.GENERATED_HOSTS + verify.DEAL_LISTING_HOSTS)
     for i in range(0, len(deal_ids), 500):
         chunk = deal_ids[i:i + 500]
         for r in con.execute(
-                f"SELECT d.deal_id, d.scope, d.trust, d.venue_id, v.name, v.website FROM deals d LEFT JOIN venues v "
+                f"SELECT d.deal_id, d.scope, d.trust, d.venue_id, v.name, v.website, d.title, d.summary FROM deals d LEFT JOIN venues v "
                 f"USING(venue_id) WHERE d.deal_id IN ({','.join('?' * len(chunk))}) AND d.status='active' AND "
-                f"d.scope='venue' AND d.trust<>'confirmed'", chunk):
-            cand[r[0]] = {"row": {"scope": r[1], "trust": r[2]}, "venue": {"venue_id": r[3], "name": r[4], "website": r[5]},
+                f"d.scope='venue' AND (d.trust<>'confirmed' OR d.summary LIKE '%review%' OR d.title LIKE '%review%' OR "
+                f"d.summary LIKE '%testimonial%' OR EXISTS (SELECT 1 FROM evidence e WHERE e.deal_id=d.deal_id AND "
+                f"({gen})))", chunk):
+            cand[r[0]] = {"row": {"scope": r[1], "trust": r[2], "title": r[6], "summary": r[7]}, "venue": {"venue_id": r[3], "name": r[4], "website": r[5]},
                           "ev": []}
     if not cand:
         return {}

@@ -343,7 +343,7 @@ def test_time_of_day():
     assert morning["deals"][0]["when"]["text"] == "on now until 10am" and morning["deals"][0]["when"]["schedule"] == "daily 6-10am"
     st = [d["when"]["status"] for d in morning["deals"]]
     assert st == sorted(st, key=["on_now", "starts_soon", "later_today", "other_day"].index), ("on now first, later only to fill", st)
-    assert len(morning["deals"]) <= R.FILL_TO and "other_day" not in st
+    assert len(morning["deals"]) <= R.TODAY_TO and "other_day" not in st
     on_now = [d["title"] for d in morning["deals"] if d["when"]["status"] == "on_now"]
     assert "$1 oysters and $5 drafts" not in on_now and "$1 off all drinks" not in on_now, "no happy hours at 8am"
     for d in morning["deals"]:
@@ -813,7 +813,8 @@ def test_response_size_budget():
     # so an agent can go from a row to its object with get_object)
     # 6900 before typed conditions (2026-12-06, atlas/conditions.py: `conditions` on a row whose words state one, the
     # typed part only in the lean answer, about 40 bytes a condition; this fixture's rows carry three)
-    assert size < 7100, f"{size} bytes for {len(r['deals'])} deals"
+    # 7100 before later-today rows filled the answer, and an ask that names a time was filled toward ten rows (2026-12-22)
+    assert size < 7900, f"{size} bytes for {len(r['deals'])} deals"
     per = [len(json.dumps(d)) for d in r["deals"]]
     assert max(per) < 800, per                 # (700 before typed refs)
     full = len(json.dumps(S.search(*SD, when=local(SD, 17), limit=10, fields="full")).encode())
@@ -1428,6 +1429,9 @@ def test_chains_have_their_own_section_and_cold_areas_say_so():
         assert r["say"].startswith("Local spots here have not been checked; chain offers: "), r["say"]
         assert "search" not in r["say"].lower(), r["say"]
         assert "next" not in r, "everything known is on this page"
+        # (2026-12-22) a happy-hour page of nothing but chain fill says so first; the same when a local row leads it
+        hh = S.search(*base, when=local(base, 17), intent="happy hour")
+        assert len(hh["deals"]) == 4 and hh["say"].startswith("All 4 listed are chain deals, not happy hours. "), hh["say"]
         # once local deals exist they lead; THE chain rule's two-row cap holds where locals are plentiful (2026-11-19),
         # and here, one local deal known, the four chain offers fill the page behind it (2026-12-20)
         d = deal(vs[-1], "$5 drafts and $3 tacos", cats=("drinks", "food"))
@@ -1437,12 +1441,16 @@ def test_chains_have_their_own_section_and_cold_areas_say_so():
         r = S.search(*base, when=local(base, 17))
         assert r["deals"][0]["title"] == "$5 drafts and $3 tacos" and "chain" not in r["deals"][0]
         assert "only_chains" not in r["coverage"] and sum(1 for x in r["deals"] if x.get("chain")) == 4 and not r.get("chains")
+        hh = S.search(*base, when=local(base, 17), intent="happy hour")
+        assert hh["say"].endswith(" The last 4 listed are chain deals, not happy hours."), hh["say"]
         old = R.CHAIN_FILL_LOCALS
         R.CHAIN_FILL_LOCALS = 1                   # the same area counted as plentiful: the cap of 2 as before
         try:
-            r = S.search(*base, when=local(base, 17))
+            r = S.search(*base, _now=local(base, 17))
+            timed = S.search(*base, when=local(base, 17))
         finally:
             R.CHAIN_FILL_LOCALS = old
+        assert sum(1 for x in timed["deals"] if x.get("chain")) == 4, "(2026-12-22) an ask that names a time is filled"
         assert r["deals"][0]["title"] == "$5 drafts and $3 tacos"
         assert sum(1 for x in r["deals"] if x.get("chain")) == 2 and not r.get("chains"), r["deals"]
     finally:
@@ -1450,6 +1458,25 @@ def test_chains_have_their_own_section_and_cold_areas_say_so():
         for d in ds:
             con.execute("DELETE FROM deals WHERE deal_id=?", (d,))
         for v in vs:
+            con.execute("DELETE FROM venues WHERE venue_id=?", (v,))
+        con.commit()
+
+
+def test_a_later_deal_farther_out_beats_only_another_days_close_by():
+    """(2026-12-22) "happy hour tonight" with only tomorrow's deals close by: one from 9pm today, 2 km out, is the answer."""
+    b = (36.4000, -106.9000)
+    near, far = venue(b, 100, 50, "Tomorrow Bar", oh="24/7"), venue(b, 2000, 100, "Tonight Bar", oh="24/7")
+    wd = datetime.fromisoformat(local(b, 19)).weekday()
+    ds = [deal(near, "$5 happy hour drafts", days=[(wd + 1) % 7], start="16:00", end="18:00"),
+          deal(far, "$4 happy hour drafts", days=[wd], start="21:00", end="23:00")]
+    con.commit()
+    try:
+        r = S.search(*b, _now=local(b, 13), intent="happy hour tonight", discover=False)
+        assert [d["title"] for d in r["deals"]] == ["$4 happy hour drafts"], [(d["title"], d["when"]) for d in r["deals"]]
+    finally:
+        for d in ds:
+            con.execute("DELETE FROM deals WHERE deal_id=?", (d,))
+        for v in (near, far):
             con.execute("DELETE FROM venues WHERE venue_id=?", (v,))
         con.commit()
 
@@ -3210,8 +3237,8 @@ def test_coverage_comes_from_site_reads_and_onboarded_areas_not_only_the_cell_le
             and cv["sites"]["read"] == 4, cv
         assert "not been checked" not in r["say"] and "4 of 5 venue websites" in r["say"], r["say"]
         assert "4 of the 5 venue websites" in cv["note"], cv
-        # a screen that could not read a site (refused, robots, failed ...) is no read; a dead or parked site is no
-        # venue website: 4 read of 4 (the unread site refused, one read site's sibling dead)
+        # a screen that could not read a site (refused, robots, failed ...) is no read, and neither is a dead or parked
+        # one (2026-12-22: they left the count, and a circle with most of its sites dead was "fresh"): 4 read of 6
         added.append(venue(b, 470, 50, "Dead Site", website="https://deadsite.example/"))
         con.execute("INSERT OR REPLACE INTO page_watch (url, scope, owner, outcome, error, checked_at) VALUES (?,?,?,?,?,?)",
                     ("https://unread.example/", "venue", added[4], "screened_none", "refused", store.now_iso()))
@@ -3220,7 +3247,24 @@ def test_coverage_comes_from_site_reads_and_onboarded_areas_not_only_the_cell_le
         con.commit()
         S._READS["until"] = 0.0
         cv = S.search(*b, when=on_weekday(b, 1, 17, 0), intent="happy hour near me", discover=False)["coverage"]
-        assert cv["sites"]["with_website"] == 5 and cv["sites"]["read"] == 4, cv
+        assert cv["sites"]["with_website"] == 6 and cv["sites"]["read"] == 4 and cv["status"] == "fresh", cv
+        for i in range(3):
+            added.append(venue(b, 480 + 5 * i, 50, f"Gone Quiet {i}", website=f"https://quiet{i}.example/"))
+            con.execute("INSERT OR REPLACE INTO page_watch (url, scope, owner, outcome, error, checked_at) VALUES (?,?,?,?,?,?)",
+                        (f"https://quiet{i}.example/", "venue", added[-1], "screened_none", "dead", store.now_iso()))
+        con.commit()
+        S._READS["until"] = 0.0
+        r = S.search(*b, when=on_weekday(b, 1, 17, 0), intent="happy hour near me", discover=False)
+        cv = r["coverage"]
+        assert cv["status"] == "partial" and cv["note"].startswith("Most local spots here have not been checked") \
+            and "4 of the 9 venue websites" in cv["note"], cv
+        # one read dead three times in a row is gone, and so is a parked name: no site to read (2026-12-22, second review)
+        con.execute("UPDATE page_watch SET checks=3 WHERE url IN ('https://quiet0.example/', 'https://quiet1.example/')")
+        con.execute("UPDATE page_watch SET error='parked' WHERE url='https://quiet2.example/'")
+        con.commit()
+        S._READS["until"] = 0.0
+        cv = S.search(*b, when=on_weekday(b, 1, 17, 0), intent="happy hour near me", discover=False)["coverage"]
+        assert cv["status"] == "fresh" and cv["sites"]["with_website"] == 6, cv
         # an onboarded city where the venues here list no website: nothing to read, said as such
         nb = (36.4505, -115.8406)
         added.append(venue(nb, 50, 0, "No Site Diner", amenity="restaurant"))
@@ -3485,7 +3529,7 @@ def test_freshness_has_two_parts_deal_pages_and_the_other_sites_screen():
         con.execute("UPDATE page_watch SET outcome='screened_none', error='refused' WHERE url='https://dealsite1.example/hh'")
         con.commit()
         cv = cov()
-        assert cv["status"] == "partial" and "freshness" not in cv and cv["note"] == S.UNREAD_NOTE, cv
+        assert cv["status"] == "partial" and "freshness" not in cv and "1 of the 6 venue websites" in cv["note"], cv
     finally:
         con.execute("DELETE FROM page_watch WHERE url LIKE 'https://dealsite%' OR url LIKE 'https://quietsite%'")
         con.commit()
@@ -3515,8 +3559,28 @@ def test_warm_fills_caches_writes_nothing_and_changes_no_answer():
     con = store.connect()
     n_req = con.execute("SELECT count(*) FROM requests").fetchone()[0]
     n_seen = con.execute("SELECT count(*) FROM seen").fetchone()[0]
-    r = S.warm()
+    asked, real = [], S.search
+
+    def ask(*a, **k):
+        first = k.get("radius_m") == S.WARM_METRO_M and not any(q.get("radius_m") == S.WARM_METRO_M for _, q in asked)
+        asked.append((a, k))
+        if first:
+            raise RuntimeError("database is locked")     # a metro that fails is skipped, the others are asked
+        return real(*a, **k)
+    S.search = ask
+    try:
+        r = S.warm()
+    finally:
+        S.search = real
     assert r["cells"] >= 1 and r["rows"] >= 1, r
+    # (2026-12-22) last the metros we lead with, the first of them at the very end: the rows read last are the ones kept
+    from dealfinder import citypages, public
+    from dealfinder.atlas import places
+    slug = lambda n: "/nyc" if n == "New York, NY" else f"/{n[-2:]}/{n[:-4]}".lower().replace(" ", "-")  # noqa: E731
+    assert tuple(map(slug, S.WARM_METROS)) == citypages.BIG and S.WARM_METRO_M >= public.RADIUS_LADDER_MI[-1] * public.MILE_M - 1
+    last = asked[-len(S.WARM_METROS):]
+    want = [places.read(n)["place"] for n in reversed(S.WARM_METROS)]
+    assert [a for a, _ in last] == [(p["lat"], p["lon"]) for p in want] and all(k["_probe"] for _, k in last)
     S.flush_writes()
     assert con.execute("SELECT count(*) FROM requests").fetchone()[0] == n_req, "a warm-up is not a request"
     assert con.execute("SELECT count(*) FROM seen").fetchone()[0] == n_seen
@@ -3544,10 +3608,61 @@ def test_an_outing_word_is_not_read_as_an_unknown_venue_name():
     from dealfinder.atlas import intent as I, search as S
     def name(q):
         return S.unknown_venue(q, I.parse(q, datetime(2026, 12, 21, 18)))
-    for q in ("nightlife deals", "clubs", "birthday deals", "football specials", "rooftop", "outdoor seating", "Nightlife deals"):
+    for q in ("nightlife deals", "clubs", "birthday deals", "football specials", "rooftop", "outdoor seating", "Nightlife deals",
+              "weekday food specials", "weekend specials"):      # (2026-12-22) answered with no deal
         assert name(q) is None, q
-    for q in ("Cafe Sevilla", "Nightlife Lounge", "OTB"):
+    for q in ("Cafe Sevilla", "Nightlife Lounge", "OTB", "the independent"):
         assert name(q) == q, q
+
+
+def test_another_days_deals_fill_a_short_page_only():
+    """(2026-12-22) beside deals that are on, another day's come as `alternatives` where the page has room; a full page
+    has none (they made every answer about 700 characters longer), and the next page still lists them."""
+    b = (36.9105, -115.2406)
+    ids = [venue(b, 90 * i, 0, f"Wing Room {i}", website=f"https://wingroom{i}.example/") for i in range(1, 9)]
+    for i, v in enumerate(ids):
+        deal(v, f"$6 wings at room {i}", dayparts=("dinner",), cats=("food",), tag_items=("wing",), deal_type="special",
+             items=[{"name": "wings", "price": 6}], start="16:00", end="21:00", days=[1] if i < 5 else [3])
+    con.commit()
+    ask = lambda n: S.search(*b, when=on_weekday(b, 1, 18, 0), intent="wings", limit=n, discover=False)  # noqa: E731
+    full, short = ask(5), ask(10)
+    assert len(full["deals"]) == 5 and not full.get("alternatives"), (titles(full), full.get("alternatives"))
+    alts = short.get("alternatives") or []
+    assert len(short["deals"]) == 5 and alts and all(a["alt"] == "next_on" for a in alts), (titles(short), alts)
+
+
+def test_a_page_filled_with_chain_deals_has_no_other_day_or_times_vary_alternatives():
+    """(2026-12-22) the chain deals that top up a happy-hour page count as its rows: a full page carries no `next_on`
+    and no `times_vary` alternatives, a short one does."""
+    b, vs, ds = (36.4105, -115.7406), [], []
+    vary = [{"days": None, "days_basis": "daily", "start_time": None, "end_time": None, "hours_basis": "unstated"}]
+    try:
+        for i, (bk, name, title) in enumerate([("mcd", "McDonald's", "$5 Meal Deal"), ("wen", "Wendy's", "Free fries with any purchase"),
+                                               ("dom", "Domino's", "Half off any pizza"), ("chilis", "Chili's", "")]):
+            vs.append(venue(b, 100 + 60 * i, 40, name, brand=bk, oh="24/7"))
+            con.execute("INSERT OR REPLACE INTO brands (brand_key, name, n_venues) VALUES (?,?,1)", (bk, name))
+            if title:
+                ds.append(deal(None, title, scope="brand", brand=bk, start=None, end=None, dayparts=(), cats=("food",), deal_type="special"))
+        _hh_offer("chilis", "t-hh-chilis", "Happy hour: $3 select beers, $7 tequila classic margarita",
+                  [{"name": "16 oz. bud light", "price": 3.0}, {"name": "tequila classic margarita", "price": 7.0}], vary, "times vary by location")
+        for i, day in enumerate((1, 3)):
+            vs.append(venue(b, 200, 90 * i, f"Fill Room {i}", website=f"https://fillroom{i}.example/"))
+            ds.append(deal(vs[-1], f"Happy hour: ${5 + i} drafts and $3 tacos", cats=("drinks", "food"), days=[day]))
+        con.commit()
+        ask = lambda n: S.search(*b, when=on_weekday(b, 1, 17, 0), intent="happy hour", limit=n, discover=False)  # noqa: E731
+        kinds = lambda r: {a["alt"] for a in r.get("alternatives") or []}  # noqa: E731
+        full, short = ask(4), ask(10)
+        assert len(full["deals"]) == 4 and not kinds(full) & {"next_on", "times_vary"}, (titles(full), kinds(full))
+        assert len(short["deals"]) == 4 and kinds(short) >= {"next_on", "times_vary"}, (titles(short), kinds(short))
+        after = S.search(*b, when=on_weekday(b, 1, 17, 0), intent="happy hour", limit=10, discover=False, exclude=[d["id"] for d in full["deals"]])
+        assert {"Fill Room 1", "Chili's"} <= {d["venue"]["name"] for d in after["deals"]} and full.get("next"), (titles(after), full.get("next"))
+    finally:
+        con.execute("DELETE FROM chain_offer WHERE offer_id LIKE 't-hh-%'")
+        for v in vs:
+            con.execute("DELETE FROM venues WHERE venue_id=?", (v,))
+        for d in ds:
+            con.execute("DELETE FROM deals WHERE deal_id=?", (d,))
+        con.commit()
 
 
 if __name__ == "__main__":

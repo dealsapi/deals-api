@@ -247,6 +247,25 @@ def test_review100_time_first_days_then_closed_is_unclear():
     assert V.closed_days_from_page("(623)555-0120, 0868 tuesday closed mon-sat: 11am - 9:30pm") == [1]
 
 
+def test_a_day_the_page_also_gives_opening_hours_for_is_not_called_closed():
+    """Two places on one page, the bakery's "Tue Closed" beside the house's "Mon - Thurs 7:00 am - 9:00 pm": whose day
+    it is, is unclear. A happy hour, a kitchen or a trivia night on that day says nothing about the doors."""
+    from dealfinder.atlas import discover
+    venue = {"venue_id": "node/1", "addr": None, "website": "https://x.example/"}
+
+    def closed(*pages):
+        return discover.site_facts([(f"https://x.example/{i}", p) for i, p in enumerate(pages)], [venue])["node/1"]["hours"][3]
+    own = "<h3>Hours</h3><p>Mon - Tue: Closed</p><p>Wed - Sun: 11:00 am - 9:00 pm</p>"
+    assert closed(own) == [0, 1]
+    other = "<h3>The Bakery</h3><p>Tuesday: 7:00 am - 2:00 pm</p>"
+    assert closed(own + "<p>Call us for a table or to book the room upstairs, any time you like.</p>" + other) == [0]
+    assert closed(own, other) == [0], "on another page of the site"
+    # a full stop ends the sentence: it is Monday that is closed
+    assert V.closed_days_from_page("the kitchen closes at 10pm and 9pm on sundays. closed mondays.") == [0]
+    assert V.closed_days_from_page("sun. closed mon. 4pm - 9pm") == [6]
+    assert closed(own + "<p>Happy hour Mon - Fri 3pm - 6pm</p><p>Tuesday trivia 7pm - 9pm</p>") == [0, 1]
+
+
 def test_review100_guess_never_runs_past_4am_or_18_hours():
     # Coral Del Mar's happy hour "daily 3-5:30" was read 3pm-5:30am every day; a bakery's "5 - 1pm" 5pm-1pm
     assert V._h_span("3", "5:30") is None

@@ -22,7 +22,7 @@ One HIT line per request (hits-YYYY-MM-DD.jsonl, UTC day), each field from a clo
   st    HTTP status
   cid   daily client code: first 16 hex of HMAC-SHA256(day key, ip + "\\n" + user agent). A new random key each UTC day
   fd    1 on the client's first hit of the day
-  ret   (with fd) 1 when the same IP + user agent was seen on one of the previous RETURN_DAYS days. This needs those
+  ret   (with fd) 1 when the same IP + user agent was seen on one of the previous RETURN_DAYS - 1 days. This needs those
         days' keys, so they are kept RETURN_DAYS days (salts.json, readable by the server's account only) and then
         deleted. While a key exists its codes can be recomputed from a known IP + user agent: pseudonymous, not
         anonymous, until then
@@ -53,7 +53,7 @@ from urllib.parse import parse_qsl
 from . import policy
 
 KEEP_DAYS = 35                   # hit / ask files: five weeks (week-over-week needs two)
-RETURN_DAYS = 7                  # day salts kept this long, so "returning" means "seen in the past 7 days"
+RETURN_DAYS = 7                  # day salts kept this long, so "returning" means "seen in the 6 days before"
 BODY_PEEK = 16 * 1024            # bytes of an MCP request body read for its method / clientInfo
 CHANNELS_PATH = Path(__file__).with_name("channels.json")
 MCP_METHODS = {"initialize", "notifications/initialized", "tools/list", "tools/call", "resources/list",
@@ -64,6 +64,8 @@ _FILE_RX = re.compile(r"^(hits|asks|feedback)-(\d{4}-\d{2}-\d{2})\.jsonl?$")
 
 # set by begin() for one HTTP request: the surface, so note_ask() (called from the search) can say where it came from
 SURFACE: contextvars.ContextVar[str | None] = contextvars.ContextVar("growth_surface", default=None)
+
+FOLLOW_UP = "site-more"          # ?ref= of our own page's repeat of an ask (wider circle, next page): answered, counted nowhere
 
 _lock = threading.Lock()
 # key: (day, folder, code on); salts: day -> key; seen / prev: client code -> its MCP app (name, version) or None
@@ -100,6 +102,7 @@ _UA_FAMILIES = [          # (family, regex on the lower-cased user agent); first
     ("claude", r"claude-user|claude|anthropic"),
     ("gptbot", r"gptbot"),
     ("oai-searchbot", r"oai-searchbot"),
+    ("codex", r"codex"),
     ("chatgpt", r"chatgpt|openai"),
     ("perplexitybot", r"perplexitybot"),
     ("perplexity", r"perplexity"),
@@ -112,10 +115,13 @@ _UA_FAMILIES = [          # (family, regex on the lower-cased user agent); first
     ("smithery", r"smithery"),
     ("glama", r"glama"),
     ("mcp-inspector", r"inspector"),
-    ("meta", r"meta-external|facebookexternalhit|facebot"),
+    ("mistral", r"mistralai"),
+    ("meta", r"meta-external|meta-webindexer|facebookexternalhit|facebot"),
     ("applebot", r"applebot"),
+    ("duckassist", r"duckassist"),
     ("duckduckgo", r"duckduck"),
     ("yandex", r"yandex"),
+    ("ai-other", r"amzn-user|youbot|cohere-ai|deepseek|\bgrok|manus-user|\bgoose/|\bcline\b|opencode"),
     ("bot-other", r"bot\b|crawler|spider|scrapy|ahrefs|semrush|mj12|petal|bytespider|ccbot|amazonbot"),
     ("curl", r"^curl/"),
     ("wget", r"^wget"),
@@ -131,6 +137,20 @@ _UA_RX = [(f, re.compile(rx)) for f, rx in _UA_FAMILIES]
 # crawler families (indexing / training bots, not a person's agent at work): their hits are not counted as clients
 CRAWLERS = frozenset({"claudebot", "gptbot", "oai-searchbot", "perplexitybot", "googlebot", "bingbot", "applebot",
                       "duckduckgo", "yandex", "meta", "bot-other"})
+# THE list of AI assistants and coding agents, {user-agent family: the name /privacy prints}, crawlers of the same companies
+# included: never banked as demand, whatever route they take (via_assistant; serve.Harden sets market.VIA_MCP). A new one needs
+# a family above and a name here. User agents as their makers publish them, read 2026-12-22:
+#   https://docs.mistral.ai/robots  https://duckduckgo.com/duckduckgo-help-pages/results/duckassistbot
+#   https://developers.facebook.com/docs/sharing/webmasters/web-crawlers  https://developers.openai.com/api/docs/bots
+#   https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/default_client.rs (codex_cli_rs)
+# ai-other: names from general knowledge, not checked against a maker's page
+ASSISTANT_NAMES = {"claude": "Claude", "claudebot": "Claude", "chatgpt": "ChatGPT", "gptbot": "ChatGPT",
+                   "oai-searchbot": "ChatGPT", "codex": "Codex", "perplexity": "Perplexity", "perplexitybot": "Perplexity",
+                   "gemini": "Gemini", "mistral": "Mistral", "meta": "Meta AI", "duckassist": "DuckAssist",
+                   "cursor": "Cursor", "vscode": "VS Code and Copilot", "windsurf": "Windsurf",
+                   "mcp-inspector": "MCP Inspector", "smithery": "Smithery", "glama": "Glama",
+                   "ai-other": "some smaller ones"}
+ASSISTANTS = frozenset(ASSISTANT_NAMES)
 AI_CRAWLERS = frozenset({"claudebot", "gptbot", "oai-searchbot", "perplexitybot", "gemini", "meta"})
 
 
@@ -150,7 +170,7 @@ def token(s, n: int = 40) -> str:
     return _TOKEN.sub("-", str(s or "").strip().lower())[:n].strip("-.")
 
 
-_CH: dict = {"mtime": None, "tags": frozenset()}
+_CH: dict = {"mtime": None, "tags": frozenset(), "assistants": frozenset()}
 
 
 def channel_tags() -> frozenset:
@@ -160,7 +180,9 @@ def channel_tags() -> frozenset:
         if _CH["mtime"] != m:
             doc = json.loads(CHANNELS_PATH.read_text())
             _CH.update(mtime=m, tags=frozenset(token(c.get("tag"), 32) for c in doc.get("channels") or []
-                                               if token(c.get("tag"), 32)))
+                                               if token(c.get("tag"), 32)),
+                       assistants=frozenset(token(c.get("tag"), 32) for c in doc.get("channels") or []
+                                            if token(c.get("tag"), 32) and c.get("people") is not True))
     except (OSError, ValueError):
         pass
     return _CH["tags"]
@@ -172,6 +194,25 @@ def channel(raw: str | None) -> str | None:
     if not t:
         return None
     return t if t in channel_tags() else "other"
+
+
+def via_assistant(headers: dict, query: str = "") -> bool:
+    """Did an AI assistant make this request, as far as we can tell: its user agent is on ASSISTANT_NAMES, or it came by a
+    link that carries one of our assistant tags (channels.json, every tag but those marked "people"; such as ref=llms-txt)?"""
+    if ua_family(headers.get("user-agent")) in ASSISTANTS:
+        return True
+    return carried_ref(query) in _CH["assistants"]
+
+
+def carried_ref(query: str) -> str | None:
+    """The registered tag of a query string, for the link to its next page: an assistant tag before any other."""
+    tags = channel_tags()                # reads channels.json when it changed
+    got = [t for k, v in parse_qsl(query or "") if k in ("ref", "src") and (t := token(v, 32)) in tags]
+    return next((t for t in got if t in _CH["assistants"]), got[-1] if got else None)
+
+
+def follow_up(scope: dict) -> bool:
+    return ("ref", FOLLOW_UP) in parse_qsl((scope.get("query_string") or b"").decode("latin-1"))
 
 
 def path_class(path: str) -> str:
@@ -341,7 +382,7 @@ def prune(d: str, now: datetime | None = None) -> list[str]:
         return []
     for name in names:
         m = _FILE_RX.match(name)
-        if m and m.group(2) < cut.isoformat():
+        if m and m.group(2) <= cut.isoformat():
             try:
                 os.unlink(os.path.join(d, name))
                 gone.append(name)
@@ -351,7 +392,7 @@ def prune(d: str, now: datetime | None = None) -> list[str]:
 
 
 def _roll(d: str, now: datetime | None = None) -> str:
-    """Today (UTC). On the first request of a day, or after a start: today's key made if new, keys older than RETURN_DAYS
+    """Today (UTC). On the first request of a day, or after a start: today's key made if new, keys RETURN_DAYS old
     dropped, the earlier days' codes loaded, old files pruned. With the client code off, the keys and codes live in
     memory only (they name the MCP app of a later call) and nothing derived from an IP is written."""
     day, code = _today(now), code_on(now)
@@ -373,7 +414,7 @@ def _new_day(d: str, day: str, code: bool, now: datetime | None) -> str:
             pass
     salts.setdefault(day, secrets.token_hex(32))
     first = (datetime.fromisoformat(day) - timedelta(days=RETURN_DAYS)).date().isoformat()
-    salts = {k: v for k, v in salts.items() if first <= k <= day}
+    salts = {k: v for k, v in salts.items() if first < k <= day}
     if code:
         _save_salts(d, salts)
         prev = {k: _codes_of(d, k) for k in salts if k < day}
@@ -402,7 +443,7 @@ def begin(scope: dict, headers: dict, ip: str | None) -> dict | None:
         path = scope.get("path") or "/"
         q = dict(parse_qsl((scope.get("query_string") or b"").decode("latin-1")))
         ref = channel(q.get("ref") or q.get("src") or mcp_path_tag(path))
-        s = surface(path, headers)
+        s = FOLLOW_UP if follow_up(scope) else surface(path, headers)
         hit = {"s": s, "p": path_class(path), "ua": ua_family(headers.get("user-agent")),
                "_ip": ip or "", "_ua": (headers.get("user-agent") or "")[:400], "_body": bytearray(), "_dir": d}
         if ref:
@@ -433,6 +474,8 @@ def finish(hit: dict | None, status: int | None, internal: bool, now: datetime |
     except Exception:  # noqa: BLE001
         pass
     try:
+        if hit["s"] == FOLLOW_UP:
+            return None
         d = hit.pop("_dir")
         ip, ua, body = hit.pop("_ip"), hit.pop("_ua"), bytes(hit.pop("_body"))
         row = {**hit, "st": int(status or 0), "int": 1 if internal else 0}
