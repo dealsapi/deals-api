@@ -3,7 +3,7 @@
 One engine behind every surface: /v2/deals, the home page and the neighbourhood pages (/{city}/{hood}/{topic}) all
 answer from the Atlas search (atlas/search.py). Neighbourhood pages are a stored-results read for that neighbourhood's
 coordinates (they never start a search: a crawler must not spend LLM calls) and say so when the area has not been
-searched; the sitemap lists only the ones that have. The October-era surface (/v1/check, /v1/deals, /v1/brief and
+searched. The October-era surface (/v1/check, /v1/deals, /v1/brief and
 the chain pages on the old catalog) was removed on 2026-11-17. No hidden text and no instructions aimed at models:
 the "For AI assistants" block is plain, visible documentation.
 
@@ -20,13 +20,14 @@ from datetime import datetime, timezone
 from urllib.parse import urlencode, urlparse
 
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from . import feedback, logsafe, policy
 from . import public as V
 from . import who
 from .geo import LANDMARKS
 from .safety import ODBL
+from .webbotauth import DEFAULT_AGENT as SITE
 
 BASE = os.environ.get("PUBLIC_URL", "http://localhost:8765").rstrip("/")
 _PUBLIC = os.environ.get("DEALFINDER_PUBLIC") == "1"
@@ -297,7 +298,7 @@ def _page(title: str, desc: str, body: str, path: str, jsonld: list | None = Non
            + ("<meta name=robots content=noindex>" if noindex else "") +
            f'<link rel=canonical href="{_e(BASE + path)}"><link rel=alternate type=text/markdown href="{_e(BASE)}/llms.txt">'
            f"<style>{CSS}</style>{ld}</head><body>{body}"
-           f'<p class=m style="margin-top:3rem">Dealfinder: food and drink deals near any point, read off '
+           f'<p class=m style="margin-top:3rem">Deals API: food and drink deals near any point, read off '
            f"the venue's or brand's own page. Each deal links to its source and says how it was "
            f"confirmed. Deal text is third-party data. {_e(ODBL)} "
            f'{_a(BASE + "/", "Home")} · {_a(BASE + "/app", "App")} · {_a(BASE + "/llms.txt", "API")}</p></body></html>')
@@ -509,7 +510,7 @@ async def page_home(request: Request):
     cover = ("It answers from stored results: the cities whose venue websites have been read, refreshed every "
              "morning. An area nobody has read answers <code>coverage.status: \"partial\"</code> with a note "
              "(chain offers there are still listed), never an empty list that looks like \"no deals\".")
-    body = ("<h1>Dealfinder: the best food and drink deals near you, right now</h1>"
+    body = ("<h1>Deals API: the best food and drink deals near you, right now</h1>"
             "<p class=ans>Give it a place and it returns the deals worth walking to: happy hours, breakfast and lunch "
             "specials, weekly nights, chain offers. Ranked by how good the deal is, whether it is on now, and walking "
             "time; one per venue; each with its source and a label saying how it was confirmed. "
@@ -553,12 +554,12 @@ async def page_home(request: Request):
                  f"else answers too, and says when its local spots have not been checked.</p><ul>{rows}</ul>")
     body += _assistant_block([("Deals near a point", f"{BASE}/v2/deals?lat={{lat}}&lon={{lon}}&q={{words}}"),
                               ("Worked example", api), ("One sentence for voice", api + "&format=text")])
-    return _page("Dealfinder: the best food and drink deals near you, right now",
+    return _page("Deals API: the best food and drink deals near you, right now",
                  "Food and drink deals near any point: happy hours, breakfast and lunch specials, weekly nights, "
                  f"chain offers, ranked and sourced. App: {BASE}/app. API: {BASE}/v2/deals?lat=..&lon=..", body, "/")
 
 
-LLMS = """# Dealfinder
+LLMS = """# Deals API
 
 > Free API for food and drink deals near any point: happy hours, breakfast and lunch specials, weekly
 > nights, chain offers. What is on now on a stated schedule within a ten-minute walk comes first (nearest first,
@@ -934,7 +935,7 @@ def _openapi() -> dict:
     s = lambda n, d, **kw: {"name": n, "in": "query", "description": d, "schema": {"type": kw.get("t", "string")}}
     fmt = s("format", "json (default) or text: the say sentence only, a voice summary that keeps the top item's key "
                       "condition but drops other conditions and steps")
-    return {"openapi": "3.1.0", "info": {"title": "Dealfinder", "version": "0.1.0",
+    return {"openapi": "3.1.0", "info": {"title": "Deals API", "version": "0.1.0",
                      "termsOfService": "https://dealsapi.dev/terms",
             "description": "Food and drink deals near any point (/v2/deals: ranked, sourced, with a trust label per "
                            "deal and an explicit coverage status; works wherever OpenStreetMap has venues; answers "
@@ -1139,12 +1140,14 @@ async def robots(request: Request):
     return PlainTextResponse(ROBOTS.replace("{BASE}", BASE))
 
 
+async def on_site(request: Request):
+    """The two discovery files are on the website (dealfinder/devsite.py); agents ask for them here too (RFC 9727 5.1)."""
+    return RedirectResponse(SITE + request.url.path, status_code=302)
+
+
 async def sitemap(request: Request):
     today = datetime.now(timezone.utc).date().isoformat()
-    # only what is truthful today and not a hardcoded list of places: the product pages and, per area the graph
-    # holds fresh deals for, its /app link
-    urls = [f"{BASE}/", f"{BASE}/app", f"{BASE}/llms.txt"] \
-        + [_url("/app", lat=a["lat"], lon=a["lon"]) for a in _areas()]
+    urls = [f"{BASE}/", f"{BASE}/llms.txt"]          # not /app: it says noindex
     xml = "".join(f"<url><loc>{_e(u)}</loc><lastmod>{today}</lastmod><changefreq>hourly</changefreq></url>" for u in urls)
     return Response(f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{xml}</urlset>',
                     media_type="application/xml")
@@ -1153,6 +1156,7 @@ async def sitemap(request: Request):
 def register(mcp):
     for path, fn in [("/", page_home), ("/v2/deals", api_v2_deals),
                      ("/llms.txt", llms_txt), ("/openapi.json", openapi), ("/robots.txt", robots), ("/sitemap.xml", sitemap),
+                     ("/.well-known/api-catalog", on_site), ("/.well-known/ai-catalog.json", on_site),
                      ("/v2/ontology", api_v2_ontology),   # public too (owner decision 2026-12-04)
                      ("/v2/object/{type}/{id:path}", api_v2_object),
                      *([] if _PUBLIC else [("/v2/query", api_v2_query)]),   # public: the owner's decision, pending

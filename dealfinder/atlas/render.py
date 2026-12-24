@@ -16,13 +16,17 @@ Only ever:
 - every sub-request checked, and every redirect hop of it: livefetch.blocked (private hosts, delivery platforms,
   login paths), a host resting from a refusal, and robots.txt for its host (the same robots cache and rules as verify._get); images, media and
   fonts are never requested;
+- every connection goes through PublicProxy, which connects to the very address it checked (public only, as every plain
+  fetch), and the browser runs in its own sandbox: when that cannot start there is no render, never one without it;
 - a bot challenge or a refusal on the render is reported and the plain body kept: no evasion, no retry.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -43,11 +47,73 @@ HUNG_REST_S = 7 * 86400      # a page that hung is read as plain text this long,
 SKIP_TYPES = frozenset({"image", "media", "font"})
 
 
+class PublicProxy:
+    """The browser's only way out: a CONNECT proxy on loopback that opens each connection with livefetch.PublicOnlyBackend
+    (resolve, refuse any answer not public or on our own network, connect to the checked address, ports 80 and 443 only). Playwright sends route.fetch and
+    Chromium's own connections through it, plain http too. TLS stays between the browser and the site."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        self.server = asyncio.run_coroutine_threadsafe(asyncio.start_server(self._serve, "127.0.0.1", 0), self.loop).result()
+        self.url = f"http://127.0.0.1:{self.server.sockets[0].getsockname()[1]}"
+
+    async def _serve(self, reader, writer):
+        from .. import livefetch as lf
+        up = None
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 15)
+            method, target, _ = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ")
+            host, _, port = target.rpartition(":")
+            if method != "CONNECT" or lf.blocked(f"https://{target}/"):
+                return
+            up = await lf.PublicOnlyBackend().connect_tcp(host, int(port), timeout=15)
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+
+            async def out():
+                while data := await reader.read(65536):
+                    await up.write(data)
+
+            async def back():
+                while data := await up.read(65536):
+                    writer.write(data)
+                    await writer.drain()
+            both = [asyncio.ensure_future(out()), asyncio.ensure_future(back())]
+            try:
+                await asyncio.wait(both, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for t in both:
+                    t.cancel()
+                await asyncio.gather(*both, return_exceptions=True)
+        except Exception:  # noqa: BLE001 - refused or broken: the connection just closes and the request fails
+            pass
+        finally:
+            writer.close()
+            if up:
+                with contextlib.suppress(Exception):
+                    await up.aclose()
+
+    def close(self):
+        async def end():
+            self.server.close()
+            rest = asyncio.all_tasks() - {asyncio.current_task()}
+            for t in rest:
+                t.cancel()
+            await asyncio.gather(*rest, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(end(), self.loop).result(10)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(10)
+        if not self.thread.is_alive():
+            self.loop.close()
+
+
 class Renderer:
     """One headless browser for a batch of renders. Use as a context manager; render(url) -> dict."""
 
     def __init__(self):
-        self._pw = self._browser = None
+        self._pw = self._browser = self._proxy = None
         self._robots: dict[str, bool] = {}
         self._ex = ThreadPoolExecutor(1)          # async livefetch calls run off Playwright's own loop
         self.stats = {"rendered": 0, "requests": 0, "blocked_robots": 0, "blocked_other": 0, "skipped_type": 0,
@@ -55,8 +121,16 @@ class Renderer:
 
     def __enter__(self):
         from playwright.sync_api import sync_playwright
-        self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.launch(headless=True)
+        try:
+            self._proxy = PublicProxy()
+            self._pw = sync_playwright().start()
+            # WebRTC is the one thing that would go round a proxy (UDP): only through it, so not at all
+            self._browser = self._pw.chromium.launch(headless=True, chromium_sandbox=True, proxy={"server": self._proxy.url},
+                                                     args=["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
+            self._browser.new_page().close()         # a sandbox that cannot start shows only here
+        except BaseException:
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *exc):
@@ -66,6 +140,8 @@ class Renderer:
         finally:
             if self._pw:
                 self._pw.stop()
+            if self._proxy:
+                self._proxy.close()
             self._ex.shutdown(wait=False)
 
     def _async(self, coro_fn):
@@ -281,6 +357,7 @@ def upgrade(got: dict[str, dict], want: set[str], res: dict | None = None, rende
             r = renderer or Renderer().__enter__()
         except Exception as ex:  # noqa: BLE001 - playwright missing or the browser will not start
             st["error"] = f"{type(ex).__name__}: {str(ex)[:120]}"
+            print(f"  !! RENDER: no browser, thin pages are read as they are: {st['error']}", file=sys.stderr, flush=True)
             return
         started.append(1)
         try:

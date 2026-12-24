@@ -114,11 +114,23 @@ async def _read(get, root: str) -> tuple[set, str | None]:
 
 
 def _keep(con, bk: str, got: set, now: str) -> str:
-    """Store a list read whole: 'ok', or 'held' when it lost more than a fifth since the last read."""
-    old = con.execute("SELECT n, held FROM chain_list WHERE brand_key=?", (bk,)).fetchone()
+    """Store a list read whole: 'ok', or 'held' when it lost more than a fifth since the last read. What came and went goes
+    into place_change; a branch has left the list only when a second read misses it too. That is not "closed"."""
+    old = con.execute("SELECT n, held, entries, missing FROM chain_list WHERE brand_key=?", (bk,)).fetchone()
     held = int(bool(old) and len(got) < KEEP_SHARE * old[0])      # (a held list's own length is what the second must match)
-    con.execute("INSERT OR REPLACE INTO chain_list (brand_key, n, held, entries, read_at, tried_at) VALUES (?,?,?,?,?,?)",
-                (bk, len(got), held, json.dumps(sorted(got)), now, now))
+    was, gone = ({tuple(e) for e in json.loads(x or "[]")} for x in (old[2:] if old else ("", "")))
+    # the same state, town and house number under another street spelling is the same branch
+    new = got - was - gone
+    respelled = {e for e in (was | gone) - got if e[:3] in {x[:3] for x in new}}
+    new = {e for e in new if e[:3] not in {x[:3] for x in respelled}}
+    was, gone = was - respelled, gone - respelled
+    left, missing = set() if held else gone - got, was - got
+    if not was or min(len(new), len(missing)) > (1 - KEEP_SHARE) * len(was):       # the first read, or the chain spells its pages anew
+        new, left, gone, missing = set(), set(), set(), set()
+    for e in sorted(new | left):
+        store.place_change(con, bk, "branch", e if e in left else None, None if e in left else e, seeds()[bk], now)
+    con.execute("INSERT OR REPLACE INTO chain_list (brand_key, n, held, entries, read_at, tried_at, missing) VALUES (?,?,?,?,?,?,?)",
+                (bk, len(got), held, json.dumps(sorted(got)), now, now, json.dumps(sorted((missing | gone) - got - left))))
     return "held" if held else "ok"
 
 
@@ -154,7 +166,7 @@ def read_due(con, limit: int = 3) -> dict[str, str]:
                 now = store.now_iso()
                 res[bk] = why or _keep(con, bk, got, now)
                 if why:
-                    con.execute("INSERT INTO chain_list VALUES (?, 0, 0, '[]', '', ?) ON CONFLICT(brand_key) DO UPDATE SET "
+                    con.execute("INSERT INTO chain_list (brand_key, n, entries, read_at, tried_at) VALUES (?, 0, '[]', '', ?) ON CONFLICT(brand_key) DO UPDATE SET "
                                 "tried_at=excluded.tried_at", (bk, now))
                 con.commit()
                 await asyncio.sleep(GAP_S)

@@ -4,7 +4,8 @@ Why (docs/DECISIONS.md "Market-data bank"): the public server answers from a sna
 ops/atlas-public-snapshot.sh replaces every 2 hours and every morning, so its `requests` and `demand_cell` rows are
 thrown away with the copy. The privacy policy (https://dealsapi.dev/privacy) lets us sell aggregated,
 de-identified demand statistics made from requests received on or after the policy's effective date. This module banks
-one coarse event per public ask so those statistics can be made later; `jobs market-export` makes them.
+one coarse event per public ask so those statistics can be made later; `jobs market-export` makes them, once keep.KEEP
+clears them for sale.
 
 What one event holds (nothing else, by construction):
   hour            the UTC hour of the ask, "YYYY-MM-DDTHH:00Z" (never minutes or seconds)
@@ -62,12 +63,14 @@ import re
 import threading
 from datetime import datetime, timedelta, timezone
 
+from .. import nolink
 from ..policy import POLICY_EFFECTIVE, POLICY_VERSION  # the one date the legal pages and the data code share
 
 GRID_DEG = 0.02                  # the release grid (privacy policy). Never finer here
 _GRID_PER_DEG = 50               # 1 / GRID_DEG, as an integer so the snap has no float drift
 KEEP_MONTHS = 24                 # bank rows: up to 24 months (privacy page); aggregates past k: no limit
 FIELDS = ("hour", "area", "lat", "lon", "kind", "n_deals", "coverage", "policy_version")
+EXPORT = ("area", "lat_sw", "lon_sw", "grid_deg", "hour_of_week_utc", "kind", "asks", "mean_deals", "zero_share")
 _COVERAGE_RX = re.compile(r"^[a-z_]{1,24}$")
 _FILE_RX = re.compile(r"^bank-(\d{4})-(\d{2})\.jsonl$")
 _LOCK = threading.Lock()
@@ -260,6 +263,8 @@ def _append(d: str, ev: dict) -> bool:
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
             try:
                 _prepare(path, 0o644)
+                if os.fstat(fd).st_size + len(line) > nolink.MAX_BYTES:
+                    return False
                 os.write(fd, line)
             finally:
                 os.close(fd)
@@ -315,7 +320,7 @@ def read_bank(d: str, policy: str | None = None):
     for name in sorted(os.listdir(d)):
         if not re.fullmatch(r"bank-\d{4}-\d{2}\.jsonl", name):
             continue
-        with open(os.path.join(d, name), encoding="utf-8") as fh:
+        with nolink.opened(os.path.join(d, name)) as fh:
             for raw in fh:
                 try:
                     ev = json.loads(raw)
@@ -367,6 +372,8 @@ def export(bank: str, out: str | None = None, k: int = 10, policy: str | None = 
     import csv
     import io
     import sys
+    from .keep import check_export
+    check_export("market-export", EXPORT, ())
     if k < 1:
         raise ValueError("k must be at least 1")
     # only rows of the policy in force unless one is named; and, whatever is named, no row from before the date from which
@@ -388,8 +395,7 @@ def export(bank: str, out: str | None = None, k: int = 10, policy: str | None = 
         text = json.dumps(res, indent=1)
     else:
         buf = io.StringIO()
-        cols = ["area", "lat_sw", "lon_sw", "grid_deg", "hour_of_week_utc", "kind", "asks", "mean_deals", "zero_share"]
-        w = csv.DictWriter(buf, fieldnames=cols)
+        w = csv.DictWriter(buf, fieldnames=EXPORT)
         w.writeheader()
         w.writerows(res["cells"])
         text = buf.getvalue()

@@ -1,11 +1,11 @@
 """Atlas consumer page: GET /app (docs/ATLAS.md "Consumer page").
 
-One mobile-first page, no build step: this module serves the HTML shell and the two files in atlas/static/
-(app.css, app.js) from our own origin. The page calls GET /v2/deals itself. serve.py gives /app a narrow CSP
+One mobile-first page, no build step: this module serves the HTML shell and the files in atlas/static/
+(app.css, app.js, theme.js) from our own origin. The page calls GET /v2/deals itself. serve.py gives /app a narrow CSP
 (script-src 'self'; style-src 'self'; connect-src 'self') and allows geolocation for this route only; there is no
 inline script, no inline style, no third-party origin and no cookie.
 
-    register(mcp)   adds /app, /app/static/app.css, /app/static/app.js, /app/static/icon.svg
+    register(mcp)   adds /app, /app/static/app.css, app.js, theme.js, icon.svg and logo.svg, and /favicon.ico
 
 Everything the page shows comes from /v2/deals JSON and is written with textContent (never innerHTML); links are
 limited to http(s) URLs in app.js. The only dynamic values in the HTML shell are the asset version hashes.
@@ -37,7 +37,10 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, Response
 
 STATIC = Path(__file__).resolve().parent / "static"
-FILES = {"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "icon.svg": "image/svg+xml"}
+LOGO = STATIC.parents[2] / "site" / "assets" / "logo.svg"      # the website's own header pin: one copy of it
+FILES = {"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+         "theme.js": "text/javascript; charset=utf-8", "icon.svg": "image/svg+xml", "logo.svg": "image/svg+xml",
+         "favicon.ico": "image/x-icon"}      # icon.svg at 32 and 48 pixels; dealsapi.dev serves the same file (devsite.py)
 # "Order online" makes the ask a channel ask (find mode: app / online / pickup / delivery offers first); it combines
 # with a typed craving ("order online" + "pizza")
 CHIPS = [("", "Now"), ("breakfast", "Breakfast"), ("brunch", "Brunch"), ("lunch", "Lunch"), ("happy hour", "Happy hour"),
@@ -104,11 +107,11 @@ def page_html() -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Deals API: food and drink deals near you</title>
 <meta name="description" content="The best food and drink deals near you right now: happy hours, breakfast and lunch specials, each with its source.">
-<meta name="theme-color" content="#c4c7c9" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0c0d0e" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#c4c7c9">
 <meta name="robots" content="noindex">
 <link rel="icon" href="/app/static/icon.svg?v={_version('icon.svg')}" type="image/svg+xml">
 <link rel="stylesheet" href="/app/static/app.css?v={_version('app.css')}">
+<script src="/app/static/theme.js?v={_version('theme.js')}"></script>
 <script src="/app/static/app.js?v={_version('app.js')}" defer></script>
 </head>
 <body>
@@ -169,11 +172,11 @@ async def page(request: Request):
 
 
 async def static(request: Request):
-    name = request.path_params.get("name", "")
+    name = request.path_params.get("name", "favicon.ico")
     if name not in FILES:
         return PlainTextResponse("not found", status_code=404)
     try:
-        body = (STATIC / name).read_bytes()
+        body = (LOGO if name == "logo.svg" else STATIC / name).read_bytes()
     except OSError:
         return PlainTextResponse("not found", status_code=404)
     return Response(body, media_type=FILES[name], headers={"Cache-Control": "public, max-age=3600"})
@@ -182,3 +185,4 @@ async def static(request: Request):
 def register(mcp) -> None:
     mcp.custom_route("/app", methods=["GET"])(page)
     mcp.custom_route("/app/static/{name}", methods=["GET"])(static)
+    mcp.custom_route("/favicon.ico", methods=["GET"])(static)

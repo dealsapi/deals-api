@@ -773,6 +773,9 @@ def propose(con, brand_key: str, proposals: list[dict], page_texts: dict[str, st
         if match and match["offer_id"] in locked:
             res["owner_locked"] += 1
             continue
+        if match and _release_unnamed(con, match["offer_id"]):          # held as unnamed, and a brand job read it again
+            match["checked_at"] = store.now_iso()
+            con.execute("UPDATE chain_offer SET checked_at=? WHERE offer_id=?", (match["checked_at"], match["offer_id"]))
         if match and chain_repair.terms_on():
             lifted = chain_repair.reviewer_lifted(con, match["offer_id"])
             if lifted:                   # (review of #149) a limit a reviewer lifted is not put back by the page's words
@@ -1021,6 +1024,7 @@ def recheck(con, page_texts: dict[str, str] | None = None, fetch: bool = True, t
     offer with a queued change (a first-sight add, a gate removal) is never promoted here: only its check date moves.
     An offer whose price the page puts beside weekdays the offer lacks is 'days_conflict': not confirmed, queued.
     brand_key: that chain's offers only (a brand job's own pages). Offers the owner decided keep their status."""
+    from .. import livefetch as lf
     from . import watch
     today = today or store.now_iso()[:10]
     # (2026-11-27, after #78) first, the offers the `deals` table has ended or only third parties state
@@ -1101,6 +1105,12 @@ def recheck(con, page_texts: dict[str, str] | None = None, fetch: bool = True, t
         if x is None:
             continue
         own, read, v = x["own"], x["read"], x["v"]
+        if any(v.values()):                       # its page says something of it: the count starts again
+            con.execute("DELETE FROM chain_offer_change WHERE offer_id=? AND kind='unnamed'", (o["offer_id"],))
+            _release_unnamed(con, o["offer_id"])
+        elif read and len(read) == len(own) and \
+                not any(lf.challenge_of(200, {}, texts[s["url"]]) for s in read):
+            _note_unnamed(con, o, [s["url"] for s in read], res)
         if not read:
             res["unread"] += 1
             _do_not_ask_hold(con, o, own, pending, res)
@@ -1159,6 +1169,36 @@ def recheck(con, page_texts: dict[str, str] | None = None, fetch: bool = True, t
                        "embedded_only: not in the page's visible text (still served)", "queued")
     con.commit()
     return res
+
+
+# (2026-12-23) An offer alone on its page was "unread" for ever once the page dropped it. UNNAMED_CHECKS reads over
+# UNNAMED_SPAN_D days (every weekday passed once) that name none of it hold it from serving; nothing is ended. A page
+# that names it again, or a brand job that reads it again, serves it; chain-override wins.
+UNNAMED_CHECKS, UNNAMED_SPAN_D = 3, 7
+
+
+def _note_unnamed(con, o: dict, urls: list[str], res: dict) -> None:
+    from . import chain_repair, holds
+    oid, today = o["offer_id"], store.now_iso()[:10]
+    if holds.row_key(con, chain_repair.HOLD_PREFIX + oid):
+        return
+    days = {r[0] for r in con.execute("SELECT day FROM chain_offer_change WHERE offer_id=? AND kind='unnamed' AND at>?",
+                                      (oid, str(o.get("checked_at") or "")))}
+    if today not in days:
+        log_change(con, oid, o["brand_key"], "unnamed", None, {"urls": urls}, "page_reader", None,
+                   "its own pages were read and none names it", "noted", "rules")
+        days.add(today)
+    span = (datetime.fromisoformat(max(days)) - datetime.fromisoformat(min(days))).days
+    if len(days) >= UNNAMED_CHECKS and span >= UNNAMED_SPAN_D:
+        holds.put(con, chain_repair.HOLD_PREFIX, oid, json.dumps({"kind": "unnamed", "at": store.now_iso()}))
+        res["unnamed_held"] = res.get("unnamed_held", 0) + 1
+
+
+def _release_unnamed(con, offer_id: str) -> bool:
+    from . import chain_repair, holds
+    r = holds.row_key(con, chain_repair.HOLD_PREFIX + offer_id)
+    return bool(r) and json.loads(r[0]).get("kind") == "unnamed" and \
+        holds.drop(con, chain_repair.HOLD_PREFIX, offer_id)
 
 
 def _do_not_ask_hold(con, o: dict, own: list[dict], pending: set, res: dict) -> None:
@@ -1509,6 +1549,7 @@ def override(con, offer_id: str, status: str, note: str | None = None) -> None:
     log_change(con, offer_id, o["brand_key"], "override", {"status": o["status"]}, {"status": status}, "owner", None,
                "owner decision", "approved", "owner", note)
     con.execute("UPDATE chain_offer SET status=?, updated_at=? WHERE offer_id=?", (status, store.now_iso(), offer_id))
+    _release_unnamed(con, offer_id)
     con.commit()
 
 
@@ -1569,6 +1610,11 @@ def daily_diff(con, day: str | None = None) -> str:
     served = dict(con.execute("SELECT status, COUNT(*) FROM chain_offer GROUP BY status").fetchall())
     head = (f"# Chain offers {day}\n\nServed now: {served.get('active', 0)} active, {served.get('uncertain', 0)} "
             f"uncertain (labelled, never first); {served.get('excluded', 0)} excluded and never served.")
+    from . import chain_repair
+    live = {r[0] for r in con.execute("SELECT offer_id FROM chain_offer WHERE status IN ('active','uncertain')")}
+    gone = sorted(k for k, kind in chain_repair.held(con).items() if kind == "unnamed" and k in live)
+    if gone:
+        head += f"\n\n{len(gone)} held, their page no longer names them: {', '.join(f'`{k}`' for k in gone)}"
     if not rows:
         return head + "\n\nNo changes."
 

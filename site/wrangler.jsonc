@@ -1,4 +1,6 @@
-// dealsapi.dev: home page, bot page (/bot) and the signed Web Bot Auth key directory. Free tier Workers static assets.
+// dealsapi.dev: home page, bot page (/bot) and the signed Web Bot Auth key directory. Workers Paid plan (static files are
+// free and unlimited; each Worker run counts), with a spending limit: past it Cloudflare refuses every Worker on the account,
+// and what needs no Worker stays up (https://developers.cloudflare.com/workers/platform/spend-management/, read 2026-12-23).
 // Build the assets first (python -m dealfinder.webbotauth site), then deploy: see site/README in docs/VERIFIED-BOT.md.
 {
   "name": "dealsapi-site",
@@ -13,7 +15,8 @@
   "assets": {
     "directory": "../data/bot-site",
     "binding": "ASSETS",
-    "run_worker_first": true,
+    // the pages need worker.js; no other file does (their headers: webbotauth.static_headers)
+    "run_worker_first": ["/*", "!/assets/*", "!/.well-known/*", "!/*.txt", "!/*.json", "!/*.xml", "!/*.css", "!/*.png", "!/*.svg", "!/*.ico"],
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "404-page"
   }

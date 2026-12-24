@@ -34,7 +34,7 @@ venues_stub.geocode_place = lambda text: None
 sys.modules["dealfinder.atlas.venues"] = venues_stub
 
 from dealfinder import policy  # noqa: E402
-from dealfinder.atlas import market as M, search as S, store  # noqa: E402
+from dealfinder.atlas import keep as K, market as M, search as S, store  # noqa: E402
 
 SHIPPED = (M.POLICY_EFFECTIVE, M.POLICY_VERSION)
 
@@ -203,23 +203,32 @@ def test_cli_market_export():
     _fill(d, 4, *NYC, None, after)
     out = TMP / "export.csv"
 
+    cleared = ("import sys; from dealfinder.atlas import jobs, keep as K; "
+               "K.KEEP['market-export'] = K.KEEP['market-export']._replace(sale='sell'); sys.exit(jobs.main(sys.argv[1:]))")
+
     def run(*a):
-        p = subprocess.run([sys.executable, "-m", "dealfinder.atlas.jobs", "market-export", "--bank", str(d), *a], cwd=ROOT,
+        p = subprocess.run([sys.executable, "-c", cleared, "market-export", "--bank", str(d), *a], cwd=ROOT,
                            env={**os.environ}, capture_output=True, text=True, timeout=120)
         assert p.returncode == 0, p.stderr[-2000:]
         return p.stdout
+    p = subprocess.run([sys.executable, "-m", "dealfinder.atlas.jobs", "market-export", "--bank", str(d), "--out", str(out)], cwd=ROOT,
+                       env={**os.environ}, capture_output=True, text=True, timeout=120)
+    assert p.returncode and "not cleared for sale" in p.stderr and not out.exists(), "refused as things stand"
     summary = json.loads(run("--out", str(out)).strip().splitlines()[-1])
     assert summary == {"k": 10, "cells": 1, "suppressed_cells": 1, "suppressed_asks": 4, "refused_before_effective": 20,
                        "out": str(out)}, summary
     assert [(r["kind"], r["asks"]) for r in csv.DictReader(out.open())] == [("drinks", "11")]
     assert len(json.loads(run("--k", "4", "--format", "json"))["cells"]) == 2
     assert json.loads(run("--k", "1", "--format", "json", "--policy-version", "2026-12-15"))["cells"] == []
-    M.POLICY_EFFECTIVE = ""
+    M.POLICY_EFFECTIVE, real = "", K.KEEP["market-export"]
+    K.KEEP["market-export"] = real._replace(sale="sell")
     try:
         M.export(str(d))
         raise AssertionError("exported with no effective date")
-    except ValueError:
-        pass
+    except ValueError as e:
+        assert "effective date" in str(e)
+    finally:
+        K.KEEP["market-export"] = real
 
 
 def test_an_ask_is_banked_through_search():

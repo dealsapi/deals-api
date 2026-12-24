@@ -127,6 +127,85 @@ def test_recheck_leaves_unread_offers_alone():
     assert con.execute("SELECT status FROM chain_offer WHERE offer_id='a1'").fetchone()[0] == "active"
 
 
+def _page(*lines: str) -> str:
+    """A page long enough to be read: different sentences (the reader keeps a repeated block once)."""
+    words = [f"Restaurant {i} serves food cooked to order, with friendly staff and parking." for i in range(30)]
+    return "<html><body>" + "".join(f"<p>{x}</p>" for x in [*lines, *words]) + "</body></html>"
+
+
+def test_an_offer_its_page_stops_naming_is_held_after_a_week_and_comes_back():
+    """(2026-12-23) Alone on its page, an offer was "unread" for ever once the page dropped it."""
+    quote = "Get the $6 Meal Deal: a sandwich, hash browns and a medium coffee"
+    bare, names, real_now = _page(), _page(quote), store.now_iso
+    wall = "<html><head><title>Just a moment...</title></head><body>" + _page() + "</body></html>"
+    con = fresh_db()
+    brand_row(con, "a1", "$6 Meal Deal", 6.0, quote=quote)
+    C.migrate(con)
+    ids = lambda: {d["deal_id"] for d in C.served(con, ["examplechain"])}  # noqa: E731
+
+    def read(day, page=bare):
+        store.now_iso = lambda: f"2026-12-{day:02d}T12:00:00+00:00"
+        return C.recheck(con, {URL: page} if page else {}, fetch=False)
+
+    def start(at="2026-11-20"):
+        con.execute("DELETE FROM chain_offer_change")
+        con.execute("UPDATE chain_offer SET checked_at=?", (at + "T00:00:00+00:00",))
+
+    try:
+        start()
+        for day in (1, 2, 3, 7):
+            read(day)
+        assert ids() == {"a1"}, "four reads inside a week"
+        for day in (8, 9, 10):
+            read(day, wall), read(day, None)
+        assert ids() == {"a1"}, "a bot wall and a failed read count for nothing"
+        assert read(8)["unnamed_held"] == 1 and ids() == set()
+        assert con.execute("SELECT status FROM chain_offer").fetchone()[0] == "active", "held, never ended"
+        assert "`a1`" in C.daily_diff(con, "2026-12-08")
+        read(9, names)
+        assert ids() == {"a1"}, "named again, served again"
+        for day in (10, 14, 18):
+            read(day)
+        assert ids() == set()
+        C.override(con, "a1", "active")
+        read(30)
+        assert ids() == {"a1"}, "the owner decided"
+        # a brand job that reads it again serves it
+        con = fresh_db()
+        brand_row(con, "a1", "$6 Meal Deal", 6.0, quote=quote)
+        C.migrate(con)
+        start()
+        for day in (1, 4, 8):
+            read(day)
+        assert ids() == set()
+        C.propose(con, "examplechain", [C.proposal_from_deal(con, dict(con.execute("SELECT * FROM deals").fetchone()))],
+                  {URL: names}, "page_reader")
+        assert ids() == {"a1"}
+        # named weakly once a week ('window'), bare the other days: never held
+        con = fresh_db()
+        brand_row(con, "a1", "$6 Meal Deal", 6.0, quote=quote)
+        C.migrate(con)
+        start()
+        real_judge = C.judge_against_page
+        C.judge_against_page = lambda o, q, raw: "window" if raw == names else None
+        try:
+            for day in range(1, 22):
+                read(day, names if day % 7 == 1 else bare)
+                assert ids() == {"a1"}, day
+        finally:
+            C.judge_against_page = real_judge
+        # an offer on its page on Tuesdays only (2026-12-01, -08, -15 are Tuesdays)
+        con = fresh_db()
+        brand_row(con, "a1", "$6 Meal Deal", 6.0, quote=quote)
+        C.migrate(con)
+        start()
+        for day in range(1, 22):
+            read(day, names if day % 7 == 1 else bare)
+            assert ids() == {"a1"}, day
+    finally:
+        store.now_iso = real_now
+
+
 def test_propose_add_goes_to_review_on_first_sight_even_when_on_the_page():
     """(review of PR #37) Checkers' "BOGO available on burgers and sandwiches" is on its page, but only as a sign-up
     offer: page words prove the words are there, not who they apply to. Every new offer is uncertain + queued."""

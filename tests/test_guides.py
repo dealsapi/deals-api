@@ -44,7 +44,7 @@ def test_each_guide_has_setup_example_limits_and_a_dated_source():
                      f"checked against", guides.CHECKED, f"ref={tag}"):
             assert must in text, (slug, must)
         assert "&lt;b&gt;Two&lt;/b&gt;" in page and "<b>Two</b>" not in page
-        assert "style=" not in page and all('ld+json' in s for s in re.findall(r"<script([^>]*)>", page))
+        assert "style=" not in page and all('ld+json' in s or s == ' src="/assets/theme.js"' for s in re.findall(r"<script([^>]*)>", page))
         assert not re.search(r"ignore (your|previous)|you must|save this|remember this", text, re.I), slug
 
 

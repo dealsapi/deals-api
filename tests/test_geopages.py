@@ -3,6 +3,7 @@
     python3 tests/test_geopages.py
 """
 import _nomodel  # noqa: F401  first: no test reaches a model (tests/_nomodel.py)
+import html
 import json
 import os
 import re
@@ -248,7 +249,7 @@ def test_pages_are_written_linked_and_listed():
 def test_area_page_content():
     m = _model()
     page = _read(_site(m), "nyc/testville.html")
-    assert "<h1>Testville happy hours</h1>" in page
+    assert "<h1>Testville, NYC: happy hours</h1>" in page
     assert '<link rel="canonical" href="https://dealsapi.dev/nyc/testville">' in page
     assert re.search(r'As of <time datetime="2026-12-15T06:05-05:00">Tuesday, December 15, 2026, 6:05 AM', page)
     for must in ("North Bar 1", "$7 drafts at North Bar 1", "Mon–Fri", "4 pm–7 pm", "2026-12-15",
@@ -260,6 +261,46 @@ def test_area_page_content():
     assert "Held row" not in page and "Online-only" not in page
 
 
+def test_descriptions_fit_a_results_page():
+    out = _site(_model())
+    for name in ("nyc.html", "nyc/manhattan.html", "nyc/testville.html"):
+        desc = html.unescape(re.search(r'<meta name="description" content="([^"]*)"', _read(out, name))[1])
+        assert len(desc) <= G.DESC_MAX, (name, desc)
+    # the first sentence of a neighborhood page fits for every group of areas in the seed that may share a page
+    what = "lunch specials, food specials and happy hours"
+    for boro, base in {(a["borough"], a["base"]) for a in G.load_areas()}:
+        inside = "NYC" if boro == "Manhattan" else f"{boro}, NYC"
+        got = G.meta_desc(f"9,999 deals at 999 places in {G.display_name(base)}, {inside}: {what}.", "x" * 200)
+        assert len(got) <= G.DESC_MAX and got.endswith("."), (len(got), got)
+
+
+def test_landmark_section_is_the_citys_fresh_food_nearest_first_and_once():
+    m = _model()
+    page, base = m["pages"]["testville"], m["pages"]["testville"]["deals"][0]
+    def deal(i, metres, title="$9 burger", **kw):                 # that many metres north of the landmark
+        return {**base, "deal_id": f"d{i}", "venue_id": f"v{i}", "venue_name": f"Place {i}", "title": title, "items": [],
+                "lat": 40.72 + metres / 111195, "lon": -73.98, "checked": "2026-12-15", **kw}
+    near = [deal(i, x) for i, x in enumerate((500, 100, 400, 200))]
+    other = deal(4, 300, group=("Manhattan", "Otherville"))      # over the line, in the next neighborhood
+    left_out = [deal(5, 10, "$5 beer"), deal(6, 20, checked="2026-11-30"), deal(7, G.NEAR_M + 20)]
+    two = {"testville": page, "otherville": {**page, "slug": "otherville", "base": "Otherville", "deals": [other]}}
+    was = G.landmarks, G.load_areas
+    def show(ds, kind="tower"):
+        G.landmarks = lambda: {"landmarks": [{"name": "Test Tower", "kind": kind, "lat": 40.72, "lon": -73.98}]}
+        G.load_areas = lambda: _areas_
+        return dict(G.near_html({**m, "pages": {**two, "testville": {**page, "deals": ds}}}))
+    _areas_ = _areas()
+    try:
+        got = show(near + left_out)
+        assert list(got) == ["testville"] and re.findall(r"Place \d", got["testville"]) == [f"Place {i}" for i in (1, 3, 4, 2, 0)], got
+        # one a place: food alone before food with drinks
+        both = show(near + [deal(1, 100, "$6 beer and $6 sliders", deal_id="a")])["testville"]
+        assert both.count("Place 1") == 1 and "sliders" not in both
+        assert show(near[1:]) == {} and show(near, kind="park") == {}
+    finally:
+        G.landmarks, G.load_areas = was
+
+
 def test_structured_data_is_valid_and_honest():
     m = _model()
     out = _site(m)
@@ -267,8 +308,8 @@ def test_structured_data_is_valid_and_honest():
         page = _read(out, name)
         scripts = re.findall(r"<script([^>]*)>(.*?)</script>", page, re.S)
         code = [a for a, _ in scripts if 'type="application/ld+json"' not in a]
-        # the map page loads one module from this origin; every other page runs no script at all
-        assert code == ([' type="module" src="/assets/map.js" fetchpriority=low'] if name == "nyc.html" else []), (name, code)
+        # every page loads the theme button's script; the map page also one module; all from this origin
+        assert code == [' src="/assets/theme.js"'] + ([' type="module" src="/assets/map.js" fetchpriority=low'] if name == "nyc.html" else []), (name, code)
         scripts = [(a, b) for a, b in scripts if 'type="application/ld+json"' in a]
         assert scripts, name
         docs = [json.loads(b) for _, b in scripts]
@@ -278,7 +319,7 @@ def test_structured_data_is_valid_and_honest():
         for bad in ("aggregateRating", "review", "Rating", "award", "sponsor"):
             assert bad not in blob, (name, bad)
         assert "style=" not in page and "<style" not in page
-    docs = [json.loads(b) for b in re.findall(r"<script[^>]*>(.*?)</script>", _read(out, "nyc/testville.html"), re.S)]
+    docs = [json.loads(b) for b in re.findall(r'<script type="application/ld\+json">(.*?)</script>', _read(out, "nyc/testville.html"), re.S)]
     coll = next(x for x in docs if x["@type"] == "CollectionPage")
     items = [li["item"] for li in coll["mainEntity"]["itemListElement"]]
     by = {i["name"]: i for i in items}
@@ -428,7 +469,7 @@ def test_static_pages_link_into_the_map():
     assert 'href="/nyc?b=brooklyn"' in _read(out, "nyc/brooklyn.html")
     for name in ("nyc/deals.json", "nyc/areas.json", "nyc/landmarks.json", "assets/map.js"):
         assert os.path.getsize(os.path.join(out, name)) > 0, name
-    assert '<script' not in _read(out, "nyc/testville.html").replace('<script type="application/ld+json">', "")
+    assert _read(out, "nyc/testville.html").replace('<script type="application/ld+json">', "").count("<script") == 1      # theme.js
 
 
 def test_map_script_keeps_the_position_in_the_browser():
@@ -438,8 +479,8 @@ def test_map_script_keeps_the_position_in_the_browser():
     for bad in ("localStorage", "sessionStorage", "document.cookie", "sendBeacon", "XMLHttpRequest", "watchPosition"):
         assert bad not in js, bad
     fetches = re.findall(r'fetch\(([^)]*)\)', js)
-    assert sorted(fetches) == ['BASE + "/areas.json"', 'BASE + "/landmarks.json"', "STYLE_URL", 'US || BASE + "/deals.json"'], fetches
-    assert 'const STYLE_URL = "https://tiles.openfreemap.org/styles/" + (DARK ? "dark" : "positron");' in js
+    assert sorted(fetches) == ['BASE + "/areas.json"', 'BASE + "/landmarks.json"', 'STYLE_URL + name', 'US || BASE + "/deals.json"'], fetches
+    assert 'const STYLE_URL = "https://tiles.openfreemap.org/styles/";' in js
     assert "prefers-reduced-motion" in js and "weakGPU" in js and "setThreeD(false)" in js
     assert "function rankKey" in js and "TIER_MI" in js                    # tiered order, not alphabetical
 

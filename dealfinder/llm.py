@@ -14,7 +14,7 @@ Ollama server (ATLAS_OLLAMA_URL, default http://127.0.0.1:11434) running ATLAS_O
 Ollama's structured `format`. Web-search runs and every other alias (the Sonnet checkers) stay on the backend above.
 A local call is never refused by the subscription's usage latch (it uses none of it). See docs/eval/LOCAL-MODEL-*.md.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, re, subprocess, sys, tempfile, time
 
 MODEL = "haiku"
 # ids checked against the claude-api skill's model table (cached 2026-11-03) on 2026-11-09
@@ -56,13 +56,28 @@ def _refuse_in_test_mode() -> None:
 # Search only (WebFetch denied too): pages are read by our fetcher alone (docs/ATLAS.md "Agents search, we read").
 # Flags checked against `claude --help` (Claude Code 2.1.322) on 2026-11-17. Not --bare: it skips OAuth/keychain,
 # i.e. the subscription login this backend runs on.
+# (2026-12-23) Text only: --restricted and CLAUDE_CODE_DISABLE_ATTACHMENTS each keep the CLI from expanding an "@path"
+# in the prompt, and text_only() breaks the form itself, so neither depends on the other or on the CLI's version
+# (checked on Claude Code 2.1.355).
+_AT_PATH = re.compile(r"""@(?=["'`“”‘’]|~|\.{0,2}[/\\]|file:)""", re.I)
+_AT_WORD = re.compile(r"@\S+")
 DENIED_TOOLS = "Bash,Read,Write,Edit,NotebookEdit,Glob,Grep,WebFetch"
+
+
+def text_only(prompt: str) -> str:
+    """The prompt with "@/path", "@~", "@../path" and '@"path"' written "@ ...": plain words to the CLI. An address, a
+    handle, a price and a link stay as they are. Pure."""
+    def climbs(m):                       # "@a/../x": every "@" before the last "../" of its word; one pass, any length
+        w = m.group(0)
+        i = max(w.rfind("../"), w.rfind("..\\"))
+        return w if i < 0 else w[:i].replace("@", "@ ") + w[i:]
+    return _AT_PATH.sub("@ ", _AT_WORD.sub(climbs, prompt))
 
 
 def _cli_cmd(schema: dict, model: str, web: bool, effort: str | None = None) -> list[str]:
     tools = "WebSearch" if web else ""
     cmd = ["claude", "-p", "--model", model, "--tools", tools, "--disallowedTools", DENIED_TOOLS,
-           "--setting-sources", "", "--no-session-persistence", "--strict-mcp-config",
+           "--setting-sources", "", "--no-session-persistence", "--strict-mcp-config", "--restricted",
            *_output_format(), "--json-schema", json.dumps(schema)]
     if web:
         cmd += ["--allowedTools", tools]
@@ -85,6 +100,7 @@ def _cli_env() -> dict:
     its system prompt and leaves an empty ~/.claude/projects/<temp dir>/memory behind (checked 2026-11-17)."""
     env = {k: v for k, v in os.environ.items() if k != "ATLAS_TOKEN"}
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    env["CLAUDE_CODE_DISABLE_ATTACHMENTS"] = "1"
     # (2026-12-21) one-off calls never read the 1-hour prompt cache they paid to write; an operator's own value wins
     env.setdefault("FORCE_PROMPT_CACHING_5M", "1")
     return env
@@ -117,7 +133,7 @@ def _cli(prompt: str, schema: dict, model: str, web: bool, timeout: int, meta: d
     t0 = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix="dealfinder-agent-") as cwd:
-            p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=cwd,
+            p = subprocess.run(cmd, input=text_only(prompt), capture_output=True, text=True, timeout=timeout, cwd=cwd,
                                env=_cli_env())
     except subprocess.TimeoutExpired as e:
         raise LLMError("timeout") from e

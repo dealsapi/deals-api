@@ -489,10 +489,32 @@ def refusal_words(ladder=None, short: bool = False) -> str:
                     f"; after that we ask once every {steps[-1]}")
 
 
+def static_headers() -> str:
+    """The `_headers` rules of the files served without site/worker.js (site/wrangler.jsonc). Shared values: site/headers.json."""
+    with open(os.path.join(REPO, "site", "headers.json"), encoding="utf-8") as f:
+        h = json.load(f)
+    csp = "Content-Security-Policy"
+    catalog, ai_catalog = "/.well-known/api-catalog", "/.well-known/ai-catalog.json"
+    rules = [("/*", {**h["security"], csp: h["csp"]}),
+             ("/*.txt", {"Content-Type": "text/plain; charset=utf-8"}),
+             # the discovery files' media types (dealfinder/devsite.py api_catalog, ai_catalog); RFC 9727 asks for the Link
+             (catalog, {"Content-Type": 'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"', "Link": h["link"]}),
+             (ai_catalog, {"Content-Type": "application/ai-catalog+json", "Link": h["link"]}),
+             # a worker runs under the policy of its own script, not the page's: MapLibre's fetches the map tiles
+             ("/assets/maplibre-gl-worker.mjs", {"! " + csp: None, csp: h["csp_map"]}),
+             # the picture in our email signature: its address stays the same, so mail programs may keep it for 30 days
+             ("/assets/logo-email.png", {"Cache-Control": "public, max-age=2592000"}),
+             ("/favicon.ico", {"Cache-Control": "public, max-age=3600"}),
+             # machine-readable documents any client may fetch from a browser
+             *((p, {"Access-Control-Allow-Origin": "*"}) for p in
+               ("/openapi.json", "/tools.json", "/llms.txt", "/llms-full.txt", DIRECTORY_PATH, catalog, ai_catalog))]
+    return "".join(f"{path}\n" + "".join(f"  {k}\n" if v is None else f"  {k}: {v}\n" for k, v in hs.items()) for path, hs in rules)
+
+
 def build_site(out_dir: str | None = None, agent: str | None = None, key=None, contact: str | None = None,
                now: float | None = None, digest: bool = True) -> dict:
     """Write the static site hosted at the agent origin (site/ deploys it to Cloudflare): the signed key directory, a
-    `_headers` file (Workers static assets / Pages / Netlify syntax) carrying its media type and signature, the bot
+    `_headers` file (Workers static assets syntax) carrying its media type and signature and static_headers(), the bot
     information page at BOT_PAGE_PATH (bot.html: /bot answers 200) and the home page (index.html)."""
     out_dir = out_dir or SITE_DIR
     agent = check_agent(agent or agent_url() or "")
@@ -506,11 +528,9 @@ def build_site(out_dir: str | None = None, agent: str | None = None, key=None, c
     with open(os.path.join(out_dir, DIRECTORY_PATH.lstrip("/")), "wb") as f:
         f.write(body)
     with open(os.path.join(out_dir, "_headers"), "w") as f:
-        f.write(DIRECTORY_PATH + "\n" + "".join(f"  {k}: {v}\n" for k, v in hdrs.items()))
+        f.write(DIRECTORY_PATH + "\n" + "".join(f"  {k}: {v}\n" for k, v in hdrs.items()) + static_headers())
     with open(out_dir.rstrip("/") + ".directory-headers.txt", "w") as f:   # beside the folder: not deployed
         f.write("".join(f"{k}: {v}\n" for k, v in hdrs.items()))
-    with open(out_dir.rstrip("/") + ".directory-headers.json", "w") as f:  # the same, for site/worker.js
-        json.dump(hdrs, f, indent=1)
     from dealfinder.livefetch import UA as ua       # the page shows the label the code sends, never a copy
     contact = contact or os.environ.get("ATLAS_CONTACT") or DEFAULT_CONTACT
     with open(PAGE_TEMPLATE) as f:

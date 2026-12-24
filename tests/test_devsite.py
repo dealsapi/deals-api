@@ -1,5 +1,6 @@
 """dealsapi.dev developer site (dealfinder/devsite.py): offline build from the in-repo tool registry, no network."""
 import _nomodel  # noqa: F401  first: no test reaches a model (tests/_nomodel.py)
+import html
 import json
 import os
 import re
@@ -34,6 +35,12 @@ def _build():
     return out
 
 
+def _worker_js():
+    """site/worker.js with headers.json written into it: node runs it from the command line, where it has no folder."""
+    js = Path(REPO, "site", "worker.js").read_text()
+    return js.replace('import HEADERS from "./headers.json";', f"const HEADERS = {Path(REPO, 'site', 'headers.json').read_text()};")
+
+
 def _read(out, name):
     with open(os.path.join(out, name)) as f:
         return f.read()
@@ -50,6 +57,22 @@ def test_invite_to_write_in():
     assert d.INVITE.format(email="{HELLO}") in " ".join(web.LLMS.split())     # filled in when served
 
 
+def test_home_links_the_topic_pages_it_is_given():
+    topics = [("Lunch specials", [("/nyc/lunch-specials", "NYC"), ("/ca/x/lunch-specials", "X")]), ("Kids eat free", [])]
+    got = d.hungry_html([("/nyc", "New York City")], topics)
+    assert re.findall(r'href="([^"]+)"', got) == ["/nyc", "/cities", "/nyc/lunch-specials", "/ca/x/lunch-specials"], got
+    assert "Kids eat free" not in got                                  # no page, no line
+
+
+def test_one_public_name():
+    out = _build()
+    for root, _, files in os.walk(out):
+        for f in files:
+            if f.endswith((".html", ".txt", ".json", ".md")):
+                text = re.sub(r"<!--.*?-->|python3? -m \S+", "", _read(root, f), flags=re.S)
+                assert not re.search(r"dealfinder(?!-(live|atlas))", text, re.I), f
+
+
 def test_every_page_and_document_is_written():
     out = _build()
     for name in ("index.html", "quickstart.html", "reference.html", "coverage.html", "limits.html", "data.html",
@@ -58,12 +81,12 @@ def test_every_page_and_document_is_written():
         assert os.path.getsize(os.path.join(out, name)) > 0, name
 
 
-def test_pages_run_no_script_and_carry_canonical_and_description():
+def test_pages_run_only_the_theme_script_and_carry_canonical_and_description():
     out = _build()
     for name, path in (("index.html", "/"), ("quickstart.html", "/quickstart"), ("privacy.html", "/privacy")):
         page = _read(out, name)
         scripts = re.findall(r"<script([^>]*)>", page)
-        assert all('type="application/ld+json"' in s for s in scripts), name
+        assert [s for s in scripts if 'type="application/ld+json"' not in s] == [' src="/assets/theme.js"'], name
         assert f'<link rel="canonical" href="{d.SITE}{path}">' in page
         assert '<meta name="description"' in page and "<title>" in page
         assert "style=" not in page and "<style" not in page   # CSP style-src 'self' only
@@ -122,7 +145,7 @@ def test_privacy_discloses_the_map_script_location_and_tile_provider():
     the visitor's position stays in the browser and where it is sent (owner's wording, 2026-12-22), and must name the tile provider that sees IP addresses."""
     p = re.sub(r"\s+", " ", _read(_build(), "privacy.html"))
     assert "runs no scripts" not in p
-    for words in ("The home page and the city map pages run a script for the map and search", "The other pages run none",
+    for words in ("The home page and the city map pages run a script for the map and search", "script for the \"Dark mode\" setting", "is not sent to us",
                   "On the city maps, your position is used only in your browser. It is not sent to us.",
                   'only when you press "Use my location"', "for the searches you make there until you type a place or close the page", "The home page doesn't store it",
                   "the link contains the spot you searched from",
@@ -255,6 +278,69 @@ def test_robots_allows_all_and_points_to_the_sitemap():
     assert f"<loc>{d.SITE}/quickstart</loc>" in s and f"<loc>{d.SITE}/bot</loc>" in s
 
 
+def test_the_discovery_files_name_only_what_we_run():
+    """RFC 9727 and the AI Catalog with the MCP Server Card (SEP-2127): valid, and the same facts as the registry entry."""
+    out = _build()
+    cat = json.loads(_read(out, ".well-known/api-catalog"))["linkset"]
+    assert [c["anchor"] for c in cat] == [d.API + "/v2/deals", d.MCP_URL]
+    assert cat[0]["service-desc"][0]["href"] == d.API + "/openapi.json"
+    entry, = json.loads(_read(out, d.AI_CATALOG[1:]))["entries"]
+    card, reg = entry["data"], json.loads(Path(REPO, "site", "mcp-registry", "server.json").read_text())
+    assert entry["type"] == "application/mcp-server-card+json" and card["remotes"][0]["url"] == d.MCP_URL + "/ai-catalog"
+    assert {k: v for k, v in card.items() if k not in ("$schema", "remotes")} == \
+        {k: v for k, v in reg.items() if k not in ("$schema", "remotes")}
+    assert len(card["description"]) <= 100 and "tools" not in card            # the card's schema; tools come from the server
+    robots = _read(out, "robots.txt")
+    assert robots.count("\nAllow: /\nContent-Signal: search=yes, ai-input=yes\n") == 2 and "ai-train" not in robots
+
+
+def test_the_favicon_is_the_logo_for_both_hosts():
+    from dealfinder.atlas import webapp
+    ico = Path(_build(), "favicon.ico").read_bytes()
+    assert ico == (webapp.STATIC / "favicon.ico").read_bytes() and ico[:4] == b"\0\0\1\0"
+    assert Path(REPO, "site", "brand", "icon-32.png").read_bytes() in ico                                    # not a second drawing
+    assert Path(REPO, "site", "brand", "icon.svg").read_bytes() == (webapp.STATIC / "icon.svg").read_bytes()
+
+
+def test_every_page_has_a_markdown_copy_with_the_same_words():
+    out = _build()
+    pages = [re.sub(r"^/$", "/index", p) for p in re.findall(rf"<loc>{d.SITE}(/[^<]*)</loc>", _read(out, "sitemap.xml"))]
+    for p in pages:
+        if p != "/bot":                                     # webbotauth's page: no copy, the HTML answers
+            md = _read(out, p[1:] + ".md")
+            assert "OpenStreetMap contributors" in md and "<" not in md.split("```")[0], p
+            assert html.unescape(re.search(r"<h1[^>]*>([^<]+)", _read(out, p[1:] + ".html"))[1]).strip() in md, p
+
+
+def test_the_worker_serves_markdown_on_request_and_names_the_catalogs():
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        return
+    js = _worker_js()
+    js += """
+const have = { "/": "text/html", "/nyc": "text/html", "/bot": "text/html", "/index.md": "text/markdown", "/nyc.md": "text/markdown" };
+const ASSETS = { fetch: async (r) => { const t = have[new URL(r.url).pathname];
+  return new Response("x", { status: t ? 200 : 404, headers: { "Content-Type": t || "text/html" } }); } };
+const MD = "text/markdown, text/html, */*";
+for (const [p, accept] of [["/", "text/html"], ["/", MD], ["/nyc/", MD], ["/nyc.md", "*/*"], ["/bot", MD], ["/nope", MD],
+    ["/nyc", "TEXT/Markdown"], ["/nyc", "text/markdown;q=0"], ["/nyc", "text/markdown; Q=0.0, */*"], ["/nyc", "text/html, text/markdown;q=0.5"],
+    ["/nyc", "text/html;q=0.5, text/markdown"]]) {
+  const r = await worker.fetch(new Request("https://dealsapi.dev" + p, { headers: { Accept: accept } }), { ASSETS });
+  const link = r.headers.get("Link") || "";
+  console.log([p, r.status, r.headers.get("Content-Type"), r.headers.get("Vary") || "-", link.includes('rel="api-catalog"'),
+               (/<([^>]*)>; rel="canonical"/.exec(link) || [])[1] || "-"].join(" | "));
+}"""
+    got = subprocess.run(["node", "--input-type=module", "-e", js.replace("export default {", "const worker = {")],
+                         capture_output=True, text=True, timeout=30)
+    md, page = "text/markdown; charset=utf-8 | Accept | true", "text/html; charset=utf-8 | Accept | true | -"
+    assert got.stdout.splitlines() == [
+        f"/ | 200 | {page}", f"/ | 200 | {md} | https://dealsapi.dev/", f"/nyc/ | 200 | {md} | https://dealsapi.dev/nyc",
+        f"/nyc.md | 200 | {md} | https://dealsapi.dev/nyc", f"/bot | 200 | {page}",
+        f"/nope | 404 | {page}", f"/nyc | 200 | {md} | https://dealsapi.dev/nyc", *[f"/nyc | 200 | {page}"] * 3,
+        f"/nyc | 200 | {md} | https://dealsapi.dev/nyc"], got.stdout + got.stderr
+
+
 def test_llms_txt_follows_the_format_and_full_text_has_every_page():
     out = _build()
     t = _read(out, "llms.txt")
@@ -269,7 +355,7 @@ def test_no_personal_or_secret_material_in_output():
     out = _build()
     for root, _dirs, names in os.walk(out):
         for name in names:
-            if name.endswith((".png", ".woff2")):
+            if name.endswith((".png", ".woff2", ".ico")):
                 continue
             text = _read(root, name)
             assert "/Users/" not in text and "BEGIN PRIVATE" not in text and "Bearer " not in text, name
@@ -284,14 +370,35 @@ def test_trim_example_keeps_two_deals_and_says_how_many_more():
     assert t["trace"] == {"ms": 3}
 
 
-def test_worker_sets_security_headers_and_keeps_the_directory_headers():
-    with open(os.path.join(REPO, "site", "worker.js")) as f:
-        js = f.read()
-    for h in ("Strict-Transport-Security", "X-Content-Type-Options", "Content-Security-Policy",
-              "frame-ancestors 'none'", "X-Frame-Options", "Referrer-Policy", "DIRECTORY_HEADERS"):
-        assert h in js
-    assert "script-src" not in js.split("const CSP =")[1].split(";\n")[0]   # default-src 'none' covers script
-    assert "font-src 'self'" in js.split("const CSP =")[1].split(";\n")[0]   # the self-hosted fonts load everywhere
+def test_only_the_pages_run_the_worker_and_every_other_file_has_the_same_headers():
+    """(2026-12-23) Worker runs are counted against a spending limit; files served without one are free and stay up past it."""
+    import fnmatch
+    shared = json.loads(Path(REPO, "site", "headers.json").read_text())
+    assert {"Strict-Transport-Security", "X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy"} <= set(shared["security"])
+    assert "frame-ancestors 'none'" in shared["csp"] and "font-src 'self'" in shared["csp"]
+    assert "script-src" not in shared["csp"]                                 # default-src 'none' covers script
+    js = Path(REPO, "site", "worker.js").read_text()
+    assert "HEADERS.security" in js and "HEADERS.csp;" in js and "default-src" not in js      # no second copy
+    first = json.loads(re.search(r'"run_worker_first": (\[[^\]]*\])', Path(REPO, "site", "wrangler.jsonc").read_text())[1])
+    assert first[0] == "/*" and all(x.startswith("!/") for x in first[1:])
+    out = _build()
+    for root, _dirs, names in os.walk(out):
+        for name in names:
+            path = "/" + os.path.relpath(os.path.join(root, name), out)
+            free = any(fnmatch.fnmatch(path, x[1:]) for x in first[1:])
+            assert free == (not path.endswith((".html", ".md"))), path
+    from dealfinder import webbotauth
+    rules = webbotauth.static_headers()
+    for k, v in {**shared["security"], "Content-Security-Policy": shared["csp"]}.items():
+        assert f"  {k}: {v}\n" in rules.split("/*.txt\n")[0], k
+    assert f"/assets/maplibre-gl-worker.mjs\n  ! Content-Security-Policy\n  Content-Security-Policy: {shared['csp_map']}\n" in rules
+    assert all(len(line) < 2000 for line in rules.splitlines())              # Cloudflare's limit for a line
+
+
+def test_markdown_tables_have_a_header_row_and_one_line_per_row():
+    t = d.to_text("<main><p>Before</p><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><th colspan=2>x</th></tr>"
+                  "<tr><td>one<br>two | <a href='/nyc'>l</a></td><td><p>three</p></td></tr></table>After</main>")
+    assert t == "Before\n\n| A | B |\n|---|---|\n| x |\n| one two \\| [l](https://dealsapi.dev/nyc) | three |\n\nAfter\n", t
 
 
 def test_a_page_that_is_gone_sends_people_to_the_page_above_it():
@@ -300,8 +407,7 @@ def test_a_page_that_is_gone_sends_people_to_the_page_above_it():
     import subprocess
     if not shutil.which("node"):
         return
-    with open(os.path.join(REPO, "site", "worker.js")) as f:
-        js = re.sub(r"^import DIRECTORY_HEADERS.*$", "const DIRECTORY_HEADERS = {};", f.read(), flags=re.M)
+    js = _worker_js()
     js += """
 const have = new Set(["/nyc", "/tx/houston", "/tx/houston/taco-tuesday"]);
 const ASSETS = { fetch: async (r) => new Response("x", { status: have.has(new URL(r.url).pathname) ? 200 : 404 }) };
@@ -321,10 +427,10 @@ for (const p of ["/tx/houston/taco-tuesday", "/tx/houston/oyster-deals", "/nyc/k
 def test_only_the_map_page_runs_script_and_only_from_this_origin():
     with open(os.path.join(REPO, "site", "worker.js")) as f:
         js = f.read()
-    csp_map = js.split("const CSP_MAP =")[1].split(";\n")[0]
+    csp_map = json.loads(Path(REPO, "site", "headers.json").read_text())["csp_map"]
     assert "script-src 'self';" in csp_map and "unsafe-inline" not in csp_map and "unsafe-eval" not in csp_map
-    assert "connect-src 'self' ${TILES}" in csp_map and 'const TILES = "https://tiles.openfreemap.org";' in js
-    assert "tile.openstreetmap.org" not in js                      # OSMF's tile policy rules out this use
+    assert "connect-src 'self' https://tiles.openfreemap.org;" in csp_map
+    assert "tile.openstreetmap.org" not in js + csp_map                      # OSMF's tile policy rules out this use
     from dealfinder import citypages
     listed = json.loads(re.search(r"const MAP_PATHS = new Set\((\[[^\]]*\])", js)[1])
     assert listed == list(citypages.MAPS)                          # the pages with a map, and nothing else
@@ -332,7 +438,6 @@ def test_only_the_map_page_runs_script_and_only_from_this_origin():
     assert 'const HOME = new Set(["/", "/index", "/index.html"])' in js and f'const API = "{d.API}";' in js
     home = js.split("const CSP_HOME =")[1].split(";\n")[0]
     assert home.startswith(" CSP_MAP") and home.count("${API}") == 2 and "https://" not in home
-    assert 'const MAP_WORKER = "/assets/maplibre-gl-worker.mjs"' in js   # a worker runs under its own CSP
     assert 'replace("geolocation=()", "geolocation=(self)")' in js and "if (mapped)" in js
 
 

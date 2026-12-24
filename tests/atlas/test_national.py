@@ -333,6 +333,33 @@ def test_the_feed_gives_the_next_areas_under_the_same_stops():
         O.run_parallel, O.morning_busy, jobs.backup_db = real
 
 
+def test_the_weekly_share_stops_a_hold_in_progress():
+    """(2026-12-22) The share passed while areas are being read: run_parallel's stop_if says so and no Claude call starts
+    after it (before, only the next area waited: those being read went on for the rest of the hold)."""
+    from dealfinder import llm
+    from dealfinder.atlas import jobs
+    fresh_db()
+    _queue(4)
+    real = (O.run_parallel, O.morning_busy, jobs.backup_db, N.weekly_share_stop)
+    used, real_stop = [10.0], N.weekly_share_stop
+    seen = []
+
+    def fake_rp(specs, stop_if=None, **kw):
+        seen.append((stop_if(), llm.claude_paused()))
+        used[0] = 99.0
+        seen.append((stop_if(), llm.claude_paused()))
+        return {"areas": {}, "sites_read": 0, "stopped": "usage_limit"}      # (the pause reads as one to the slices)
+    try:
+        N.weekly_share_stop = lambda out, log: real_stop(out, log, meter=lambda: {"used_pct": used[0]})
+        O.run_parallel, O.morning_busy, jobs.backup_db = fake_rp, (lambda con=None: None), (lambda *a, **k: "b.db")
+        r = N.run(parallel=2, log=lambda *_: None, report=False, quiet="off")
+        assert seen[0] == (None, None) and seen[1][0] == "weekly_share" and seen[1][1] == r["weekly_share"], seen
+        assert r["stopped"] == "weekly_share" and r["batches"] == 1, r
+    finally:
+        O.run_parallel, O.morning_busy, jobs.backup_db, N.weekly_share_stop = real
+        llm.resume_claude()
+
+
 def test_quiet_window_parsing():
     assert N.in_quiet(datetime(2026, 1, 1, 23, 30), "23:00-01:00") and N.in_quiet(datetime(2026, 1, 1, 0, 30), "23:00-01:00")
     assert not N.in_quiet(datetime(2026, 1, 1, 12, 0), "23:00-01:00") and not N.in_quiet(datetime(2026, 1, 1, 3), "off")
@@ -342,7 +369,7 @@ def test_quiet_window_parsing():
 def test_shell_loop_backs_off_and_stops_after_max_restarts():
     import subprocess
     fake = TMP / "fakepy.sh"
-    fake.write_text("#!/bin/sh\necho run >> \"$ATLAS_LOG_DIR/runs.txt\"\nexit 1\n")
+    fake.write_text("#!/bin/sh\necho run $(ps -o ni= -p $$) >> \"$ATLAS_LOG_DIR/runs.txt\"\nexit 1\n")
     fake.chmod(0o755)
     logs = TMP / "nlogs"
     env = {**os.environ, "ATLAS_PYTHON": str(fake), "ATLAS_LOG_DIR": str(logs), "ATLAS_NATIONAL_LOOP": "1",
@@ -351,7 +378,9 @@ def test_shell_loop_backs_off_and_stops_after_max_restarts():
     rc = subprocess.run(["/bin/zsh", str(ROOT / "ops" / "atlas-national.sh")], env=env, timeout=60).returncode
     assert rc == 1
     log = (logs / "national.log").read_text()
-    assert (logs / "runs.txt").read_text().count("run") == 3, log
+    runs = (logs / "runs.txt").read_text().split()
+    assert runs.count("run") == 3, log
+    assert min(int(n) for n in runs[1::2]) > os.nice(0), "the crawl runs behind the live API"
     assert "failed run 1 of 3: retrying in 0s" in log and "3 failed runs in a row: the loop stops" in log, log
 
 

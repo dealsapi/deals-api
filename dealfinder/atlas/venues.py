@@ -3577,7 +3577,7 @@ def set_site_hours(con, venue_id: str, spec: str, url: str, sure: bool | None = 
     """Store hours read from the venue's own page and mark them in meta 'hours:<venue_id>':
       {"src": "site", "url", "at"[, "osm": the map's value]}                  believed: serving may cut a deal's
             window to them. The page states them twice alike (`sure` True), or once and the map has none;
-      {"src": "osm", "agree": "site", "url", "at"}                             the page and the map agree (within an
+      {"src": "osm", "agree": "site", "url", "at", "said": the page's hours}   the page and the map agree (within an
             hour, same closed days): the map's string stays in venues.opening_hours (returns False), and the mark
             says the venue's own page backs it: as believable as src 'site';
       {"src": "site_doubt", "doubt": true, "why", ...}                        stored, not to be relied on: the
@@ -3594,11 +3594,17 @@ def set_site_hours(con, venue_id: str, spec: str, url: str, sure: bool | None = 
     if old and str(old.get("src") or "site") == "osm":
         osm = had or None
     info = {"src": "site", "url": url[:300], "at": store.now_iso()}
+    # the same page gives other hours, both readings believed. Never the map's words: where page and map agreed, the mark's
+    # `said`. (A better reader of ours on an unchanged page looks the same and is logged too.)
+    before = had if old and str(old.get("src") or "site") == "site" else (old or {}).get("said")
+    if before and not old.get("doubt") and old.get("url") == info["url"] and _week(before) != _week(spec) and \
+            sure is not False and (sure or not osm or not hours_differ(str(osm), spec)):
+        store.place_change(con, venue_id, "hours", before, spec, info["url"], info["at"], old.get("at"))
     if osm:
         info["osm"] = str(osm)[:300]
     if osm and not hours_differ(str(osm), spec):
         # the page and the map say the same: the map's string stays, with a mark that the venue's own page agrees
-        mark = {"src": "osm", "agree": "site", "url": url[:300], "at": store.now_iso()}
+        mark = {"src": "osm", "agree": "site", "url": url[:300], "at": store.now_iso(), "said": spec}
         if closed:
             mark.update(closed=sorted({int(d) for d in closed if 0 <= int(d) <= 6}), closed_own=True)
         if had != str(osm):

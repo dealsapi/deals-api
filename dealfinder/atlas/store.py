@@ -468,6 +468,7 @@ TYPED_FAMILIES = (
     ("hold_programme:", "hold", ("subject", "kind"), ("deal", "programme")),       # residue: nothing reads it
     ("hold_venue_closed:", "hold", ("subject", "kind"), ("venue", "venue_closed")),  # residue: nothing reads it
     ("chain_hold:", "hold", ("subject", "kind"), ("chain_offer", "chain")),
+    ("hold_price:", "hold", ("subject", "kind"), ("price", "takedown")),   # menu_items.takedown: <place_id>:<name printed>
     ("hours:", "venue_hours", (), ()),
     ("closure:", "venue_closure", (), ()),
     ("closed_days:", "venue_closed_days", (), ()),
@@ -486,7 +487,7 @@ _TYPED_COLS = {          # column -> JSON path(s) of the meta value, first prese
                      ("at", ("$.at",))),
 }
 TYPED_DDL = """
--- (2026-12-09, plan PR 20) a serving hold, typed. subject deal | chain_offer | venue; kind: the meta family (unpriced,
+-- (2026-12-09, plan PR 20) a serving hold, typed. subject deal | chain_offer | venue | price; kind: the meta family (unpriced,
 -- terms, not_deal, branch, programme, venue_closed, chain); cause: the family's own class / cause / kind field;
 -- detail: the whole JSON value as written. Kept equal to meta by the meta_* triggers until plan PR 21.
 CREATE TABLE IF NOT EXISTS hold (
@@ -508,7 +509,8 @@ CREATE TABLE IF NOT EXISTS venue_closed (
 -- (2026-12-22, no bump) a chain's own list of its branches (atlas/chain_lists.py; entries: JSON [state, town, number, street])
 CREATE TABLE IF NOT EXISTS chain_list (
   brand_key TEXT PRIMARY KEY, n INTEGER NOT NULL, held INTEGER DEFAULT 0, entries TEXT NOT NULL,
-  read_at TEXT NOT NULL, tried_at TEXT NOT NULL);
+  read_at TEXT NOT NULL, tried_at TEXT NOT NULL,
+  missing TEXT);                        -- entries the last read no longer had: a second read without one says it left
 """
 
 
@@ -567,6 +569,39 @@ CREATE TABLE IF NOT EXISTS adjudication (
   a_verdict TEXT, a_reason TEXT, b_verdict TEXT, b_reason TEXT, b_quote TEXT, by TEXT, at TEXT NOT NULL);
 """
 SCHEMA += ADJ_DDL
+# (2026-12-23, atlas/menu_items.py; docs/DECISIONS.md "Menu prices as dated rows") one row per price *period* of a priced
+# thing at a place, never overwritten: a new price ends the row (`ended_at`, `end_why`) and opens another. `source` says
+# who stated it; the licence of the place's own data is looked up from venues.source, never copied here. `printed` and
+# `price_first` are how the page prints the name, so a later read can find it. `created_at` is the run (undo by it).
+PRICE_DDL = """
+CREATE TABLE IF NOT EXISTS price_seen (
+  price_id INTEGER PRIMARY KEY, place_id TEXT NOT NULL, kind TEXT NOT NULL,          -- kind: menu_item
+  name TEXT NOT NULL, section TEXT, daypart TEXT, diet TEXT NOT NULL DEFAULT '[]', price REAL NOT NULL,
+  url TEXT NOT NULL, quote TEXT, printed TEXT NOT NULL, price_first INTEGER NOT NULL DEFAULT 0, page_hash TEXT NOT NULL,
+  source TEXT NOT NULL, extractor TEXT NOT NULL,                                     -- venue_site; haiku+code | code
+  first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, created_at TEXT NOT NULL,
+  ended_at TEXT, end_why TEXT);                                                      -- changed | gone | place | rule
+CREATE INDEX IF NOT EXISTS price_seen_place ON price_seen(place_id);
+"""
+SCHEMA += PRICE_DDL
+# (2026-12-23, docs/DECISIONS.md "Facts we overwrote are kept") what a place's own page changed, never updated or deleted.
+# field hours: the same page gives other hours, both readings believed | closure: a dated closure announced (after) or over
+# (before) | branch: an entry added to (after) or gone from (before) a chain's own list, place_id its brand_key.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS place_change (
+  change_id INTEGER PRIMARY KEY, place_id TEXT NOT NULL, field TEXT NOT NULL, before TEXT, after TEXT, url TEXT,
+  before_at TEXT, at TEXT NOT NULL);    -- before_at: the last read that gave `before`, when known
+"""
+
+
+def place_change(con, place_id: str, field: str, before, after, url: str | None, at: str | None = None,
+                 before_at: str | None = None) -> None:
+    """Caller commits."""
+    before, after = (x if x is None or isinstance(x, str) else json.dumps(x) for x in (before, after))
+    con.execute("INSERT INTO place_change (place_id, field, before, after, url, before_at, at) VALUES (?,?,?,?,?,?,?)",
+                (place_id, field, before, after, url, before_at, at or now_iso()))
+
+
 HOLDS_MARK = "typed_holds"            # meta key: the hold read moved to `hold` (plan PR 21) on this store
 
 
@@ -955,6 +990,8 @@ def connect() -> sqlite3.Connection:
             for col in ("fails INTEGER DEFAULT 0", "held TEXT"):
                 if col.split()[0] not in have:
                     con.execute(f"ALTER TABLE page_reread ADD COLUMN {col}")
+            if "missing" not in {r[1] for r in con.execute("PRAGMA table_info(chain_list)")}:
+                con.execute("ALTER TABLE chain_list ADD COLUMN missing TEXT")
             ensure_map_gone(con)            # (review of #83) a copy with #83's first venue_map_gone
             # (2026-12-06) a deal_condition made by this change's first commits (scratch copies only; live never had
             # one) lacks `applies_to` and the kind 'discount': the table is derived (`jobs conditions`), so it is remade

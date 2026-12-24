@@ -12,8 +12,12 @@ const T0 = performance.now();
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
-const DARK = matchMedia("(prefers-color-scheme: dark)").matches;
-const STYLE_URL = "https://tiles.openfreemap.org/styles/" + (DARK ? "dark" : "positron");
+const dark = () => document.documentElement.dataset.theme === "dark";      // the page's button (theme.js), not the system
+const STYLE_URL = "https://tiles.openfreemap.org/styles/";
+function baseStyle() {
+  const name = dark() ? "dark" : "positron";
+  return fetch(STYLE_URL + name).then((r) => r.json()).then(warm);
+}
 const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const BASE = $("app").dataset.base, TOOLS = !!$("tools"), US = $("app").dataset.us;
 const PITCH = 55;
@@ -25,7 +29,7 @@ const SHOWN = ["map", "tools", "filters", "count", "list"];         // `hidden` 
 for (const id of SHOWN) if ($(id)) $(id).hidden = false;
 
 const S = { when: TOOLS ? "now" : "today", day: "", price: 0, q: "", you: null, pick: false, threeD: true, sel: null };
-let D, V = [], map, popup, hoverPopup, youMarker, tagEl, areasLoaded = false;
+let D, V = [], map, popup, hoverPopup, youMarker, tagEl, areasLoaded = false, areas, drawnDark;
 
 // ---- the city's own time (whatever the visitor's own time zone) -------------------------------------------------------
 function nyNow() {
@@ -192,15 +196,20 @@ function focusVenue(v) {
 }
 
 // ---- the map's look: OpenFreeMap's light or dark style, printed in one ink ------------------------------------------
-const INK = DARK ? "#ececea" : "#1b1b1d", PAPER = DARK ? "#222326" : "#fdfdfb";
-const C = DARK
+let INK, PAPER, C;                              // set by warm(), for the theme of the style it prints
+function inks() {
+  drawnDark = dark();
+  INK = drawnDark ? "#ececea" : "#1b1b1d"; PAPER = drawnDark ? "#222326" : "#fdfdfb";
+  C = drawnDark
   ? { land: "#17181a", resid: "#1b1c1e", park: "#1e2120", water: "#0a0b0c", bld: "#26272a", minor: "#2b2c30", major: "#3b3c40",
       motor: "#4a4b50", rail: "#2f3034", label: "#b2b3b6", halo: "#0c0d0e", wlabel: "#85868a", bound: "#55565a",
       lo: "#2b2c30", mid: "#37383c", hi: "#4a4b50", lm: "#6c6d70", lmhi: "#b2b3b6" }
   : { land: "#ececea", resid: "#e6e6e4", park: "#dcdfda", water: "#c4c7c9", bld: "#d9dad9", minor: "#fbfbf9", major: "#fdfdfb",
       motor: "#ffffff", rail: "#cfd0d0", label: "#3c3d40", halo: "#f6f6f4", wlabel: "#55565a", bound: "#9b9c9f",
       lo: "#dfe0df", mid: "#d0d1d1", hi: "#b9babb", lm: "#a2a3a6", lmhi: "#55565a" };
+}
 function warm(style) {
+  inks();
   style.layers = style.layers.filter((l) => !/oneway/.test(l.id));
   for (const l of style.layers) {
     const p = (l.paint ||= {}), id = l.id;
@@ -502,10 +511,13 @@ function drawAnswer() {                          // V in the shape of a city's d
   }
   V = [...by.values()];
   closeCard(); setHoverPin(null);
-  map.getSource("deals").setData({ type: "FeatureCollection", features: V.map((v) => ({ type: "Feature", id: v.i, properties: { i: v.i, st: v.st },
-    geometry: { type: "Point", coordinates: [v.lon, v.lat] } })) });
+  answerPins();
   const at = answer.location || {};
   if (V.length) fitVenues(V); else if (typeof at.lat === "number") map.easeTo({ center: [at.lon, at.lat], zoom: 12, duration: REDUCED ? 0 : 900 });
+}
+function answerPins() {
+  map.getSource("deals").setData({ type: "FeatureCollection", features: V.map((v) => ({ type: "Feature", id: v.i, properties: { i: v.i, st: v.st },
+    geometry: { type: "Point", coordinates: [v.lon, v.lat] } })) });
 }
 function home() {
   document.addEventListener("deals:answer", (e) => {
@@ -575,11 +587,32 @@ function addLayers(lm) {
   map.addLayer({ id: "cluster-n", type: "symbol", source: "deals", filter: ["has", "point_count"],
     layout: { "text-field": ["get", "point_count_abbreviated"], "text-font": ["Noto Sans Bold"], "text-size": 13, "text-allow-overlap": true },
     paint: { "text-color": ["case", [">", ["get", "on"], 0], PAPER, INK] } });
-  // as the hours bars: solid is on now, an outline is not on yet (or another day)
+  // solid is on now, an outline is not on yet (or another day)
   const hover = (a, b) => ["case", ["boolean", ["feature-state", "hover"], false], a, b];
   map.addLayer({ id: "pins", type: "circle", source: "deals", filter: ["!", ["has", "point_count"]],
     paint: { "circle-color": ["match", ["get", "st"], 3, INK, PAPER], "circle-radius": hover(9, 6), "circle-stroke-width": hover(4, 2),
       "circle-stroke-color": ["match", ["get", "st"], 3, PAPER, INK] } });
+}
+
+// The button changed the theme: the other base style, then our layers and data again on top of it. The camera stays.
+function retheme(lm) {
+  map.on("style.load", () => {
+    if (map.getSource("deals")) return;
+    const pitch = map.getPitch(), bearing = map.getBearing();
+    addLayers(lm);
+    if (US) addCounts();
+    if (areas) map.getSource("nta").setData(areas);
+    hoverId = hoverArea = hoverLm = null;
+    setThreeD(S.threeD, false); map.jumpTo({ pitch, bearing });
+    if (US && answer) answerPins(); else recompute();
+  });
+  const swap = async () => {
+    if (dark() === drawnDark) return;
+    const want = dark(), style = await baseStyle();
+    if (want === dark()) map.setStyle(style, { diff: false });                    // else pressed again meanwhile
+  };
+  document.addEventListener("themechange", () => swap().catch(console.error));
+  swap().catch(console.error);                                                    // pressed while the map was loading
 }
 
 // ---- start --------------------------------------------------------------------------------------------------------
@@ -589,7 +622,7 @@ async function start() {
   const css = document.createElement("link"); css.rel = "stylesheet"; css.href = "/assets/maplibre-gl-6.20.0.css";
   await new Promise((go) => { css.onload = css.onerror = go; document.head.prepend(css); });        // first, so our rules win
   const [style, data] = await Promise.all([
-    fetch(STYLE_URL).then((r) => r.json()).then(warm),
+    baseStyle(),
     fetch(US || BASE + "/deals.json").then((r) => { if (!r.ok) throw new Error("deals " + r.status); return r.json(); }),
     import("./maplibre-gl-6.20.0.mjs").then((m) => { ml = m; }),
   ]);
@@ -631,13 +664,14 @@ async function start() {
     setThreeD(S.threeD, false);
     recompute();
     if (US) { addCounts(); fitCountry(); if (answer) drawAnswer(); }
+    retheme(lm);
     const qs = new URLSearchParams(location.search);
     const n = qs.get("n"), b = qs.get("b");
     if (US) { /* no areas to open at */ }
     else if (n) { const ai = D.areas.findIndex((a) => a[2] === n); if (ai >= 0) { if (TOOLS) areaSel.value = `a:${ai}`; jump(`a:${n}`, false); } }
     else if (b) { if (TOOLS) areaSel.value = `b:${b}`; jump(`b:${b}`, false); }
     else if (S.threeD && !REDUCED) map.easeTo({ pitch: PITCH, bearing: BEARING, zoom: PLACE.zoom + 0.4, duration: 1600 });
-    if (PLACE.outlines) fetch(BASE + "/areas.json").then((r) => r.json()).then((g) => { map.getSource("nta").setData(g); areasLoaded = true; }).catch(() => {});
+    if (PLACE.outlines) fetch(BASE + "/areas.json").then((r) => r.json()).then((g) => { areas = g; map.getSource("nta")?.setData(g); areasLoaded = true; }).catch(() => {});
     map.once("idle", async () => {
       perf.firstIdleMs = performance.now() - T0;
       if (S.threeD && !REDUCED) {                 // a slow GPU gets the flat map: measure frames during a short glide

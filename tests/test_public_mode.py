@@ -180,6 +180,12 @@ def test_endpoints_answer_in_public_mode():
                     "/v2/deals?lat=40.6928&lon=-73.9903", "/v2/deals?place=the-loop&q=happy+hour", "/app",
                     "/v2/ontology", "/v2/ontology?section=dishes"]:
             assert c.get(url, headers=fresh_ip()).status_code == 200, url
+        for path in ("/.well-known/api-catalog", "/.well-known/ai-catalog.json"):               # the files are on the website
+            r = c.get(path, headers=fresh_ip(), follow_redirects=False)
+            assert (r.status_code, r.headers["location"]) == (302, "https://dealsapi.dev" + path), r.headers
+        r = c.get("/favicon.ico", headers=fresh_ip())
+        assert r.status_code == 200 and r.headers["content-type"] == "image/x-icon" and r.content[:4] == b"\0\0\1\0"
+        assert r.headers["cache-control"] == "public, max-age=3600"
         r = c.get("/v2/deals?lat=40.6928&lon=-73.9903&format=text", headers=fresh_ip())
         assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain") and r.text
         for args in [{"place": "williamsburg"}, {"lat": 41.8819, "lon": -87.6278, "q": "happy hour"},
@@ -323,6 +329,8 @@ def test_app_page_has_its_own_narrow_csp():
         r = c.get("/app", headers=fresh_ip())
         css = c.get("/app/static/app.css", headers=fresh_ip())
         js = c.get("/app/static/app.js", headers=fresh_ip())
+        logo = c.get("/app/static/logo.svg", headers=fresh_ip())
+        assert logo.status_code == 200 and logo.headers["content-type"].startswith("image/svg+xml")
         other = c.get("/", headers=fresh_ip())
         for bad in ("/app/static/../webapp.py", "/app/static/nope.js", "/app/static/app.js.map", "/app/static/%2e%2e%2fstore.py"):
             assert c.get(bad, headers=fresh_ip()).status_code == 404, bad
@@ -350,7 +358,8 @@ def test_app_page_has_its_own_narrow_csp():
                   'aria-live="polite"', "OpenStreetMap contributors"):
         assert label in page, label
     assert "innerHTML" not in js.text and "eval(" not in js.text and "document.write" not in js.text
-    assert "http://" not in css.text and "@import" not in css.text and "url(" not in css.text
+    assert "http://" not in css.text and "@import" not in css.text
+    assert re.findall(r"url\(([^)]*)\)", css.text) == ["/app/static/logo.svg"], "only our own header pin"
     assert "access-control-allow-origin" not in r.headers
 
 
@@ -696,6 +705,27 @@ def test_slow_headers_closed():
     assert b"200" in t.out.split(b"\r\n")[0], t.out[:80]
 
 
+def test_the_sitemap_lists_only_pages_that_may_be_indexed():
+    import re
+    with client() as c:
+        urls = re.findall(r"<loc>https://example\.hf\.space([^<]*)</loc>", c.get("/sitemap.xml", headers=fresh_ip()).text)
+        assert "/" in urls
+        for u in urls:
+            r = c.get(u.replace("&amp;", "&"), headers=fresh_ip())
+            assert r.status_code == 200 and not re.search(r"<meta[^>]*noindex", r.text) and "x-robots-tag" not in r.headers, u
+
+
+def test_one_public_name():
+    """The product is "Deals API" wherever this host names it; "dealfinder" is the package's name, and part of the crawler's."""
+    import re
+    with client() as c:
+        assert c.get("/openapi.json", headers=fresh_ip()).json()["info"]["title"] == "Deals API"
+        assert c.get("/llms.txt", headers=fresh_ip()).text.startswith("# Deals API\n")
+        for u in ("/", "/app", "/nyc/midtown/deals", "/llms.txt", "/openapi.json", "/tools.json", "/robots.txt"):
+            text = c.get(u, headers=fresh_ip()).text
+            assert not re.search(r"dealfinder(?!-(live|atlas))", text, re.I), u
+
+
 def test_pages_lead_with_the_location_search():
     """The public surface is one product: the home page presents the location search (app, /v2/deals, MCP, an honest
     coverage statement); a neighbourhood page is the Atlas search for its coordinates and says so when the area has
@@ -719,9 +749,8 @@ def test_pages_lead_with_the_location_search():
     assert "$2 tacos and $4 drafts all day" in hood and "Fixture Tavern" in hood and "min walk" in hood
     assert "On the venue's site, checked" in hood.replace("&#x27;", "'") and "https://venue.example/specials" in hood
     assert "noindex" not in hood and "verified food deal" not in hood and "Verified by brand" not in hood
-    # the sitemap and the home page list areas from the graph (searched, fresh, holding deals), not a list of slugs
+    # the home page lists areas from the graph (searched, fresh, holding deals), not a list of slugs
     assert "/nyc/" not in sm and "/deals/chipotle" not in sm, "no hardcoded neighbourhood slugs, no legacy pages"
-    assert re.search(r"https://example\.hf\.space/app\?lat=40\.75\d*&amp;lon=-73\.98\d*</loc>", sm), sm[:600]
     assert "<h2>Areas with deals right now</h2>" in home and "Midtown Manhattan</a>: 1 deal stored" in home, "from the graph"
     assert "Areas already searched" not in home and "/nyc/midtown/" not in home
     # the page about a searched square never says it was not searched, and never claims this server cannot search

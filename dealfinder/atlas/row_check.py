@@ -427,6 +427,12 @@ def cheap(listing: dict) -> bool:
     return bool(ps) and max(ps) < PLAIN_MAX
 
 
+def _terms(con, did: str) -> dict:
+    """The row's terms for the change log, with its summary: the only field a limit is written in."""
+    from . import writer
+    return {**writer.terms_of(con, did), "summary": con.execute("SELECT summary FROM deals WHERE deal_id=?", (did,)).fetchone()[0]}
+
+
 def _limits(con, did: str, add: str | None, remove: str | None) -> None:
     """Write the limits the check found missing, and take out those of another offer. Caller commits."""
     from . import conditions, windows, writer
@@ -434,9 +440,10 @@ def _limits(con, did: str, add: str | None, remove: str | None) -> None:
     new = conditions.without_note(r, remove) if remove else r
     new = conditions.with_note(new, add) if add else new
     if new["summary"] != r["summary"]:
+        was = _terms(con, did)
         windows.set_row(con, did, {"summary": new["summary"]})
         conditions.write_conditions(con, did)
-        writer.log_change(con, did, "repaired", SOURCE, None, None,
+        writer.log_change(con, did, "repaired", SOURCE, was, _terms(con, did),
                           reason=f"limits of the page: added {str(add or None)[:100]}, removed {str(remove or None)[:100]}")
 
 
@@ -720,7 +727,8 @@ def held_by_old_rules(con) -> list[str]:
     rejected = {r[0] for r in con.execute("SELECT deal_id, b_verdict FROM adjudication")
                 if r[1] in adjudicate.B_REJECT and r[1] != "wrong_terms"} if "adjudication" in tables else set()
     changed: dict[str, str] = {}
-    for a, b, at in con.execute("SELECT old_deal_id, new_deal_id, at FROM deal_change WHERE old_terms IS NOT new_terms"):
+    for a, b, at in con.execute("SELECT old_deal_id, new_deal_id, at FROM deal_change WHERE old_terms IS NOT new_terms AND "
+                                "IFNULL(source, '') NOT IN (?,?)", (SOURCE, SOURCE + " --undo")):      # (its own limits are no change)
         for did in {a, b} - {None}:
             changed[did] = max(at, changed.get(did, ""))
     out = []
@@ -817,6 +825,7 @@ def undo_recheck(con, log: str) -> dict:
         if not r or r[1] != "active" or did in after and r[0] != after[did] or (m and m.get("by") != SOURCE):
             res["changed_since"] += 1
             continue
+        was = _terms(con, did)
         windows.set_row(con, did, {"summary": b["summary"]})
         conditions.write_conditions(con, did)
         if b["hold"] is None:            # held by its tier alone before the re-check
@@ -826,7 +835,7 @@ def undo_recheck(con, log: str) -> dict:
         con.execute("DELETE FROM meta WHERE k=?", (f"row_check:{did}",))
         if b["verdict"] is not None:
             con.execute("INSERT INTO meta VALUES (?,?)", (f"row_check:{did}", b["verdict"]))
-        writer.log_change(con, did, "repaired", SOURCE + " --undo", None, None, reason="undo: as before the re-check")
+        writer.log_change(con, did, "repaired", SOURCE + " --undo", was, _terms(con, did), reason="undo: as before the re-check")
         res["undone"] += 1
     con.commit()
     return res

@@ -50,7 +50,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl
 
-from . import policy
+from . import nolink, policy
 
 KEEP_DAYS = 35                   # hit / ask files: five weeks (week-over-week needs two)
 RETURN_DAYS = 7                  # day salts kept this long, so "returning" means "seen in the 6 days before"
@@ -312,7 +312,8 @@ def _open_append(path: str, line: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
         market._prepare(path, 0o644)
-        os.write(fd, line.encode())
+        if os.fstat(fd).st_size + len(line) <= nolink.MAX_BYTES:
+            os.write(fd, line.encode())
     finally:
         os.close(fd)
 

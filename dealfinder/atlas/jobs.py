@@ -647,12 +647,22 @@ def main(argv=None) -> int:
                                            "items, head-noun family, item ceilings, 'from' prices, brunch-menu items, "
                                            "shared_menu caveat); no fetching, no LLM")
     x.add_argument("--dry-run", action="store_true")
-    x = sub.add_parser("menu-items", help="San Francisco pilot: regular menu prices from held pages (atlas/menu_items.py); "
+    x = sub.add_parser("menu-items", help="regular menu prices of one city from held pages (atlas/menu_items.py); "
                                           "no fetching; without --apply only counts, with it Haiku reads up to --usd")
     x.add_argument("--apply", action="store_true")
-    x.add_argument("--recheck", action="store_true", help="only compare the stored items with the newest held pages; no model")
+    x.add_argument("--recheck", action="store_true", help="only compare the stored items, of every city, with the newest held "
+                                                          "pages; no model")
+    x.add_argument("--city", help="whose pages to read, as data/seed/national_first.json names it (\"San Francisco, CA\")")
+    x.add_argument("--undo", metavar="RUN", help="take one run back, by the run time it printed")
     x.add_argument("--usd", type=float, default=2.6, help="stop reading at this list-price cost (0.1%% of a week)")
     x.add_argument("--limit", type=int, help="read at most this many pages")
+    x = sub.add_parser("menu-takedown", help="hold one menu price out of the answers, or put it back (atlas/menu_items.py); the "
+                                             "public server follows at the next ops/public-switch.sh --data")
+    x.add_argument("venue_id")
+    x.add_argument("dish", help="its name as the answer lists it")
+    g = x.add_mutually_exclusive_group(required=True)
+    g.add_argument("--reason")
+    g.add_argument("--restore", action="store_true")
     x = sub.add_parser("venue-layers", help="Overture places, NYC DOHMH inspections and NY SLA licences over the box's "
                                             "venues: websites, phones, new venues, possibly-closed and alcohol flags "
                                             "(network: bulk open data, no LLM; downloads cached in data/cache)")
@@ -1160,7 +1170,7 @@ STORE_ONLY = ("rolling-rebuild", "drop-non-us", "housekeep", "request-log-prune"
               # (2026-12-15, atlas/market.py) the market-data bank's files only; not even the store
               "market-export",
               # (2026-12-23, atlas/menu_items.py) stored page texts; asks the model, no socket of its own
-              "menu-items")
+              "menu-items", "menu-takedown")
 
 
 def store_only_job(a) -> str | None:
@@ -1318,7 +1328,22 @@ def _run(a, ap) -> int:
         return growth_report.cli(a)
     if a.cmd == "menu-items":
         from . import menu_items
-        print(json.dumps(menu_items.run(store.connect(), apply=a.apply, usd=a.usd, limit=a.limit, recheck_only=a.recheck), indent=1))
+        try:
+            area = None if a.undo or a.recheck else menu_items.city(a.city)
+        except ValueError as e:
+            print(f"--city: {e}")
+            return 2
+        con = store.connect()
+        print(json.dumps(menu_items.undo(con, a.undo) if a.undo else
+                         menu_items.run(con, area, apply=a.apply, usd=a.usd, limit=a.limit, recheck_only=a.recheck), indent=1))
+        return 0
+    if a.cmd == "menu-takedown":
+        from . import menu_items
+        try:
+            print(json.dumps(menu_items.takedown(store.connect(), a.venue_id, a.dish, a.reason)))
+        except ValueError as e:
+            print(e)
+            return 2
         return 0
     if a.cmd == "chain-lists":
         from . import chain_lists

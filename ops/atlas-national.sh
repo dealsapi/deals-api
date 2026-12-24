@@ -78,7 +78,8 @@ while true; do
   fi
   ARGS=(--hours "$hours" $OPTS)
   say "national run start (${ARGS[*]})"
-  out=$("$PY" -m dealfinder.atlas.jobs national run "${ARGS[@]}")
+  # (2026-12-22) always behind the live API on this Mac; its model calls inherit it
+  out=$(nice -n 10 "$PY" -m dealfinder.atlas.jobs national run "${ARGS[@]}")
   rc=$?
   print -r -- "$out" | tail -40
   say "national run end (exit $rc)"

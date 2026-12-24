@@ -362,6 +362,13 @@ def _seed_all() -> tuple:
         return ()
 
 
+def policy_chains() -> dict[str, str]:
+    """{alias_key(brand_key): its note} for every chain marked `read_policy` in the brand-pages registry or the seed list."""
+    out = {alias_key(c["brand_key"]): str(c.get("read_policy")) for c in _seed_policy()}
+    return out | {alias_key(k): str(v.get("read_policy")) for k, v in (_brand_sources().get("pages") or {}).items()
+                  if isinstance(v, dict) and v.get("read_policy")}
+
+
 def brand_read_policy(url: str | None, read_policy: bool | None = None) -> str | None:
     """The brand_key whose read policy forbids an automated read of this URL now, else None (free to fetch). The URL
     is the chain's if its host (or the page a Wayback capture holds) is one of the chain's own domains or a

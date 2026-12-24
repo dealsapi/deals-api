@@ -39,6 +39,7 @@ import time
 from urllib.parse import quote
 
 from . import ontology as _onto, store
+from .keep import KEEP, LAYERS
 
 SCHEMA_VERSION = "0.5"          # of this declaration; bump when a type, property or link changes meaning
                                 # 0.2 (2026-12-06): Deal.conditions (atlas/conditions.py)
@@ -49,24 +50,6 @@ SCHEMA_VERSION = "0.5"          # of this declaration; bump when a type, propert
                                 # 0.5 (2026-12-09, graph plan PR 22): a ChainOffer's windows, lines and pages are
                                 #     TimeWindow / OfferItem / Evidence rows (chain_runs_in, chain_has_item,
                                 #     chain_supported_by), its dishes chain_offers_dish
-
-# ---------------------------------------------------------------- layers: every table of store.SCHEMA has one
-# raw: source records as read, kept to re-derive from. clean: one row per real thing, normalised by ingest.
-# ontology: tables that exist to back a typed object / link. log: what changed and who decided (the action log).
-# ops: pipeline and serving state, not product data.
-LAYERS = {
-    "raw": ["page_snapshot", "page_raw", "site_page", "decision_page", "venue_facts", "rolling_cache", "chain_page", "chain_list",
-            "page_read"],
-    "clean": ["venues", "brands", "deals", "tags", "evidence", "deal_field", "chain_offer", "venue_site_identity",
-              "venue_out_of_scope", "venue_map_gone", "onboarded_area", "rolling_entry", "rolling_page", "meta"],
-    "ontology": ["time_window", "deal_dish", "deal_tier", "deal_condition", "hold", "venue_hours", "venue_closure",
-                 "venue_closed_days", "venue_closed", "chain_offer_window", "chain_offer_item", "chain_offer_dish",
-                 "chain_offer_source"],
-    "log": ["deal_change", "deal_override", "chain_offer_change", "refresh_retirement", "refresh_restoration",
-            "outcome_log"],
-    "ops": ["page_watch", "watch_subpage", "deal_refresh", "page_reread", "rescreen_site", "jobs", "venue_tiles",
-            "fetch_cause", "seen", "requests", "demand_cell", "adjudication"],
-}
 
 _TS, _S, _N, _I, _B, _J = "timestamp", "string", "number", "integer", "boolean", "json"
 
@@ -336,6 +319,25 @@ OBJECT_TYPES = [
         ("checked_at", _TS, "last check"), ("changed_at", _TS, "last change"), ("checks", _I, "checks so far"),
         ("changes", _I, "changes so far"), ("next_due", _TS, "next check")],
        as_of="checked_at", confidence="outcome", attribution="url", layer="ops"),
+    # (2026-12-23) internal: answers list a price under menu_prices; the table is not served as objects
+    _t("PriceSeen", "One price of one thing at a place, for as long as its page printed it (a menu item today).",
+       ["price_id"], "name", ["price_seen", "venues"],
+       """SELECT p.price_id, p.place_id, p.kind, p.name, p.section, p.daypart, p.diet, p.price, p.url, p.quote, p.page_hash,
+                 p.source, v.source AS place_source, p.extractor, p.first_seen, p.last_seen, p.ended_at, p.end_why
+          FROM price_seen p LEFT JOIN venues v ON v.venue_id = p.place_id""",
+       [("price_id", _I, "one per price period"), ("place_id", _S, "the venue"), ("kind", _S, "menu_item"),
+        ("name", _S, "the dish"), ("section", _S, "the menu heading it stands under"),
+        ("daypart", _S, "brunch | breakfast | lunch | dinner, when its menu is one"), ("diet", _J, "marks the page prints"),
+        ("price", _N, "US dollars"), ("url", _S, "the page that prints it"), ("quote", _S, "the name and price as printed"),
+        ("page_hash", _S, "the text it was last seen in (the text itself is kept 30 days at most)"),
+        ("source", _S, "who stated the price: venue_site"),
+        ("place_source", _S, "whose record the place is, which sets its licence: osm (ODbL) | overture (NOTICE) | agent"),
+        ("extractor", _S, "haiku+code | code (a later price of a dish already read)"),
+        ("first_seen", _TS, "first read of a text that prints it"), ("last_seen", _TS, "newest read that printed it"),
+        ("ended_at", _TS, "null while it stands"),
+        ("end_why", _S, "changed | gone (no longer on the page) | place (closed, moved or no longer fit to list) | rule (a later rule refuses it)")],
+       as_of="last_seen", confidence=None, attribution="url", layer="ontology",
+       gaps=["confidence does not apply: a row is kept only where the page prints its name and price together"]),
 ]
 
 # Planned types with nothing behind them yet (docs/ONTOLOGY.md "Target model"): described so agents and the plan
@@ -485,6 +487,8 @@ LINK_TYPES = [
        "SELECT url AS src_url, hash AS src_hash, hash AS dst_hash FROM page_read"),
     _l("read_for", "PageRead", "Venue", "many_to_one", "The venue the page was read for.", "page_read.owner",
        "SELECT url AS src_url, hash AS src_hash, owner AS dst_venue_id FROM page_read WHERE owner IS NOT NULL"),
+    _l("price_at", "PriceSeen", "Venue", "many_to_one", "The place whose price it is.", "price_seen.place_id",
+       "SELECT price_id AS src_price_id, place_id AS dst_venue_id FROM price_seen"),
     _l("site_page_of", "SitePage", "Venue", "many_to_one", "The venue whose site the page is.", "site_page.venue_id",
        "SELECT url AS src_url, venue_id AS dst_venue_id FROM site_page WHERE venue_id IS NOT NULL"),
     _l("watches_venue", "WatchedPage", "Venue", "many_to_one", "The venue a watched venue page belongs to.",
@@ -561,7 +565,7 @@ INTERFACES = [{"id": "Offer", "implemented_by": ["Deal", "ChainOffer"],
 _TYPES = {t["id"]: t for t in OBJECT_TYPES}
 # (2026-12-09, plan PR 19) pipeline records an agent has no use for: declared (get_object on the operator's server,
 # describe(internal=True)), left out of the agent's describe with their links, so the schema stays one affordable read
-INTERNAL_TYPES = ("PageRead", "SitePage", "WatchedPage")
+INTERNAL_TYPES = ("PageRead", "SitePage", "WatchedPage", "PriceSeen")
 _LINKS = {l["id"]: l for l in LINK_TYPES}
 
 
@@ -1390,15 +1394,14 @@ def served(section: str | None = None) -> dict:
 
 
 def problems(con: sqlite3.Connection) -> list[str]:
-    """Schema drift, as sentences (empty = none): a table with no layer, a layer naming no table, a view whose columns
-    are not its declared properties, a link whose columns do not match its ends' keys, a type with no provenance
-    statement. Tables are store.SCHEMA's; the views are checked on `con`."""
+    """Schema drift, as sentences (empty = none): a table or column of `con` not in KEEP, a view whose columns are not
+    its declared properties, a link whose columns do not match its ends' keys, a type with no provenance statement. A
+    table or column KEEP has and `con` lacks is no drift: an older copy, or a job that never ran there."""
     out = []
-    have = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", store.SCHEMA))      # what the code declares, so a
-    laid = [t for ts in LAYERS.values() for t in ts]                              # copy made by older code is no drift
-    out += [f"table {t} has no layer in objects.LAYERS" for t in sorted(have - set(laid))]
-    out += [f"objects.LAYERS names {t}, which store.SCHEMA does not have" for t in sorted(set(laid) - have)]
-    out += [f"table {t} is in two layers" for t in sorted({t for t in laid if laid.count(t) > 1})]
+    for (t,) in con.execute("SELECT name FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY 1").fetchall():
+        cols = [r[1] for r in con.execute(f'PRAGMA main.table_info("{t}")')]
+        out += [f"{t}.{c} is not in keep.KEEP" for c in cols if t in KEEP and c not in KEEP[t].columns.split()] or \
+            ([] if t in KEEP else [f"table {t} is not in keep.KEEP"])
     attach(con)
     for t in OBJECT_TYPES:
         cols = [d[0] for d in con.execute(f"SELECT * FROM {t['view']} LIMIT 0").description]
@@ -1412,7 +1415,7 @@ def problems(con: sqlite3.Connection) -> list[str]:
                 out.append(f"{t['id']}: no {k} and no gap stated")
             elif v is not None and v not in names:
                 out.append(f"{t['id']}: {k} names {v}, not a property")
-        out += [f"{t['id']}: table {x} unknown" for x in t["tables"] if x not in have and not x.startswith("(")]
+        out += [f"{t['id']}: table {x} unknown" for x in t["tables"] if x not in KEEP and not x.startswith("(")]
         out += [f"{t['id']}: interface {i} unknown" for i in t["interfaces"] if i not in {x["id"] for x in INTERFACES}]
     for i in INTERFACES:
         for n in i["implemented_by"]:

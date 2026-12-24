@@ -5681,6 +5681,7 @@ def apply_closure(con, venue_id: str, today: str) -> int:
     except (ValueError, KeyError, TypeError):
         return 0
     if c["to"] < today:
+        store.place_change(con, venue_id, "closure", {k: c.get(k) for k in ("from", "to")}, None, c.get("url"))
         con.execute("DELETE FROM meta WHERE k=?", (CLOSURE_META + venue_id,))
         return 0
     from . import row_terms
@@ -5702,8 +5703,11 @@ def store_closure(con, venue_id: str, closure: tuple, today: str) -> int:
     new one. Caller commits."""
     a, b, quote, u = closure
     r = con.execute("SELECT v FROM meta WHERE k=?", (CLOSURE_META + venue_id,)).fetchone()
-    if r and json.loads(r["v"])["from"] <= today:       # (one still ahead held nothing: that start is the deal's own)
-        back = (datetime.strptime(json.loads(r["v"])["to"], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    old = json.loads(r["v"]) if r else None
+    if not old or a > old["to"] or b < old["from"]:     # another closure, not the same notice read again
+        store.place_change(con, venue_id, "closure", old and {k: old[k] for k in ("from", "to")}, {"from": a, "to": b}, u[:300])
+    if old and old["from"] <= today:                    # (one still ahead held nothing: that start is the deal's own)
+        back = (datetime.strptime(old["to"], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
         con.execute("UPDATE deals SET valid_from=NULL WHERE venue_id=? AND scope='venue' AND valid_from=?", (venue_id, back))
     con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (CLOSURE_META + venue_id, json.dumps(
         {"from": a, "to": b, "quote": quote[:120], "url": u[:300], "at": store.now_iso()})))

@@ -682,6 +682,10 @@ def test_2026_12_22_recheck_conditions_takes_only_rows_held_for_a_limit_alone():
         r = RC.recheck_conditions(con, [did], log, asker=ask, workers=1)
         assert r["pass"] == 1 and len(ask.calls) == 1 and mark(con, did) is None, r
         assert RC.undo_recheck(con, log) == {"undone": 1, "changed_since": 0} and RC._kept(con, did) == was
+        logged = [[json.loads(x) for x in r] for r in con.execute(
+            "SELECT old_terms, new_terms FROM deal_change WHERE old_deal_id=? AND status='repaired' ORDER BY at", (did,))]
+        assert [[x["summary"] == was["summary"] for x in r] for r in logged] == [[True, False], [False, True]], logged
+        assert all(x["valid_from"] is None and x["title"] for r in logged for x in r), "the whole row, as every other change"
         # a row something else changed since is left as it is
         RC.recheck_conditions(con, [did], log + "2", asker=ask, workers=1)
         con.execute("UPDATE deals SET summary='new words' WHERE deal_id=?", (did,))

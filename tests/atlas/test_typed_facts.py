@@ -113,7 +113,7 @@ def test_migration_moves_every_hold_and_loses_none():
         rows = [("hold_unpriced:a", json.dumps({"at": T1, "why": "w"})), ("hold_terms:b", json.dumps({"cause": "c"})),
                 ("hold_not_deal:c", json.dumps({"class": "per_user"})), ("hold_branch:d", "not json"),
                 ("hold_programme:e", "{}"), ("hold_venue_closed:node/1", "{}"), ("chain_hold:o1", json.dumps({"kind": "dup"})),
-                ("hours:node/5", json.dumps({"src": "site"})), ("spend:x", "1")]
+                ("hold_price:node/1:pho", "{}"), ("hours:node/5", json.dumps({"src": "site"})), ("spend:x", "1")]
         o.executemany("INSERT INTO meta VALUES (?, ?)", rows)
         # PR 20's hold trigger, as it was created there
         o.execute("CREATE TRIGGER meta_ins_hold_terms AFTER INSERT ON meta WHEN substr(NEW.k,1,11)='hold_terms:' "
@@ -130,7 +130,7 @@ def test_migration_moves_every_hold_and_loses_none():
         mark = json.loads(con.execute("SELECT v FROM meta WHERE k = ?", (store.HOLDS_MARK,)).fetchone()[0])
         assert mark["copied"] == {p: 1 for p in HOLD_PREFIXES}
         assert not con.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='meta_ins_hold_terms'").fetchone()
-        assert con.execute("SELECT COUNT(*) FROM meta WHERE k LIKE 'hold_%' OR k LIKE 'chain_hold:%'").fetchone()[0] == 7
+        assert con.execute("SELECT COUNT(*) FROM meta WHERE k LIKE 'hold_%' OR k LIKE 'chain_hold:%'").fetchone()[0] == 8
         assert store.migrate_holds(con) is None                                    # once
         con.execute("DELETE FROM meta WHERE k = 'hold_terms:b'")                  # frozen meta: no effect now
         con.commit()

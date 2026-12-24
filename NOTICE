@@ -2,8 +2,8 @@ Deals API (dealfinder / Atlas)
 Copyright (c) 2026 Creosote LLC. The code is licensed under the GNU Affero General Public License v3.0 only
 (AGPL-3.0-only; the LICENSE file). Data and deal content are not covered by that licence.
 
-Dealfinder / Atlas: third-party data notices
-=============================================
+Deals API: third-party data notices
+===================================
 
 Venue data served by this project combines the following open datasets. Their notices are reproduced or linked
 here and must travel with any public API documentation and any shared copy of the venue data.

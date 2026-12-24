@@ -230,7 +230,6 @@ def test_site_build():
         assert "https://bot.example.com/.well-known/http-message-signatures-directory" in page
         home = open(os.path.join(d, "index.html")).read()
         assert "{{" not in home and 'href="/bot"' in home and "Deals API" in home
-        assert json.load(open(d.rstrip("/") + ".directory-headers.json"))["Content-Type"] == w.DIRECTORY_TYPE
         assert not r["contact_missing"]
         env = os.environ.pop("ATLAS_CONTACT", None)
         try:   # no contact given: the role address on our domain, never a placeholder

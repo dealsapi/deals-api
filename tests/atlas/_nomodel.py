@@ -6,6 +6,12 @@ test files reach the real `claude -p` (up to 74 calls on fixture text). This mak
   - a subprocess or os.system command line that names `claude` anywhere raises (a direct CLI call, `sh -c "claude ..."`)
 Tests that need a model answer replace the caller (page_set.ask, discover._extract_rows, refresh.ask_verdicts ...) with
 a fake. Imports nothing from dealfinder, so it can run before a test sets its environment."""
+import sys as _sys
+from pathlib import Path as _Repo
+
+# the copy of the code under test, not the one the shared .venv points to (the production checkout): seven files that
+# import dealfinder without a path line of their own were testing that one, in ops/ship.sh too (2026-12-23)
+_sys.path.insert(0, str(_Repo(__file__).resolve().parents[2]))
 import os
 import re
 import subprocess

@@ -249,7 +249,7 @@ def check_host_and_net_limits(log, max_busy, what, robots_too=False):
 
 
 def test_the_shipped_limits():
-    assert onboard.PARALLEL_NET_PACE_S_SHIPPED == 0.5 and onboard.PARALLEL_MAX == 4, "docs/LIMITS.md B62 / B63"
+    assert onboard.PARALLEL_NET_PACE_S_SHIPPED == 0.5 and onboard.PARALLEL_MAX == 16, "docs/LIMITS.md B62 / B63"
     assert lf.NET_SITE_CONCURRENCY == 2, "docs/LIMITS.md B64"
     assert lf.NET_PACE_S_SHIPPED == 0.5, "(2026-12-22) every job holds one start per 0.5 s on a /24, parallel or not"
     assert lf.GAP_S == 0.3 and lf.NET_CONCURRENCY == 4, "B1 / B7 unchanged"
@@ -541,6 +541,37 @@ def test_a_late_start_moves_the_next_ones_so_the_gap_is_between_real_starts():
         lf.NET_PACE_S, lf._net_key, lf.crawl_delay = real
 
 
+def test_nothing_slow_stands_between_a_turn_and_its_request():
+    """(2026-12-22) the look at the rests came after the turn was taken: a slow one sent the request late, and the next
+    turn, 0.5 s after the taken one, followed close behind it (0.08 s measured in a replay)."""
+    real, pace = (lf.NET_PACE_S, lf._net_key, lf.resting), 0.3
+    client = types.SimpleNamespace(_transport=types.SimpleNamespace(_pool=types.SimpleNamespace(
+        _network_backend=lf.PublicOnlyBackend())))
+    out = []
+
+    async def key(host):
+        return "one shared net"
+
+    def slow_look(url, *a, **k):
+        if "first" in url:
+            time.sleep(0.2)
+        return real[2](url, *a, **k)
+
+    async def ask(host):
+        async with lf.net_slot(client, f"https://{host}/", time.monotonic() + 30) as ok:
+            out.append(time.monotonic() if ok else None)
+    lf.NET_PACE_S, lf._net_key, lf.resting = pace, key, slow_look
+    try:
+        first = threading.Thread(target=lambda: asyncio.run(ask("first.test")))
+        first.start()
+        time.sleep(0.25)
+        asyncio.run(ask("second.test"))
+        first.join()
+        assert None not in out and min(gaps(out)) >= pace - 0.02, [round(g, 3) for g in gaps(out)]
+    finally:
+        lf.NET_PACE_S, lf._net_key, lf.resting = real
+
+
 def test_a_request_that_wakes_past_its_deadline_is_not_sent():
     """(2026-12-22, review) its caller would give it a last 0.3 s and keep the timeout as the site's robots failure."""
     real = lf.NET_PACE_S, lf._net_key
@@ -623,7 +654,7 @@ def test_one_lock_one_area_named_twice_and_the_cli():
     finally:
         import shutil
         shutil.rmtree(onboard.LOCK, ignore_errors=True)
-    out = onboard.run_parallel([SPECS[3], SPECS[3]], 9, stop_at="none", report_dir=str(TMP / "r4"))
+    out = onboard.run_parallel([SPECS[3], SPECS[3]], onboard.PARALLEL_MAX + 5, stop_at="none", report_dir=str(TMP / "r4"))
     assert out["parallel"] == onboard.PARALLEL_MAX and list(out["areas"]) == [SPECS[3]], out
     assert out["areas"][SPECS[3]]["status"] == "complete", out
     again = onboard.run_parallel([SPECS[3]], 2, stop_at="none", report_dir=str(TMP / "r4"))
@@ -716,7 +747,7 @@ def test_our_own_queue_is_never_a_site_check_verdict_and_the_check_waits_for_its
         assert out["checked"] == 0 and not WEB.log, (out, WEB.log)
         lf._NET_SITES[PLATFORM_NET] = 0
         out = layers.check_sites(con, box, time.monotonic() + 10)
-        assert out["checked"] == 2 and lf._NET_SITES[PLATFORM_NET] == 0, out
+        assert out["checked"] == 2 and not lf._NET_SITES.get(PLATFORM_NET), out
         g = gaps(t for t, _, _, n in WEB.log if n == PLATFORM_NET)
         assert min(g) >= PACE - JIT, g
     finally:
@@ -753,24 +784,218 @@ def test_a_site_that_only_waited_for_its_network_gets_no_verdict_and_no_strike()
         lf._NET_SITES[PLATFORM_NET] = 0
         again = onboard.run_parallel([SPECS[2]], 2, stop_at="none", report_dir=str(TMP / "r5"))
         assert again["areas"][SPECS[2]]["status"] == "complete", again
-        assert {r[1] for r in WEB.log if r[2] == "/"} >= set(plat) and lf._NET_SITES[PLATFORM_NET] == 0
+        assert {r[1] for r in WEB.log if r[2] == "/"} >= set(plat) and not lf._NET_SITES.get(PLATFORM_NET)
     finally:
         screen.CHUNK_WALL_S = real_wall
         lf._NET_SITES.clear()
-    # the one check place held by another slice's batch: marked as our wait, no verdict
+    # every check place held by other slices' batches: marked as our wait, no verdict
     con = fresh()
     lat, lon = 32.72, -117.17
     con.execute("INSERT INTO venues (venue_id, name, norm_name, amenity, lat, lon, cell, website, addr, source) VALUES "
                 "('ovt/9', 'Lent Site Bar', 'lent site bar', 'bar', ?, ?, ?, 'https://own1-1.test/', '1 Main St', "
                 "'overture')", (lat, lon, store.cell_of(lat, lon)))
     con.commit()
-    assert layers._check_slots.acquire(timeout=1)
+    for _ in range(layers.CHECK_CONCURRENCY):
+        assert layers._check_slots.acquire(timeout=1)
     try:
         out = layers.check_sites(con, (lat - 1e-3, lon - 1e-3, lat + 1e-3, lon + 1e-3), time.monotonic() + 3)
         assert out["checked"] == 0 and layers.OWN_WAITS == {"ovt/9"} and not WEB.log, (out, layers.OWN_WAITS)
     finally:
-        layers._check_slots.release()
+        for _ in range(layers.CHECK_CONCURRENCY):
+            layers._check_slots.release()
         layers.OWN_WAITS.clear()
+
+
+def test_a_slow_check_holds_one_place_and_all_batches_share_the_ceiling():
+    """(2026-12-22) The website checks of all slices share CHECK_CONCURRENCY places: one slow site no longer keeps the
+    other places empty (one batch ran at a time), and batches at once never have more checks in flight than that. A
+    network's own room is never held while its site waits for a check place, nor the other way round."""
+    import contextlib
+    from dealfinder.atlas import verify
+    slow, state = threading.Event(), {"now": 0, "max": 0, "done": []}
+    lock = threading.Lock()
+
+    @contextlib.asynccontextmanager
+    async def factory():
+        async def get(url, deadline):
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            try:
+                while "slow" in url and not slow.is_set():
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.3)
+            finally:
+                with lock:
+                    state["now"] -= 1
+                    state["done"].append(url)
+            return verify._P(url, error="HTTP 404")
+        yield get
+
+    def batch(hosts, secs=20):
+        lf.run(layers._fetch_all([{"venue_id": h, "url": f"https://{h}/", "name": h} for h in hosts],
+                                 time.monotonic() + secs))
+    real, layers._factory, lf.NET_PACE_S = layers._factory, factory, PACE
+    fresh()
+    try:
+        first = threading.Thread(target=batch, args=(["slow.test"],))
+        first.start()
+        many = [threading.Thread(target=batch, args=([f"b{b}-{n}{'x' * n}.test" for n in range(5)],)) for b in range(6)]
+        for t in many:
+            t.start()
+        for t in many:
+            t.join(15)
+        assert len(state["done"]) == 30 and first.is_alive(), f"the slow site held the others up: {len(state['done'])}"
+        assert state["max"] == layers.CHECK_CONCURRENCY, state["max"]
+        lf._NET_SITES[PLATFORM_NET] = lf.NET_SITE_CONCURRENCY         # its network is busy: no check place is taken
+        batch(["sqsp-site0-0.test"], 1.5)
+        assert "sqsp-site0-0.test" in layers.OWN_WAITS and len(state["done"]) == 30
+        slow.set()
+        first.join(5)
+        assert layers._check_slots._value == layers.CHECK_CONCURRENCY, "every place given back"
+        assert not {k: n for k, n in lf._NET_SITES.items() if n and k != PLATFORM_NET}
+    finally:
+        slow.set()
+        layers._factory, lf.NET_PACE_S = real, 0.0
+        lf._NET_SITES.clear()
+        layers.OWN_WAITS.clear()
+
+
+def test_places_that_follow_the_macs_room_read_every_area_and_never_a_network_faster():
+    """(2026-12-22, atlas/room.py) A fed run with Slots: a step up during the run lets more areas read at once, never
+    more than the places; every area is read, and the pace to a shared /24 is the one of any other run."""
+    from dealfinder.atlas import room
+    fresh()
+    most, now, lock, step = [], [0], threading.Lock(), room.STEP_S
+
+    class Counting(room.Slots):
+        def __enter__(self):
+            super().__enter__()
+            with lock:
+                now[0] += 1
+                most.append((now[0], self.n))
+
+        def __exit__(self, *e):
+            with lock:
+                now[0] -= 1
+            super().__exit__(*e)
+    slots, readings, left = Counting(1, 3), room.readings, iter(SPECS)
+    room.readings, room.STEP_S = (lambda: {k: 0.0 for k in room.LIMITS}), 0.5
+    try:
+        out = onboard.run_parallel([], 1, stop_at="none", report_dir=str(TMP / "r8"), feed=lambda: next(left, None), slots=slots)
+    finally:
+        room.readings, room.STEP_S = readings, step
+    assert len(out["areas"]) == N_AREAS and all(a["status"] == "complete" for a in out["areas"].values()), out
+    assert slots.n == 3 and 1 < max(n for n, _ in most) <= 3 and most[0] == (1, 1), most
+    check_host_and_net_limits(WEB.log, WEB.max_busy, "following the room", robots_too=True)
+    assert min(gaps(t for t, _, _, n in WEB.log if n == PLATFORM_NET)) >= PACE - JIT
+
+
+def test_a_fed_run_with_slots_holds_no_more_areas_than_places_and_ends_when_the_feed_fails():
+    """(2026-12-22, review) the first list and the feed's workers started together: 10 areas in hand for 4 places. And a
+    feed that raised left the parked workers waiting for the rest of the hold, with the morning lock held."""
+    from dealfinder.atlas import room
+    fresh()
+    real, lock, now, most = onboard._onboard, threading.Lock(), [0], [0]
+
+    def stub(*a, **k):
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        time.sleep(0.2)
+        with lock:
+            now[0] -= 1
+        return {"status": "complete", "screen": {}}
+
+    def bad():
+        raise OSError("database is locked")
+    onboard._onboard = stub
+    try:
+        left = iter(SPECS[2:])
+        out = onboard.run_parallel(SPECS[:2], 1, stop_at="none", feed=lambda: next(left, None), slots=room.Slots(1, 9))
+        assert len(out["areas"]) == N_AREAS and 1 < most[0] <= 1 + onboard.MAP_AHEAD, (most, out)
+        fresh()
+        t = time.monotonic()
+        out = onboard.run_parallel(SPECS[:1], 1, stop_at="none", feed=bad, slots=room.Slots(1, 9),
+                                   stop_if=lambda: "never ended" if time.monotonic() - t > 8 else None)
+        assert not out.get("stopped") and out["areas"][SPECS[0]]["status"] == "complete", out
+    finally:
+        onboard._onboard = real
+
+
+def test_a_rest_that_begins_while_a_request_waits_keeps_it_home():
+    """(2026-12-22, review) the look at the rests is part of the wait for a turn, not only of its start."""
+    real, rest = (lf.NET_PACE_S, lf._net_key, lf.net_resting), []
+    client = types.SimpleNamespace(_transport=types.SimpleNamespace(_pool=types.SimpleNamespace(
+        _network_backend=lf.PublicOnlyBackend())))
+
+    async def key(host):
+        return "one resting net"
+
+    async def ask(host):
+        async with lf.net_slot(client, f"https://{host}/", time.monotonic() + 5) as ok:
+            return bool(ok)
+
+    async def both():
+        first = await ask("rest-a.test")
+        second = asyncio.create_task(ask("rest-b.test"))
+        await asyncio.sleep(0.1)                       # it waits for its turn
+        rest.append(1)
+        return first, await second
+    lf.NET_PACE_S, lf._net_key, lf.net_resting = 0.4, key, lambda k: bool(rest)
+    try:
+        assert asyncio.run(both()) == (True, False)
+        assert not lf._NET_BUSY.get("one resting net"), "its place is given back"
+    finally:
+        lf.NET_PACE_S, lf._net_key, lf.net_resting = real
+
+
+def test_a_contact_page_we_never_asked_leaves_no_verdict():
+    """(2026-12-22) the home page names no place and the contact page was never sent (no room before our wall, or our own
+    queue): our wait, not a site that belongs to someone else."""
+    import contextlib
+    from dealfinder.atlas import verify
+    real = layers._factory, layers.page_verdict, layers.place_links
+    slow = [0.0]
+
+    @contextlib.asynccontextmanager
+    async def factory():
+        async def get(url, deadline):
+            await asyncio.sleep(slow[0])
+            p = verify._P(url, error="paced: our queue" if "contact" in url else None)
+            p.own_wait = "contact" in url
+            return p
+        yield get
+    layers._factory, layers.page_verdict = factory, lambda p, url, v: "fail:elsewhere"
+    layers.place_links = lambda text, url: ["https://else.test/contact"]
+    try:
+        for slow[0], secs in ((0.0, 5.0), (0.8, 1.6)):
+            layers.OWN_WAITS.clear()
+            got = lf.run(layers._fetch_all([{"venue_id": "v", "url": "https://else.test/", "name": "x"}],
+                                           time.monotonic() + secs))
+            assert got == {} and layers.OWN_WAITS == {"v"}, (secs, got, layers.OWN_WAITS)
+    finally:
+        layers._factory, layers.page_verdict, layers.place_links = real
+        layers.OWN_WAITS.clear()
+
+
+def test_the_callers_stop_is_asked_during_a_hold_and_ends_it():
+    """(2026-12-22) stop_if (the national loop's weekly share) is asked before slices, STOP_ASK_S apart at most: once it
+    answers, no further slice or area starts and the run says why."""
+    fresh()
+    asked, passed = [], lambda: any(r[2] == "/" for r in WEB.log)     # the share is passed once a site was read
+    real, onboard.STOP_ASK_S = onboard.STOP_ASK_S, 0.0
+    try:
+        out = onboard.run_parallel(SPECS, 2, stop_at="none", report_dir=str(TMP / "r7"), lanes=1,
+                                   stop_if=lambda: asked.append(1) or ("weekly_share" if passed() else None))
+        assert out["stopped"] == "weekly_share" and asked, out
+        assert any(a.get("not_started") == "weekly_share" for a in out["areas"].values()), out
+        onboard.STOP_ASK_S = 60.0
+        asked.clear()
+        shared = onboard.Shared(1, PACE, lambda: asked.append(1))
+        assert [shared.stopped() for _ in range(5)] == [None] * 5 and len(asked) == 1, asked
+    finally:
+        onboard.STOP_ASK_S = real
 
 
 def test_an_interrupt_stops_every_area_under_the_lock_and_the_spacing():

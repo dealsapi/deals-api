@@ -43,8 +43,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .. import llm
 from ..switches import switch as _switch
-from . import onboard as O, store, venues as V
+from . import onboard as O, room, store, venues as V
 
 ROOT = V.ROOT
 QUEUE = Path(os.environ.get("ATLAS_NATIONAL_QUEUE") or ROOT / "data" / "cache" / "national" / "queue.json")
@@ -69,7 +70,7 @@ RETRY_D = 7                     # ... and the loop takes it again (its leftover 
 SETTLED_READ = 5
 SETTLED_SHARE = 0.02            # the OSM extract is rebuilt every ~18-24 days and Foursquare monthly
 BLOCK_MIN_VENUES = 5            # a block outside every Census place joins the queue with this many (in a top metro: any)
-PARALLEL = 4                    # areas at once (onboard.PARALLEL_MAX, LIMITS B63)
+PARALLEL = 4                    # areas at once to start with; more while the Mac has room (room.Slots, LIMITS B63)
 LANES = 4                       # slices in flight per area (2 until 2026-12-21; the fetch ceilings B24, B62-B64 are
                                 # process-wide and apart, so more lanes overlap model waits, not requests to a host)
 FEED = _switch("ATLAS_NATIONAL_FEED")    # a finished area is replaced at once (off: a batch waits for its slowest area)
@@ -628,7 +629,7 @@ def weekly_share_stop(out: dict, log=_log, meter=None) -> bool:
     morning), and the first-pass page reads go to the local model (their rows carry 'local:<model>' and stay held
     until the row check passes them). Without it the run ends with stopped 'weekly_share'. True: stop now.
     A meter that cannot be read never stops the loop (the usage-limit answer still does)."""
-    from .. import llm, usage
+    from .. import usage
     try:
         why = usage.share_passed(usage.share_setting(), meter() if meter else None)
     except Exception as ex:  # noqa: BLE001 - a meter failure is not a reason to stop or to go on blind: logged
@@ -690,6 +691,7 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         _progress(con, {**out, "areas": {}}, time.monotonic())
         return out
     t0 = time.monotonic()
+    slots = room.Slots(parallel, O.PARALLEL_MAX)      # one for the run: a new hold goes on where the last was
     tried: set[str] = set()
     locked: set[str] = set()
     while True:
@@ -736,8 +738,15 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
             log(f"  national: next area {c['name']} (until {stop_at}, {open_files()})")
             return c["spec"]
 
+        def share_stop() -> str | None:
+            """(2026-12-22) The share is asked during a hold too: once passed, no slice and no Claude call starts."""
+            if not weekly_share_stop(out, log):
+                return None
+            llm.pause_claude(out["weekly_share"])
+            return out["stopped"]
+
         r = O.run_parallel([c["spec"] for c in take], parallel=parallel, log=log, lanes=lanes, stop_at=stop_at,
-                           feed=feed if FEED else None)
+                           feed=feed if FEED else None, stop_if=share_stop, slots=slots if FEED else None)
         take = take + fed
         out["batches"] += 1
         if r.get("error"):
@@ -753,8 +762,8 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
                 tried.discard(next((c["key"] for c in take if c["spec"] == spec), None))   # resumes next batch
         out["sites_read"] += int(r.get("sites_read") or 0)
         _progress(con, out, t0)
-        why = r.get("stopped")
-        if why in ("usage_limit", "upkeep_daily", "interrupted", "names_down"):
+        why = out.get("stopped") or r.get("stopped")       # (set here only by the share: its pause reads as a usage limit)
+        if why in ("weekly_share", "usage_limit", "upkeep_daily", "interrupted", "names_down"):
             out["stopped"] = why
             break
     out["wall_s"] = round(time.monotonic() - t0, 1)

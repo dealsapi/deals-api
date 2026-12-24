@@ -14,6 +14,7 @@ import os
 import subprocess as sp
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -103,6 +104,36 @@ def test_stream_json_result_and_reading_are_parsed():
     # the limit itself: rejected with no utilization reads as 100%
     assert usage.rate_reading({"status": "rejected", "rateLimitType": "seven_day", "resetsAt": RESET})["util_pct"] == 100.0
     assert usage.rate_reading(None) == {} and usage.rate_reading({"status": "allowed"}) == {}
+
+
+def test_a_model_call_takes_text_only():
+    """What the CLI would be started with: no "@path" it could expand, and both of its own switches against it."""
+    got = {}
+
+    def run(cmd, **kw):
+        got.update(kw, cmd=cmd)
+        return sp.CompletedProcess(cmd, 0, stdout=stream({"structured_output": {"ok": True}}, 0.1), stderr="")
+
+    paths = ("@" + "a/" * 400 + "../" * 402 + "x", "@/tmp/x.txt", "@~/x.txt", "@../../x", "@./x", "@a/../../x", '@"/tmp/a b.txt"', '@"a/../../x"', "@'/tmp/x'", "@FILE:///x")
+    plain = "tacos @$5, 2 @ $9, @5pm, @tacoshop, hi@tacos.example, https://x.example/@tacos/video, @tacos/menu, 1/2 off @ 4... ok"
+    with env(), fresh_llm():
+        real, llm.subprocess.run = llm.subprocess.run, run
+        try:
+            for web in (False, True):
+                got.clear()
+                llm._cli("\n".join(paths) + "\n" + plain, {"type": "object"}, "haiku", web, 5)
+                assert "--restricted" in got["cmd"] and got["env"]["CLAUDE_CODE_DISABLE_ATTACHMENTS"] == "1"
+                *sent, last = got["input"].split("\n")
+                assert sent == ["@ " + p[1:] for p in paths] and last == plain, got["input"]
+        finally:
+            llm.subprocess.run = real
+
+
+def test_text_only_takes_long_pages_in_one_pass():
+    for unit in ("@", "a", "@a", "@a/", "../", "@a ", "@/x ", "@a/../"):
+        t0 = time.monotonic()
+        llm.text_only(unit * (800_000 // len(unit)))
+        assert time.monotonic() - t0 < 5, unit          # about 0.1 s; a pattern that looks back over the page takes minutes
 
 
 def test_the_cli_runs_stream_json_and_each_call_is_a_ledger_line():

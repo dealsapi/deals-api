@@ -101,6 +101,7 @@ class Topic:
     lead: str                       # what is on the page, after "<n> places"
     day_head: str = ""              # headings of a page with a section per weekday (else: per neighborhood)
     section: str = "food"         # the section of a neighborhood page the "more" link goes to
+    on_home: bool = False           # the home page links to it
 
     @property
     def by_day(self) -> bool:
@@ -109,13 +110,13 @@ class Topic:
 
 TOPICS = (
     Topic("lunch-specials", "Lunch specials", lambda d: G.section_of(d) == "lunch", "lunch specials",
-          "with a lunch special", section="lunch"),
+          "with a lunch special", section="lunch", on_home=True),
     Topic("taco-tuesday", "Taco Tuesday deals", _taco_tuesday, "Taco Tuesday deals",
-          "with a taco deal for Tuesday"),
+          "with a taco deal for Tuesday", on_home=True),
     Topic("food-specials-by-day", "Food specials by day", _day_food, "food specials by day of the week",
           "with a food special that runs on just one or two days of the week", day_head="{day} food specials"),
     Topic("kids-eat-free", "Kids eat free", _kids_free, "restaurants where kids eat free",
-          "where kids eat free", day_head="Kids eat free on {day}"),
+          "where kids eat free", day_head="Kids eat free on {day}", on_home=True),
     Topic("wing-specials", "Wing specials", _names(_WINGS), "wing specials",
           "with a deal on wings"),
     Topic("oyster-deals", "Oyster deals", _names(_OYSTERS), "oyster deals and happy hours",
@@ -277,7 +278,7 @@ def page(place: dict, t: Topic, ds: list[dict], on: list) -> tuple:
 <p class=asof>As of {G.asof_html(now, place['zone'])}. Every deal was on its restaurant's page in the last {FRESH_DAYS}
 days. Lowest price first.</p>
 {jump}
-{R.key()}</div>
+</div>
 {R.strips(secs)}
 <div class=paper>{links_html(place, on, skip=t.slug)}
 <p><a href="{place['path']}">All food deals in {e(place['name'])}</a> · <a href="/cities">Other cities</a></p>

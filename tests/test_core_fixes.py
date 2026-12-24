@@ -623,6 +623,56 @@ def test_fetch_connects_only_to_public_addresses():
         lf.CACHE.robots.clear()
 
 
+def test_our_own_network_and_other_ports_are_never_fetched():
+    """(2026-12-23) Under IPv6 this machine and its neighbours have public addresses. Read at run time, from what the
+    system prints; a fetch and the crawler's browser connect through the same rule."""
+    import asyncio
+    import subprocess
+    from dealfinder import livefetch as lf
+    mac = ("lo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\n\tinet6 ::1 prefixlen 128\n\tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x1\n"
+           "en0: flags=8863\n\tinet6 2606:4700:12:3401::5 prefixlen 64 autoconf temporary\n"
+           "\tinet 93.184.216.34 netmask 0xffffff00 broadcast 93.184.216.255\nutun3:\n\tinet 100.64.0.2 --> 100.64.0.2 netmask 0xffffffff\n")
+    linux = "    inet 93.184.216.34/24 brd 93.184.216.255 scope global eth0\n    inet6 2606:4700:12:3401::5/64 scope global\n"
+    old = "inet 93.184.216.34  netmask 255.255.255.0\n inet6 2606:4700:12:3401::5  prefixlen 64\n"
+    real, was = subprocess.run, dict(lf._OWN)
+    _, restore = _patched_dns({"own.test": ["2606:4700:12:3401::9"], "ok.test": ["93.184.217.1"]})
+    try:
+        for text in (mac, linux, old):
+            lf.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, text, "")
+            lf._OWN["at"] = float("-inf")
+            for ip in ("2606:4700:12:3401::5", "2606:4700:12:3401:ffff::1", "2606:4700:12:34ff::1", "93.184.216.34", "93.184.216.1",
+                       "::ffff:93.184.216.34", "64:ff9b::5db8:d822", "127.0.0.1", "fe80::1"):
+                assert not lf.reachable_ip(ip), (ip, text)
+            assert lf.reachable_ip("2606:4700:12:3500::1") and lf.reachable_ip("93.184.217.1"), lf.own_networks()
+        for host, port, why in (("own.test", 443, "our own network"), ("ok.test", 5000, "port 5000")):
+            try:
+                asyncio.run(lf.PublicOnlyBackend().connect_tcp(host, port, timeout=1))
+                raise AssertionError(f"{host}:{port} connected")
+            except lf.httpcore.ConnectError as e:
+                assert why in str(e), e
+        lf.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")
+        lf._OWN["at"] = float("-inf")
+        assert not lf.reachable_ip("93.184.216.34") and lf.reachable_ip("93.184.217.1"), "a failed read keeps the last answer"
+        assert lf.time.monotonic() - lf._OWN["at"] > lf.OWN_S - 3, "and is tried again soon"
+        lf._OWN["nets"] = ()
+        try:
+            asyncio.run(lf.PublicOnlyBackend().connect_tcp("ok.test", 443, timeout=1))
+            raise AssertionError("connected with its own networks unknown")
+        except lf.httpcore.ConnectError as e:
+            assert lf.net_error_kind(e) == "dns_unsure", "never the site's fault"
+        for text in ("inet 10.8.0.2 --> 10.8.0.1 netmask 0x0\n inet6 fd00::2 prefixlen 0\n", "inet 172.16.0.2/0 scope global\n",
+                     "inet addr:192.168.1.5  Mask:255.255.255.0\n inet 127.0.0.1/8\n"):
+            lf.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, text, "")
+            lf._OWN["at"] = float("-inf")
+            assert lf.reachable_ip("93.184.217.1") and lf.reachable_ip("2606:4700::1"), (text, lf.own_networks())
+    finally:
+        restore()
+        lf.subprocess.run = real
+        lf._OWN.update(was)
+    lf._OWN["at"] = float("-inf")
+    assert any(n.is_loopback for n in lf.own_networks() if n.version == 4), "this system's own print is understood"
+
+
 def test_robots_redirects_checked_each_hop():
     """H3: robots.txt redirects are followed by hand with blocked() on every hop: a 302 to cloud metadata, an IP
     literal or a non-http scheme is never requested; a normal redirect to the www host still is."""

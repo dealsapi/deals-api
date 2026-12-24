@@ -1155,7 +1155,8 @@ def run_queue(path: str, log=_log, **kw) -> dict:
 # a shared platform's /24 (Squarespace, Cloudflare, Shopify: the same few networks in every city) is asked, so the run
 # also spaces the request starts to one /24 (livefetch.NET_PACE_S) and reads at most livefetch.NET_SITE_CONCURRENCY
 # sites of one /24 at a time (a site waits for its network before its time budget starts, never inside it).
-PARALLEL_MAX = 4                 # areas screened at once, at most (each with its own `lanes` slices in flight)
+PARALLEL_MAX = 16                # areas screened at once, at most (each with its own `lanes` slices in flight); the national
+#                                  loop starts at its PARALLEL and follows the Mac's room up to this (atlas/room.py)
 # Seconds between two request starts to one /24 while areas are read at once: the morning refresh's own per-/24 gap
 # (watch.NET_GAP_S, B8), so at most 2 requests a second to one network. One area read alone (no spacing, 4 in flight)
 # sent its busiest /24 8-12 requests in its busiest second and 22-26 in its busiest 10 s (measured 2026-12-07); at
@@ -1182,6 +1183,7 @@ MAP_AHEAD = 2
 # locked". Waiting costs one thread some time; giving up costs the read.
 PARALLEL_BUSY_S = 90.0
 LOCK_RETRIES = 2                 # times an area cut off by the store's lock is taken again at once (what it read is stored)
+STOP_ASK_S = 60.0                # the caller's own stop (stop_if: the weekly share) is asked at most this often in a hold
 ALL_STOP = ("usage_limit", "upkeep_daily", "wall", "names_down")    # a screen's stop that stops every area
 #                                                                        (usd_cap: its own share)
 
@@ -1190,14 +1192,16 @@ class Shared:
     """What the areas read at once share: `gate` (map loading and the closing steps, one area at a time), the stop
     every screen asks before a slice starts, and the sites already planned by an area (read once, by the first)."""
 
-    def __init__(self, n: int, net_pace_s: float):
+    def __init__(self, n: int, net_pace_s: float, stop_if=None, slots=None):
         import threading
         self.n, self.net_pace_s = n, net_pace_s
         self.gate = threading.Lock()
-        self.screens = threading.BoundedSemaphore(n)     # areas reading sites at once (B63), whatever loads maps ahead
+        # areas reading sites at once (B63), whatever loads maps ahead
+        self.screens = slots or threading.BoundedSemaphore(n)
         self._lock = threading.Lock()
         self._why: str | None = None
         self._sites: dict[str, str] = {}
+        self._stop_if, self._ask_at = stop_if, 0.0
 
     def stop(self, why: str) -> None:
         with self._lock:
@@ -1207,6 +1211,14 @@ class Shared:
         from .. import llm
         if llm.usage_latched():
             self.stop("usage_limit")
+        with self._lock:
+            now = time.monotonic()
+            ask = self._stop_if and not self._why and now >= self._ask_at
+            if ask:
+                self._ask_at = now + STOP_ASK_S
+        why = self._stop_if() if ask else None
+        if why:
+            self.stop(why)
         with self._lock:
             return self._why
 
@@ -1230,7 +1242,7 @@ def _settle_shared(con, todo, out: dict) -> None:
             got.update(status="complete", sites_left=0)
 
 
-def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, **kw) -> dict:
+def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, stop_if=None, slots=None, **kw) -> dict:
     """`jobs onboard --areas "A; B; C" --parallel N` (or --queue FILE --parallel N): up to N areas' screens at once,
     in this one process, under one hold of the morning lock. Same reads, same stores and reports as the queue's; no
     host asked faster than alone, a /24 at most once per PARALLEL_NET_PACE_S (see above). Stops every area at the first usage-limit answer,
@@ -1239,7 +1251,9 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, **kw)
     recorded 'error' and the others go on.
     (2026-12-21) feed() -> the next area or None (nothing more this hold), asked one caller at a time whenever a place
     is free, so a finished area is replaced at once instead of when the slowest of the batch ends; still at most
-    `parallel` areas read sites at once. Not with a finite usd (its even split needs the whole list)."""
+    `parallel` areas read sites at once. Not with a finite usd (its even split needs the whole list).
+    stop_if() -> a reason that stops every area or None, asked before a slice starts, every STOP_ASK_S at most.
+    slots (room.Slots, with a feed): the number of areas at once then moves with the Mac's room, not `parallel`."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from .. import livefetch as lf
@@ -1276,7 +1290,7 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, **kw)
     todo.extend(x for x in map(admit, specs) if x)
     con.commit()
     each = total if total == float("inf") else round(total / max(1, len(todo)), 4)
-    shared = Shared(n, PARALLEL_NET_PACE_S)
+    shared = Shared(n, PARALLEL_NET_PACE_S, stop_if, slots)
     t0 = time.monotonic()
 
     def one(item):
@@ -1304,25 +1318,32 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, **kw)
                    cost_usd=r["screen"].get("cost_usd"), stopped=r["screen"].get("stopped"))
         return spec, got
 
-    feed_lock = threading.Lock()
+    feed_lock, ended = threading.Lock(), threading.Event()
 
-    def fed() -> None:
-        """One worker of a fed run: the next area from the feed until it has none or every area stops."""
+    def fed(i: int, item=None) -> None:
+        """One worker of a fed run: its area of the first list, then the next from the feed until it has none or every
+        area stops."""
+        if item:
+            out["areas"][item[0]] = one(item)[1]
         while not shared.stopped() and (deadline is None or deadline - time.monotonic() > MIN_SCREEN_S):
+            if slots and i >= slots.n + MAP_AHEAD:       # no room for its area now
+                if ended.wait(1.0):
+                    return
+                continue
             with feed_lock:
                 try:
                     spec = feed()
                 except Exception as ex:  # noqa: BLE001 - no more areas this hold; the ones being read go on
                     log(f"  ! onboard feed: {type(ex).__name__}: {str(ex)[:160]}")
-                    return
+                    spec = None
                 if spec is None:
+                    ended.set()
                     return
                 item = admit(spec)
                 if item is None:
                     continue
                 todo.append(item)
-            _, got = one(item)
-            out["areas"][item[0]] = got
+            out["areas"][item[0]] = one(item)[1]
 
     try:
         with morning_lock(con) if kw.get("lock", True) else nullcontext():
@@ -1330,11 +1351,14 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, **kw)
             busy0, store.BUSY_S = store.BUSY_S, max(store.BUSY_S, PARALLEL_BUSY_S)      # (each area's threads are new)
             iso0, store.ISOLATION = store.ISOLATION, "IMMEDIATE"
             con.execute(f"PRAGMA busy_timeout={int(store.BUSY_S * 1000)}")
-            workers = n + (MAP_AHEAD if feed else 0)
-            ex = ThreadPoolExecutor(workers, thread_name_prefix="onboard-area")
+            workers = (slots.high if slots else n) + (MAP_AHEAD if feed else 0)
+            ex, over = ThreadPoolExecutor(workers, thread_name_prefix="onboard-area"), threading.Event()
             try:
-                futs = [ex.submit(one, item) for item in list(todo)]
-                more = [ex.submit(fed) for _ in range(workers)] if feed else []
+                first = dict(enumerate(todo))
+                futs = [] if feed else [ex.submit(one, item) for item in first.values()]
+                more = [ex.submit(fed, i, first.get(i)) for i in range(max(workers, len(first)))] if feed else []
+                if slots:
+                    threading.Thread(target=slots.follow, args=(over, log), daemon=True).start()
                 for f in futs:
                     spec, got = f.result()
                     out["areas"][spec] = got
@@ -1352,6 +1376,7 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, **kw)
                         break
                     except KeyboardInterrupt:
                         shared.stop("interrupted")
+                over.set()
                 lf.NET_PACE_S, store.BUSY_S, store.ISOLATION = pace0, busy0, iso0
                 con.execute(f"PRAGMA busy_timeout={int(busy0 * 1000)}")
             _settle_shared(con, todo, out)
@@ -1377,7 +1402,8 @@ def add_parser(sub) -> None:
     x.add_argument("--queue", help="file of areas, one per line: run them in turn (overnight)")
     x.add_argument("--areas", help="several areas, separated by ';' (\"Clifton, NJ; Passaic, NJ\"): as --queue")
     x.add_argument("--parallel", type=int, default=1,
-                   help=f"with --areas or --queue: read up to this many areas at once (at most {PARALLEL_MAX}), in this "
+                   help=f"with --areas or --queue: read up to this many areas at once (at most {PARALLEL_MAX}; "
+                        "only `jobs national` follows this machine's room), in this "
                         "one process and under the one lock; no host is asked faster than alone, a shared network "
                         "at most twice a second, and every area stops at the first usage-limit answer (default 1: "
                         "in turn)")

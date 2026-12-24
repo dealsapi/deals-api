@@ -168,6 +168,19 @@ def test_a_closure_not_yet_begun_moves_no_start_date():
     assert con.execute("SELECT valid_from FROM deals WHERE deal_id='d1'").fetchone()[0] == "2031-12-27"
 
 
+def test_a_closure_is_kept_once_it_is_over():
+    con = fresh_db()
+    for c, today in ((("2031-12-01", "2031-12-31"), "2031-12-01"), (("2031-12-02", "2032-01-01"), "2031-12-02"),   # read again
+                     (("2032-02-01", "2032-02-10"), "2032-01-20")):                                              # another one
+        discover.store_closure(con, "node/7", (*c, "closed", HOME), today)
+    discover.apply_closure(con, "node/7", "2032-02-10")
+    discover.apply_closure(con, "node/7", "2032-02-11")
+    discover.apply_closure(con, "node/7", "2032-02-12")
+    got = [[json.loads(x)["to"] if x else None for x in r] for r in con.execute(
+        "SELECT before, after FROM place_change WHERE place_id='node/7' AND field='closure' ORDER BY change_id")]
+    assert got == [[None, "2031-12-31"], ["2032-01-01", "2032-02-10"], ["2032-02-10", None]], got
+
+
 def test_start_unquoted():
     page = "specials every friday, rib plate special: $17. dine-in or pickup. new year's eve dinner $60 per guest"
     assert RT.start_unquoted({"valid_from": "2031-12-27"}, ["every friday, rib plate special: $17"], page, "2031-03-07")

@@ -1,14 +1,15 @@
-/* dealsapi.dev as a till receipt: one narrow font, one paper, dashed rules, prices at the right edge, an hours bar under
-   each deal. The look is all here (map.css has the map's part); dealfinder/receipt.py has the empty elements it draws on.
-   Words that only decorate (the hour scale, the key, the bands) are `content` here, so the pages' own text stays as is. */
+/* dealsapi.dev as a till receipt: one narrow font, one paper, dashed rules, prices at the right edge. The look
+   is all here (map.css has the map's part); dealfinder/receipt.py has the empty elements it draws on.
+   Words that only decorate (the bands) are `content` here, so the pages' own text stays as is. */
 @font-face{font-family:Iosevka;src:url(/assets/fonts/iosevka-latin.woff2) format("woff2");font-weight:400;font-display:swap}
 @font-face{font-family:Iosevka;src:url(/assets/fonts/iosevka-latin-700.woff2) format("woff2");font-weight:700;font-display:swap}
-:root{color-scheme:light dark;--bg:#c4c7c9;--paper:#fdfdfb;--fg:#1b1b1d;--muted:#55565a;--line:#77787c;--tick:#c4c5c7;
+:root{color-scheme:light;--bg:#c4c7c9;--paper:#fdfdfb;--fg:#1b1b1d;--muted:#55565a;--line:#77787c;
 --text:Iosevka,ui-monospace,Menlo,Consolas,"Liberation Mono",monospace;--strip:25.5rem;--pad:14px;--gap:20px}
-@media(prefers-color-scheme:dark){:root{--bg:#0c0d0e;--paper:#222326;--fg:#ececea;--muted:#b2b3b6;--line:#8d8e92;--tick:#505156}}
+/* dark only by the switch under the footer's "Settings" (theme.js), never by the system setting */
+:root[data-theme=dark]{color-scheme:dark;--bg:#0c0d0e;--paper:#222326;--fg:#ececea;--muted:#b2b3b6;--line:#8d8e92}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-html{-webkit-text-size-adjust:100%;scroll-padding-top:34px}
+html{-webkit-text-size-adjust:100%}
 body{margin:0;overflow-wrap:break-word;background:var(--bg);color:var(--fg);font:16px/1.35 var(--text);padding:8px}
 a{color:inherit;text-underline-offset:.2em;overflow-wrap:anywhere}
 a:hover{text-decoration-thickness:2px}
@@ -27,11 +28,16 @@ ul,ol{padding-left:2ch;margin:.8em 0}ul{list-style:"* "}li{margin:.35em 0}
 .brand{display:inline-block;font-size:26px;line-height:44px;font-weight:700;text-transform:uppercase;text-decoration:none;transform:scaleY(1.7);margin-block:8px 10px}
 /* the logo is drawn by the stylesheet: decoration beside the name, nothing for a reader of the text */
 .brand::before{content:"";display:inline-block;width:40px;height:40px;margin-right:.6ch;vertical-align:middle;background:url(/assets/logo.svg) center/contain no-repeat;transform:scaleY(calc(1/1.7));margin-block:-10px}
+:root[data-theme=dark] .brand::before{filter:invert(1)}
 nav{display:flex;flex-wrap:wrap;justify-content:center;gap:0 1.5ch;font-size:clamp(13px,3.7vw,15px)}
 nav a{display:inline-flex;align-items:center;min-height:44px}
 nav a[aria-current]{font-weight:700;text-decoration:none}
 footer{padding-block:6px 20px;text-align:center}
 footer p:first-child{border-top:1px dashed var(--line);padding-top:1.2em}
+/* theme.js puts these two there: "Settings", closed, with the dark mode switch in it */
+.settings summary{width:max-content;margin-inline:auto;line-height:44px;cursor:pointer;text-decoration:underline;text-underline-offset:.2em}
+.settings button{min-height:44px;padding:0 1ch;border:0;background:none;color:inherit;font:inherit;cursor:pointer}
+.settings span::before{content:"[ ] ";white-space:pre}.settings [aria-pressed=true] span::before{content:"[x] "}
 
 /* ---- headings and rules ---- */
 h1{font-size:19px;line-height:1.35;text-align:center;text-transform:uppercase;text-wrap:balance;margin:.8em 0}
@@ -75,16 +81,8 @@ table:not(.stack) :is(td,th):last-child{padding-right:0}
 table.sums{display:table}table.sums a,:is(h3,h4)>a:only-child{display:flex;align-items:center;min-height:44px}table.sums td{vertical-align:middle}
 
 /* ---- deals: one item, its detail indented under it, like an order and its extras ---- */
-.stack,.stack tbody,.stack thead,.stack thead tr{display:block}
-.stack thead{position:sticky;top:0;z-index:2;background:var(--paper);border-bottom:1px solid var(--line);padding-block:3px}
-.stack thead th{padding:0;font-size:0;line-height:0}.stack thead th:not(:has(.scale)){position:absolute;clip-path:inset(50%)}
-.stack thead th:has(.scale){display:block}
-.scale{display:flex;justify-content:space-between;font-size:14px;line-height:20px;font-weight:400}
-.scale span{width:0;display:flex;justify-content:center}
-.scale span:first-child{justify-content:flex-start}.scale span:last-child{justify-content:flex-end}
-.scale span:nth-child(1)::after{content:"11am"}.scale span:nth-child(2)::after{content:"1"}.scale span:nth-child(3)::after{content:"3"}
-.scale span:nth-child(4)::after{content:"5"}.scale span:nth-child(5)::after{content:"7"}.scale span:nth-child(6)::after{content:"9"}
-.scale span:nth-child(7)::after{content:"11pm"}
+.stack,.stack tbody{display:block}
+.stack thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 tbody[data-n]::before{display:flex;justify-content:space-between;font-weight:700;text-transform:uppercase;padding:4px 1ch;margin-top:6px;border:1.5px solid var(--fg);content:"Another day: " attr(data-n)}
 tbody.now[data-n]::before{content:"On today: " attr(data-n);background:var(--fg);color:var(--paper)}
 .stack tbody tr{display:flex;flex-wrap:wrap;column-gap:2ch;padding-top:12px}
@@ -97,27 +95,16 @@ tbody.now[data-n]::before{content:"On today: " attr(data-n);background:var(--fg)
 .stack .same td[data-l=Deal]{order:1;flex:1 1 60%}.stack .same::before{content:"";flex:0 0 100%;order:3}.stack tbody .same{padding-top:6px}
 .stack td[data-l=Days]{flex:1 1 auto;padding-left:2ch}
 .on::before{content:"\00b7  "}
-.stack td[data-l=Hours]{display:contents}
-.h{order:4;margin-left:auto;text-align:right}
+.stack td[data-l=Hours]{margin-left:auto;text-align:right}
+/* a table with no Days cell: the hours start the line under the deal */
+.stack td[data-l=Deal]+[data-l=Hours]{margin-left:0;padding-left:2ch}
+/* days and hours end their line: the page's link and its date are the next one */
+.stack tbody tr::after{content:"";flex:0 0 100%;order:5}
 .stack td[data-l="Venue's page"]{order:6;flex:1 1 50%;min-width:0;overflow-wrap:anywhere}
 .stack td[data-l="Venue's page"] a{display:inline-flex;min-height:44px;padding-top:3px}
 .stack td[data-l="Last checked"]{order:7;padding-top:3px;color:var(--muted)}
 .stack td[data-l="Last checked"]::before{content:"Checked "}
 
-/* the hours bar: 11 am to 11 pm, a tick every hour. Solid today, outline another day, striped where the page gives no
-   start or end, < or > where the deal goes on past the scale */
-.b{order:5;flex:0 0 100%;display:block;position:relative;height:12px;margin-top:2px;border-bottom:1px solid var(--tick);
-background:repeating-linear-gradient(90deg,var(--tick) 0 1px,#0000 1px calc((100% - 1px)/12))}
-.b[class*=" w"]::before{content:"";position:absolute;top:1px;height:9px;left:calc(var(--s)*100%/24);width:calc(var(--w)*100%/24);background:var(--paper);border:1.5px solid var(--fg)}
-.t .b::before{background:var(--fg)}
-.b.ns::before,.b.ne::before{border-style:solid;border-width:0;background:repeating-linear-gradient(90deg,var(--fg) 0 5px,#0000 5px 9px)}
-tr:not(.t) .b:is(.ns,.ne)::before{background:repeating-linear-gradient(90deg,var(--fg) 0 1.5px,#0000 1.5px 7px);border-width:1.5px}
-.b:is(.lt,.gt)::after{position:absolute;top:-4px;left:-1.35ch;right:-1.35ch;line-height:18px;font-weight:700;content:"<"}
-.b.gt::after{content:">";text-align:right}.b.lt.gt::after{content:"< >";text-align:left;text-align-last:justify}
-.s0{--s:0}.s1{--s:1}.s2{--s:2}.s3{--s:3}.s4{--s:4}.s5{--s:5}.s6{--s:6}.s7{--s:7}.s8{--s:8}.s9{--s:9}.s10{--s:10}.s11{--s:11}.s12{--s:12}
-.s13{--s:13}.s14{--s:14}.s15{--s:15}.s16{--s:16}.s17{--s:17}.s18{--s:18}.s19{--s:19}.s20{--s:20}.s21{--s:21}.s22{--s:22}.s23{--s:23}
-.w1{--w:1}.w2{--w:2}.w3{--w:3}.w4{--w:4}.w5{--w:5}.w6{--w:6}.w7{--w:7}.w8{--w:8}.w9{--w:9}.w10{--w:10}.w11{--w:11}.w12{--w:12}
-.w13{--w:13}.w14{--w:14}.w15{--w:15}.w16{--w:16}.w17{--w:17}.w18{--w:18}.w19{--w:19}.w20{--w:20}.w21{--w:21}.w22{--w:22}.w23{--w:23}.w24{--w:24}
 /* the Food and Drinks switches: which radio is on hides the other kind's rows, and what then has none left */
 .fd{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}.fd input{position:absolute;opacity:0;width:1px;height:1px}
 .fd label{display:none;align-items:center;gap:1ch;min-height:44px;padding:0 1.5ch;border:1px solid var(--fg);cursor:pointer}
@@ -128,14 +115,6 @@ tr:not(.t) .b:is(.ns,.ne)::before{background:repeating-linear-gradient(90deg,var
 body:has(#fd-f:checked) :is(.od,[data-f="0"]:not(.fd),tbody:has(.g):not(:has(.t:not(.od)))),
 body:has(#fd-d:checked) :is(.of,[data-d="0"]:not(.fd),tbody:has(.g):not(:has(.t:not(.of)))){display:none!important}
 body:has(#fd-f:checked,#fd-d:checked) .n{font-size:0}body:has(#fd-f:checked) .n::after{content:attr(data-f);font-size:16px}body:has(#fd-d:checked) .n::after{content:attr(data-d);font-size:16px}
-.key{display:grid;grid-template-columns:1fr 1fr;gap:2px 2ch;margin:1em 0;color:var(--muted);font-size:14px}
-.key span{display:flex;align-items:center;gap:1ch}
-.key span::before{content:"";flex:none;width:4ch;height:9px;border:1.5px solid var(--fg)}
-.key span:nth-child(1)::before{background:var(--fg)}.key span:nth-child(1)::after{content:"on today"}
-.key span:nth-child(2)::after{content:"another day"}
-.key span:nth-child(3)::before{border:0;background:repeating-linear-gradient(90deg,var(--fg) 0 5px,#0000 5px 9px)}.key span:nth-child(3)::after{content:"no start or end"}
-.key span:nth-child(4)::before{content:"< >";border:0;height:auto;color:var(--fg);font-weight:700}.key span:nth-child(4)::after{content:"before 11, after 11"}
-
 /* the example answer on the home page, printed */
 .slip{margin-bottom:1em}
 .slip p{display:flex;justify-content:space-between;gap:2ch;margin:0}
@@ -165,5 +144,5 @@ body{display:grid;justify-content:center;column-gap:var(--gap);padding:var(--gap
 .strip:only-child{grid-column:1/-1}
 .doc{grid-template-columns:var(--strip) minmax(0,46rem)}
 }
-@media(max-width:300px){.key{grid-template-columns:minmax(0,1fr)}h1,h2,h3{overflow-wrap:anywhere;hyphens:auto}.slip p{flex-wrap:wrap}table.sums :is(th,td){overflow-wrap:anywhere}}
+@media(max-width:300px){h1,h2,h3{overflow-wrap:anywhere;hyphens:auto}.slip p{flex-wrap:wrap}table.sums :is(th,td){overflow-wrap:anywhere}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

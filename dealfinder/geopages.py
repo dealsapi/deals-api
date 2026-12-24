@@ -37,7 +37,7 @@ import sqlite3
 import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
@@ -46,6 +46,7 @@ from . import devsite as D
 from . import receipt as R
 from . import todayten as TT
 from .atlas import conditions as _conditions
+from .geo import haversine_m
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEED = os.path.join(REPO, "data", "seed", "nyc_nta.json")
@@ -256,6 +257,19 @@ def kinds_text(ds: list[dict]) -> str:
     by = by_section(ds)
     ks = [label.lower() for k, label in SECTIONS[:3] if len(by[k]) >= TITLE_MIN]
     return _and(ks) or "food and drink deals"
+
+
+DESC_MAX = 155           # characters of a page's description a results page shows before it cuts
+
+
+def meta_desc(*sentences: str) -> str:
+    """A page's description: the first sentence, then each next one while the whole stays within DESC_MAX."""
+    out = sentences[0]
+    for s in sentences[1:]:
+        if len(out) + 1 + len(s) > DESC_MAX:
+            break
+        out += " " + s
+    return out
 
 
 def _and(xs: list[str]) -> str:
@@ -808,7 +822,7 @@ def _host(url: str) -> str:
     return h[4:] if h.startswith("www.") else h
 
 
-TABLE_HEAD = (f"<tr><th>Venue</th><th>Deal</th><th>Price</th><th>Days</th><th>Hours{R.scale()}</th><th>Last checked</th>"
+TABLE_HEAD = (f"<tr><th>Venue</th><th>Deal</th><th>Price</th><th>Days</th><th>Hours</th><th>Last checked</th>"
               "<th>Venue's page</th></tr>")
 
 
@@ -856,14 +870,14 @@ def deal_cells(d: dict, mark: str = "") -> str:
     until = f"<br><small>until {e(d['valid_to'])}</small>" if d.get("valid_to") else ""
     return (f"<td data-l=Deal>{e(d['title'])}{cond}</td><td data-l=Price>{e(shown_price(d))}</td>"
             f"<td data-l=Days>{e(days_text(d['days']))}{mark}{until}</td>"
-            + R.hours_cell(hours_text(d["start_time"], d["end_time"]), d["start_time"], d["end_time"]) +
+            + f"<td data-l=Hours>{e(hours_text(d['start_time'], d['end_time']))}</td>"
             f"<td data-l=\"Last checked\">{e(d['checked'])}</td><td data-l=\"Venue's page\"><a "
             f"href=\"{e(d['source'])}\">{e(_host(d['source']))}</a></td>")
 
 
 def deal_table(ds: list[dict], today: date, key=None, mark: bool = True) -> str:
     """One row per deal. Default order: on today first, then by venue. mark: label the rows on today, and set them apart
-    from the others (the bands' words are in style.css). A row on today has the class `t`: a solid hours bar."""
+    from the others (the bands' words are in style.css). A row on today has the class `t`."""
     key = key or (lambda x: (not on_day(x, today), x["venue_name"].lower(), x["venue_id"], _start_key(x), x["title"]))
     rows: dict = {True: [], False: []}
     each: dict = {True: [], False: []}
@@ -887,10 +901,10 @@ def kinds_table(on: list[dict], cap: dict) -> str:
             ds = sorted(by[k], key=lambda d: (price_text(d) == NO_PRICE, _start_key(d), d["venue_name"].lower()))[:cap[k]]
             bodies += (f"<tbody {shares(by[k])}><tr class=g><th colspan=4 scope=rowgroup>{e(label)} ({n_(by[k])})</th></tr>" + "".join(
                 f"<tr class=\"t{only(d)}\"><td><strong>{e(d['venue_name'])}</strong></td><td data-l=Deal>{e(d['title'])}</td>"
-                + R.hours_cell(hours_text(d["start_time"], d["end_time"]), d["start_time"], d["end_time"]) +
+                + f"<td data-l=Hours>{e(hours_text(d['start_time'], d['end_time']))}</td>"
                 f"<td data-l=\"Venue's page\"><a href=\"{e(d['source'])}\">{e(_host(d['source']))}</a></td></tr>"
                 for d in ds) + "</tbody>")
-    return (f"<table class=stack {shares(on)}><thead><tr><th>Venue</th><th>Deal</th><th>Hours{R.scale()}</th><th>Venue's page</th></tr>"
+    return (f"<table class=stack {shares(on)}><thead><tr><th>Venue</th><th>Deal</th><th>Hours</th><th>Venue's page</th></tr>"
             f"</thead>{bodies}</table>" if bodies else "")
 
 
@@ -962,7 +976,7 @@ def sections_html(ds: list[dict], today: date, name: str, ref: str) -> tuple[str
     """The deals of a neighborhood page: (links to its sections, the sections, food first)."""
     by = by_section(ds)
     have = [(k, label, by[k]) for k, label in SECTIONS if by[k]]
-    return jump_html([(k, label, len(g)) for k, label, g in have]) + R.key(), join_sections(
+    return jump_html([(k, label, len(g)) for k, label, g in have]), join_sections(
         [(f"<h2 id={k}>{e(label)} in {e(name)}</h2>" + deal_table(g, today), len(g)) for k, label, g in have], ref)
 
 
@@ -1101,7 +1115,7 @@ def area_page(path: str, name: str, inside: str, ds: list[dict], now: datetime, 
     lat, lon = sum(d["lat"] for d in ds) / len(ds), sum(d["lon"] for d in ds) / len(ds)
     jump, secs = sections_html(ds, today, name, ref)
     body = f"""<div class=paper>{cr}
-<h1>{e(name)} {e(what)}</h1>
+<h1>{e(name)}, {e(inside)}: {e(what)}</h1>
 <p class=lead>{e(count_text(ds))} at {n_v} restaurants and bars in {e(name)}, {e(inside)}. {on} are on today,
 {DAY_NAMES[today.weekday()]}. Each one links to the place's own page.</p>
 <p class=asof>As of {asof_html(now, zone)}.{e(also)}</p>
@@ -1115,10 +1129,43 @@ def area_page(path: str, name: str, inside: str, ds: list[dict], now: datetime, 
 <p class=links>{near}</p>
 {FOOT}</div>"""
     title = f"{name}, {inside}: {what}"
-    desc = (f"{count_text(ds)} at {n_v} restaurants and bars in {name}, {inside}, with prices, days and hours, each "
-            f"linked to the place's own page. Updated {now.strftime('%b %-d, %Y')}.")
+    desc = meta_desc(f"{len(ds):,} deals at {n_v} places in {name}, {inside}: {what}.",
+                     "Prices, days and hours from each place's own page.")
     ld = [collection_ld(path, title, desc, now, f"{name}, {inside}", venues_ld(ds, path, locality, region)), cr_ld]
     return path, path.lstrip("/") + ".html", title, desc, body, ld
+
+
+NEAR_M = 650              # metres from a landmark, in a straight line: 0.4 miles
+NEAR_MIN, NEAR_ROWS = 5, 8
+
+
+def near_html(m: dict) -> dict:
+    """{page slug: its "Food deals near <landmark>" sections}: each of the map's landmarks once, on the page of the
+    neighborhood that holds it. Any listed deal in the city counts, one a place, nearest place first, when it is on food and
+    its page was read in the last topicpages.FRESH_DAYS days; no section below NEAR_MIN places. Not a park or a bridge: its
+    one point is not where people are."""
+    if "near" not in m:
+        from .topicpages import FRESH_DAYS
+        since, areas = (m["today"] - timedelta(days=FRESH_DAYS)).isoformat(), load_areas()
+        slug_of = {(p["borough"], p["base"]): p["slug"] for p in m["pages"].values()}
+        food = sorted((d for d in every_deal(m) if d["checked"] >= since and offer_level(d) != DRINKS), key=lambda d: (
+            not on_day(d, m["today"]), -offer_level(d), price_text(d) == NO_PRICE, _start_key(d), d["title"], d["deal_id"]))
+        m["near"] = defaultdict(str)
+        for x in landmarks()["landmarks"]:
+            a, by = area_of(x["lat"], x["lon"], areas), {}
+            if x["kind"] in ("park", "bridge") or not a or (a["borough"], a["base"]) not in slug_of:
+                continue
+            for d in food:
+                far = haversine_m(x["lat"], x["lon"], d["lat"], d["lon"])
+                if far <= NEAR_M:
+                    by.setdefault(d["venue_id"], {**d, "far": far, "addr": ", ".join(
+                        filter(None, (f"{max(far / 1609.34, 0.1):.1f} mi", d.get("addr"))))})
+            if len(by) >= NEAR_MIN:
+                rows = sorted(by.values(), key=lambda d: (d["far"], d["venue_id"]))[:NEAR_ROWS]
+                m["near"][slug_of[a["borough"], a["base"]]] += (
+                    f"<h2 id=near-{slug(x['name'])}>Food deals near {e(x['name'])}</h2><p>Nearest first, in a straight line.</p>"
+                    + deal_table(rows, m["today"], key=lambda d: d["far"], mark=False))
+    return m["near"]
 
 
 def nearest(places_: list[dict], lat: float, lon: float, n: int = 8) -> list[dict]:
@@ -1135,7 +1182,8 @@ def page_area(m: dict, p: dict) -> tuple:
         trail=[("/", "Home"), ("/nyc", "NYC food deals"), (path_of(m, boro=p["borough"]), p["borough"])],
         near=" · ".join(f'<a href="{path_of(m, q["slug"])}">{e(q["name"])}</a>' for q in near)
         + f' · <a href="{path_of(m, boro=p["borough"])}">All of {e(p["borough"])}</a> · <a href="/nyc">NYC food deals today</a>',
-        ref="site-neighbourhood", also=also, links=topic_links(m), top=map_link("n=" + p["slug"], f"See {p['name']} on the map"))
+        ref="site-neighbourhood", also=also, top=map_link("n=" + p["slug"], f"See {p['name']} on the map"),
+        links=near_html(m).get(p["slug"], "") + topic_links(m))
 
 
 def topic_place(m: dict) -> dict:
@@ -1199,7 +1247,7 @@ read on the place's own website. Pick a neighborhood.</p>
 {map_link("b=" + slug(boro), f"See {boro} on the map")}
 {D.agent_line("site-borough") if all_ds else ""}
 {ten_html((m.get("ten") or {}).get(path), on, today, boro)}
-{search_link(boro, boro + ", New York", "site-borough")}{R.key()}</div>
+{search_link(boro, boro + ", New York", "site-borough")}</div>
 <div class=strips><div class=strip>{"<h2>Neighborhoods</h2><table class=sums><thead><tr><th>Neighborhood</th><th>Places</th><th>Lunch specials</th><th>All deals</th><th>On today</th></tr></thead><tbody>" + rows + "</tbody></table>" if mine else ""}{kinds_}</div>
 <div class=strip>{"<h2 id=elsewhere>Elsewhere in " + e(boro) + "</h2><p>Areas with fewer than " + str(MIN_VENUES) + " places listed have no page of their own; their deals are here." + (f" {rest} more rows are not shown; ask the API for them." if rest > 0 else "") + "</p>" + "".join(parts) if parts else ""}</div></div>
 <div class=paper>{topic_links(m)}
@@ -1208,8 +1256,8 @@ read on the place's own website. Pick a neighborhood.</p>
 <p class=links><a href="/nyc">NYC food deals today</a> · {" · ".join(f'<a href="{path_of(m, boro=b)}">{e(b)}</a>' for b in BOROUGHS if b != boro)}</p>
 {FOOT}</div>"""
     title = f"{boro}, NYC: {what} by neighborhood"
-    desc = (f"{count_text(all_ds)} in {boro} by neighborhood, with prices, days and hours, each linked to "
-            f"the place's own page. Updated {now.strftime('%b %-d, %Y')}.")
+    desc = meta_desc(f"{len(all_ds):,} deals in {boro}, NYC, by neighborhood: {what}.",
+                     "Prices, days and hours from each place's own page.")
     lst = [{"@type": "ListItem", "position": i + 1, "url": D.SITE + path_of(m, p["slug"]), "name": p["name"]}
            for i, p in enumerate(mine)]
     ld = [collection_ld(path, title, desc, now, f"{boro}, New York, NY", lst), cr_ld]
@@ -1307,15 +1355,15 @@ def page_hub(m: dict) -> tuple:
 lists them all, with prices, days and hours.</p>
 {topic_links(m)}
 <p class=links><strong>By borough:</strong> {boros}</p>
-{R.key()}</div>
+</div>
 {R.strips(secs)}
 <div class=paper>{D.agent_block(ref, 40.7306, -73.9866)}
 {faq_html(items)}
 {FOOT}
 {MAP_CREDITS}</div>"""
     title = "NYC food deals today: lunch specials, food specials and happy hours on a map"
-    desc = (f"What to eat for less in New York City today, on a map you can filter by time, price and neighborhood: "
-            f"{m['deals']} current deals at {m['venues']} restaurants and bars, each linked to the place's own page.")
+    desc = meta_desc(f"{len(on_):,} food and drink deals on today in New York City, on a map you can filter by time, price and "
+                     "neighborhood.", "Prices and hours from each place's own page.")
     lst = [{"@type": "ListItem", "position": i + 1, "url": D.SITE + path_of(m, p["slug"]),
             "name": f"{p['name']}, {p['borough']}"}
            for i, p in enumerate(sorted(m["pages"].values(), key=lambda p: (BOROUGHS.index(p["borough"]), p["name"])))]
@@ -1372,6 +1420,11 @@ def geo_inputs(m: dict, cities: dict | None = None) -> dict:
         out["extra_files"].update(c["extra_files"])
         out["geo_links"] += c["geo_links"]
         out["geo_places"] += c["geo_places"]
+        made = {p[0] for p in out["extra_pages"]}
+        places_ = [("/nyc", "NYC")] + [(x["path"], x["name"]) for x in cities["pages"]]
+        from . import topicpages as T
+        out["home_topics"] = [(t.name, [(f"{p}/{t.slug}", n) for p, n in places_ if f"{p}/{t.slug}" in made])
+                              for t in T.TOPICS if t.on_home]
         from . import near
         out["extra_files"][near.DATA.lstrip("/")] = dump(near.us_doc(m, cities))
         out["llms_extra"] += "\n" + c["llms_extra"]

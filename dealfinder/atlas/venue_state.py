@@ -19,7 +19,8 @@ States (exactly one per venue, first that applies):
   offer_wording_unconfirmed the venue's own site was read and offer wording was seen, but nothing is served for it:
                             active local rows that are all held or unserved (doubt holds, tier `unserved`), or a page
                             of its site that is watched as an offer page (page_watch outcome new / changed /
-                            unchanged_* / thin / rebaselined / linked), or a screen verdict `no_offer_stored` (the
+                            unchanged_* / thin / rebaselined / linked; not one watched only for its menu
+                            prices, which counts as read with no offer), or a screen verdict `no_offer_stored` (the
                             page stated offers; none passed the write checks). Never said as "no deals"
   checked_none              the site was read and showed no offer: page_watch outcome screened_none, error
                             `no_offers`; `checked` is that read's date
@@ -107,14 +108,17 @@ def host_index(force: bool = False) -> dict:
         hosts: dict = {}
         try:
             con = store.connect()
-            for url, at, outcome, err in con.execute(
-                    "SELECT url, checked_at, outcome, error FROM page_watch WHERE scope='venue' AND checked_at IS NOT NULL"):
+            # watched for its menu prices only: no deal was ever read off it (menu_items.watch_pages)
+            menu = {r[0] for r in con.execute("SELECT url FROM price_seen EXCEPT SELECT url FROM evidence")}
+            for url, at, outcome, err, seen in con.execute(
+                    "SELECT url, checked_at, outcome, error, COALESCE(offers_stated, extracted_at, NULLIF(needs_extract, 0)) "
+                    "FROM page_watch WHERE scope='venue' AND checked_at IS NOT NULL"):
                 h = _host(url)
                 if not h or at == NEVER_SCREENED:
                     continue             # (2026-12-16) a site enrolled for its first rescreen: no read was made yet
                 e = hosts.setdefault(h, {})
                 if outcome in OFFER_OUTCOMES:
-                    k = "offer"
+                    k = "none" if url in menu and seen is None else "offer"   # seen: offer text was found on it
                 elif outcome == "screened_none":
                     err = err or ""
                     k = "none" if err == "no_offers" else "wording" if err == "no_offer_stored" else \

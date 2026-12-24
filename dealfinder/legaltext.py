@@ -17,8 +17,7 @@ removed, as the <a href="/privacy#aggregate">privacy policy</a> describes.</li>
 <a href="/privacy#sell">privacy policy</a> says. We never sell precise location. We never sell a search that comes through our MCP server, from an assistant on
 <a href="/privacy#assistants">our list</a> or by a link that carries one of our assistant tags (such as
 <code>ref=llms-txt</code>).</li>
-<li><strong>Nobody can pay for a better place in our answers.</strong> There is no paid placement and we do not plan
-any.</li>
+<li><strong>Nobody can pay for a better place in our answers.</strong> There is no paid placement.</li>
 <li>If we start a new way of making money that changes what we do with data you send us, we say so here and on the privacy
 page at least 30 days before. It applies only to data we receive after that, unless you agree.</li>
 </ul>"""

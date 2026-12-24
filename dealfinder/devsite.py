@@ -11,12 +11,14 @@ deterministic), then writes the developer pages over the old home page:
   /openapi.json here), a live example ask captured at build time, coverage numbers from the newest
   data/reports/coverage-<day>.json (`jobs coverage`);
 - /llms.txt and /llms-full.txt (llmstxt.org), sitemap.xml, robots.txt, schema.org JSON-LD, canonical URLs;
+- for agents: /.well-known/api-catalog, /.well-known/ai-catalog.json (with the MCP Server Card in it) and a Markdown copy
+  beside every page (nyc.md), which site/worker.js serves at the page's own address to `Accept: text/markdown`;
 - through dealfinder/seo.py: each page's sitemap lastmod (the day its content last changed), the IndexNow key file
   and queue, Open Graph / X card tags with the share image (/og.png), and a noindex 404 page.
 
-No secret goes in: every input is public (the live API's own documents) or an aggregate count. No script runs on any
-page but the /nyc map (site/worker.js gives that one page its own CSP: scripts from this origin, map tiles from
-OpenFreeMap); JSON-LD blocks are data, not script. docs/DECISIONS.md "Developer site
+No secret goes in: every input is public (the live API's own documents) or an aggregate count. Pages run only our own
+script files from this origin: the dark mode setting (/assets/theme.js) everywhere, and the map on the home and map
+pages (site/worker.js gives those their own CSP, with map tiles from OpenFreeMap); JSON-LD blocks are data, not script. docs/DECISIONS.md "Developer site
 on dealsapi.dev".
 """
 from __future__ import annotations
@@ -212,6 +214,7 @@ def layout(path: str, title: str, desc: str, body: str, jsonld: list | None = No
 <meta name="description" content="{e(desc)}">
 <link rel="canonical" href="{canon}">
 <link rel="stylesheet" href="/style.css">
+<script src="/assets/theme.js"></script>
 <link rel="icon" href="/icon-32.png" sizes="32x32" type="image/png">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon-512.png">
@@ -334,11 +337,15 @@ def coverage_summary(cov: dict | None) -> str:
             f"{cov.get('areas_onboarded')} cities and towns read area by area.</p>")
 
 
-def hungry_html(places: list | None) -> str:
+def hungry_html(places: list | None, topics: list | None = None) -> str:
     """The home page's first line for someone looking for food, not an API. places: (path, name) of the ten cities
-    (citypages.BIG)."""
+    (citypages.BIG). topics: (name, its pages as (path, place)), a line each, after it."""
     links = " ".join(f'<a href="{p}">{e(n)}</a>' for p, n in places or [])
-    return f'<p class=jump><strong>Just hungry? Food deals today:</strong> {links} <a href="/cities">All cities</a></p>' if links else ""
+    if not links:
+        return ""
+    rows = "".join(f"<li>{e(t)}: " + ", ".join(f'<a href="{p}">{e(n)}</a>' for p, n in ps) + "</li>" for t, ps in topics or [] if ps)
+    return (f'<p class=jump><strong>Just hungry? Food deals today:</strong> {links} <a href="/cities">All cities</a></p>'
+            + (f"\n<ul>{rows}</ul>" if rows else ""))
 
 
 def page_home(inp: dict) -> tuple:
@@ -347,7 +354,7 @@ def page_home(inp: dict) -> tuple:
     curl = (f"curl -s {API}/v2/tools/deals_near \\\n  -H 'content-type: application/json' \\\n"
             f"  -d '{json.dumps(EXAMPLE_ASK)}'")
     body = f"""<div class=paper><h1>Deals API: restaurant and bar deals for AI agents</h1>
-{near.JUMP if mapped else ""}{hungry_html(inp.get("geo_places"))}
+{near.JUMP if mapped else ""}{hungry_html(inp.get("geo_places"), inp.get("home_topics"))}
 <p class=lead>A free, location-first API and MCP server for current food and drink deals in the United States:
 lunch specials, daily food specials, chain offers and happy hours. Ask with a place and a time; get ranked deals nearby, each
 with its price, when it is on, its conditions and a link to the venue's own page. No key, no account.</p>
@@ -973,7 +980,9 @@ by posting on this website or, if you have given us an email address, by email.<
 # (2026-12-22) What /privacy says about this site's scripts and the visitor's position, one paragraph each. They are the
 # owner's wording for the home page's near-me search (dealfinder/near.py) and the city maps (docs/DECISIONS.md "The receipt look").
 PRIVACY_SCRIPTS = """<li>This website sets no cookies and has no analytics of its own. The home page and the city map
-pages run a script for the map and search. The other pages run none.</li>"""
+pages run a script for the map and search. Every page except our crawler's page also runs a small
+script for the "Dark mode" setting at the foot of the page; if you use it, your choice is kept in your own browser
+(local storage) and is not sent to us.</li>"""
 PRIVACY_MAP = """<li id=map><strong>The map and your location.</strong> On the city maps, the map loads the day's deals as one file from this website,
 and it filters them, sorts them and measures distances in your browser. If you press "Use my location", your browser
 asks your permission and then gives your position to the page. If you instead tap the map to set your spot, that
@@ -1310,6 +1319,8 @@ holds deal data and page text, not the searches made through the public API. No 
 United States; if you use it from elsewhere, your requests are processed in the United States.</p>
 
 <h2 id=changes>Changes and contact</h2>
+<p>2026-12-23: this website gained a "Dark mode" setting at the foot of its pages. If you use it, your choice is kept
+in your own browser and is not sent to us.</p>
 <p>2026-12-22: <a href="#map">the map and your location</a> now covers the search on the home page, which sends your
 position to our API when you press "Use my location", and the maps of more cities.</p>
 <p>2026-12-22: the <a href="#usage">usage log and daily client code</a> were added to this page. Each starts on the
@@ -1351,7 +1362,7 @@ class _Text(HTMLParser):
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.out, self.href, self.pre, self.skip = [], None, False, 0
+        self.out, self.href, self.pre, self.skip, self.header = [], None, False, 0, False
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -1361,10 +1372,14 @@ class _Text(HTMLParser):
             self.out.append("\n\n" + "#" * int(tag[1]) + " ")
         elif tag in ("p", "table", "ul", "ol", "section"):
             self.out.append("\n")
+            self.header = tag == "table"
         elif tag == "li":
             self.out.append("\n- ")
         elif tag == "tr":
             self.out.append("\n|")
+            self.cols = 0
+        elif tag in ("td", "th"):
+            self.cell, self.cols = len(self.out), self.cols + int(a.get("colspan", 1))
         elif tag == "br":
             self.out.append("\n  ")
         elif tag == "pre":
@@ -1385,9 +1400,12 @@ class _Text(HTMLParser):
         elif tag == "code" and not self.pre:
             self.out.append("`")
         elif tag in ("td", "th"):
-            self.out.append(" |")
-        elif tag == "p":
-            self.out.append("\n")
+            self.out[self.cell:] = [" ", " ".join("".join(self.out[self.cell:]).split()).replace("|", "\\|"), " |"]
+        elif tag == "tr" and self.header:      # Markdown needs this row under a table's first
+            self.out.append("\n|" + "---|" * self.cols)
+            self.header = False
+        elif tag in ("p", "table"):
+            self.out.append("\n" if tag == "p" else "\n\n")
         elif tag == "a":
             h = self.href or ""
             if h.startswith("/"):
@@ -1408,6 +1426,15 @@ def to_text(page_html: str) -> str:
     t = "".join(p.out)
     t = re.sub(r"[ \t]+\n", "\n", t)
     return re.sub(r"\n{3,}", "\n\n", t).strip() + "\n"
+
+
+def _main_text(page: str) -> str:
+    return to_text(page.replace(near.block(), "").replace(near.JUMP, ""))   # a form is no documentation
+
+
+def page_md(page: str) -> str:
+    """The Markdown copy of a page: its main part and its footer (the data notices), made from the page itself."""
+    return _main_text(page) + "\n---\n\n" + to_text(re.search(r"<footer>(.*)</footer>", page, re.S)[1])
 
 
 def _source_html() -> str:
@@ -1480,10 +1507,15 @@ def sitemap(paths: list[str], day: str | dict) -> str:
     return f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>\n'
 
 
+# https://contentsignals.org (read 2026-12-23): search results and AI answers may use the site. ai-train is left out, which
+# "neither grants nor restricts": this file lets training crawlers in, the Terms (section 4) forbid training on answers
+# collected in bulk, and the owner has not chosen between them
+CONTENT_SIGNAL = "Content-Signal: search=yes, ai-input=yes"
 ROBOTS = f"""# dealsapi.dev: everything here is public documentation. Search engines and AI search and assistant crawlers
 # are welcome to read, index and cite it.
 User-agent: *
 Allow: /
+{CONTENT_SIGNAL}
 
 # Named for clarity: search and AI-search crawlers (same rule as above).
 User-agent: Googlebot
@@ -1501,9 +1533,37 @@ User-agent: Perplexity-User
 User-agent: Google-Extended
 User-agent: Applebot-Extended
 Allow: /
+{CONTENT_SIGNAL}
 
 Sitemap: {SITE}/sitemap.xml
 """
+
+
+AI_CATALOG = "/.well-known/ai-catalog.json"
+
+
+def api_catalog() -> dict:
+    """/.well-known/api-catalog: RFC 9727 (https://www.rfc-editor.org/rfc/rfc9727, sections 2 to 4), a linkset."""
+    def link(url: str, type_: str) -> list:
+        return [{"href": url, "type": type_}]
+    return {"linkset": [
+        {"anchor": f"{API}/v2/deals", "service-desc": link(OPENAPI_URL, "application/json"),
+         "service-doc": link(f"{SITE}/reference", "text/html"), "terms-of-service": link(f"{SITE}/terms", "text/html")},
+        {"anchor": MCP_URL, "service-desc": link(SITE + AI_CATALOG, "application/ai-catalog+json"),
+         "service-doc": link(f"{SITE}/quickstart", "text/html"), "terms-of-service": link(f"{SITE}/terms", "text/html")}]}
+
+
+def ai_catalog() -> dict:
+    """/.well-known/ai-catalog.json (https://github.com/Agent-Card/ai-catalog, v0.9) with our MCP Server Card inline
+    (SEP-2127, https://github.com/modelcontextprotocol/ext-server-card docs/discovery.md; both read 2026-12-23). The card
+    says what the MCP Registry entry says, with its own channel tag."""
+    with open(os.path.join(webbotauth.REPO, "site", "mcp-registry", "server.json"), encoding="utf-8") as f:
+        entry = json.load(f)
+    card = {**entry, "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+            "remotes": [{"type": "streamable-http", "url": f"{MCP_URL}/ai-catalog"}]}
+    return {"specVersion": "0.9", "entries": [{"identifier": "urn:air:dealsapi.dev:deals:mcp",
+                                               "type": "application/mcp-server-card+json", "data": card}]}
+
 
 with open(os.path.join(webbotauth.REPO, "site", "style.css"), encoding="utf-8") as _f:
     CSS = _f.read()      # the receipt look (dealfinder/receipt.py has the few template pieces that go with it)
@@ -1533,14 +1593,16 @@ def write_pages(out_dir: str, inp: dict) -> list[str]:
             page = seo.not_found(page)
         put(name, page)
         if fn is not page_404:
+            put(name[:-5] + ".md", page_md(page))
             paths.append(path)
-            full.append(f"<!-- {SITE}{path} -->\n" + to_text(page.replace(near.block(), "").replace(near.JUMP, "")))   # a form is no documentation
+            full.append(f"<!-- {SITE}{path} -->\n" + _main_text(page))
     # pages another module made (dealfinder/geopages.py: inp["extra_pages"], same tuples as PAGES): in the sitemap;
     # in llms-full.txt only those inp["extra_full"] names
     extra_full = set(inp.get("extra_full") or [])
     for path, name, title, desc, body, ld, *opt in inp.get("extra_pages") or []:
         page = layout(path, title, desc, body, ld, inp.get("built", ""), **(opt[0] if opt else {}))
         put(name, page)
+        put(name[:-5] + ".md", page_md(page))
         paths.append(path)
         if path in extra_full:
             full.append(f"<!-- {SITE}{path} -->\n" + to_text(page))
@@ -1550,6 +1612,8 @@ def write_pages(out_dir: str, inp: dict) -> list[str]:
     for name, data in (inp.get("extra_files") or {}).items():
         put(name, data)
     put("assets/near.js", near.script())
+    with open(os.path.join(os.path.dirname(near.APP_JS), "theme.js"), "rb") as f:      # one copy with /app's
+        put("assets/theme.js", f.read())
     for root, _dirs, names in os.walk(ASSETS):
         for n in sorted(names):
             src = os.path.join(root, n)
@@ -1558,6 +1622,8 @@ def write_pages(out_dir: str, inp: dict) -> list[str]:
     for name in ("icon.svg", "icon-32.png", "icon-512.png"):
         with open(os.path.join(BRAND, name), "rb") as f:
             put(name, f.read())
+    with open(os.path.join(webbotauth.REPO, "dealfinder", "atlas", "static", "favicon.ico"), "rb") as f:
+        put("favicon.ico", f.read())      # for what asks for this name and reads no <link>; the API host serves the same file
     if inp.get("tools"):
         put("tools.json", json.dumps(inp["tools"], indent=1, ensure_ascii=False))
     if inp.get("openapi"):
@@ -1567,6 +1633,8 @@ def write_pages(out_dir: str, inp: dict) -> list[str]:
         f"are listed above each section.\n\n" + "\n\n".join(full))
     put("sitemap.xml", sitemap(paths + ["/bot"], track.finish(paths + ["/bot"], put)))
     put("robots.txt", ROBOTS)
+    put(".well-known/api-catalog", json.dumps(api_catalog(), indent=1))
+    put(AI_CATALOG[1:], json.dumps(ai_catalog(), indent=1))
     return written
 
 

@@ -1,7 +1,7 @@
-/* Deals API /app. Mobile first (360 px), light and dark, one ink on one paper: the receipt look of site/style.css, in the
+/* Deals API /app. Mobile first (360 px), light (dark by the switch in its footer), one ink on one paper: the receipt look of site/style.css, in the
    system's monospace (this host's policy loads no web font). No build step. */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --bg: #c4c7c9;
   --surface: #fdfdfb;
   --ink: #1b1b1d;
@@ -17,21 +17,20 @@
   --shadow: none;
   --font: ui-monospace, Menlo, Consolas, "Liberation Mono", monospace;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0c0d0e;
-    --surface: #222326;
-    --ink: #ececea;
-    --muted: #b2b3b6;
-    --line: #8d8e92;
-    --accent: #ececea;
-    --accent-ink: #222326;
-    --accent-soft: transparent;
-    --warn: #ececea;
-    --warn-soft: transparent;
-    --danger: #ff9f95;
-    --shadow: none;
-  }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0c0d0e;
+  --surface: #222326;
+  --ink: #ececea;
+  --muted: #b2b3b6;
+  --line: #8d8e92;
+  --accent: #ececea;
+  --accent-ink: #222326;
+  --accent-soft: transparent;
+  --warn: #ececea;
+  --warn-soft: transparent;
+  --danger: #ff9f95;
+  --shadow: none;
 }
 
 * { box-sizing: border-box; }
@@ -211,6 +210,11 @@ input[type="text"]:focus-visible { outline-offset: 0; border-color: var(--accent
 
 .foot { margin-top: 36px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; }
 .foot p { margin: 0 0 8px; }
+/* theme.js puts these two there: "Settings", closed, with the dark mode switch in it */
+.settings summary { width: max-content; line-height: 44px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.settings button { min-height: 44px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.settings span::before { content: "[ ] "; white-space: pre; }
+.settings [aria-pressed="true"] span::before { content: "[x] "; }
 .noscript { padding: 14px; border: 1px solid var(--line); border-radius: 0; }
 
 @media (min-width: 560px) {
@@ -225,6 +229,12 @@ input[type="text"]:focus-visible { outline-offset: 0; border-color: var(--accent
 html { background: var(--bg); }
 body { background: var(--surface); font-size: 15px; line-height: 1.4; min-height: 100vh; }
 .brand { display: block; text-align: center; text-transform: uppercase; font-size: 1.5rem; font-weight: 700; margin: 6px 0 20px; transform: scaleY(1.5); letter-spacing: -.02em; }
+/* the website's pin beside the name, drawn here so the page's text is unchanged */
+.brand::before {
+  content: ""; display: inline-block; width: 36px; height: 36px; margin: -10px .6ch -10px 0; vertical-align: middle;
+  background: url(/app/static/logo.svg) center / contain no-repeat; transform: scaleY(calc(1 / 1.5));
+}
+:root[data-theme="dark"] .brand::before { filter: invert(1); }
 h1 { text-align: center; text-transform: uppercase; font-size: 1.15rem; font-weight: 700; letter-spacing: 0; }
 .lede, .foot { font-size: .9rem; max-width: none; }
 .filters, .foot, .chains { border-top: 1px dashed var(--line); padding-top: 14px; }

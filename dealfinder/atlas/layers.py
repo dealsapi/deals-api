@@ -141,8 +141,9 @@ CITY_MAX_AGE_D = 7                # per-tile runs reuse a DOHMH / SLA pull up to
 CHECK_WALL_S = 25.0               # liveness checks per ensure_tiles call; what is left waits for the next call
 CHECK_RETRY_S = 7 * 86400         # a website that failed its check is fetched again after this
 BUSY_RETRY_S = 3600               # ... and after this when it answered 429
-# sites in flight. Squarespace (a quarter of the sites) answered 429 to 171 of 1,808 checks at 16; at 4, 5 of 80
-CHECK_CONCURRENCY = 4
+# Sites checked at once, by all batches together. 4 until 2026-12-22: at 16 Squarespace had answered 429 to 171 of 1,808
+# checks, at 4 to 5 of 80. That was before the pace per /24 (livefetch.NET_PACE_S), which now holds whatever this is
+CHECK_CONCURRENCY = 16
 SITE_PAGE_BYTES = 1_500_000       # discover.SWEEP_PAGE_BYTES
 # Overture is fetched per block of 4 x 4 map tiles (0.12 degrees): a bbox query has a fixed cost per call (the STAC
 # index and file footers), so a block costs little more than a tile (13 MB in Tucson, 32 MB in Manhattan; 2026-11-17)
@@ -287,18 +288,19 @@ def _fact(con, vid, field, value, layer, release, ref) -> None:
                 (vid, field, value, layer, release, ref, store.now_iso()))
 
 
-def undo(con, layer: str, box=None) -> dict:
+def undo(con, layer: str, box=None, gone: bool = True) -> dict:
     """Reverse a layer (only for venues inside `box` when given, so a run over one box keeps another box's work):
     websites it wrote come off (only where unchanged since), venues it added go unless a deal hangs on them, its
     facts go. Caller commits.
     (2026-12-21, docs/DECISIONS.md "The crawl and the database lock") with a box, each statement on venues also names the box's own
     venues (`only`): the same rows, found by position instead of by reading all 500,000 venues, ~1 s a tile, most of
-    it with the write lock held; and the facts of venues that are gone are looked for before the write starts."""
+    it with the write lock held; and the facts of venues that are gone are looked for before the write starts, in the
+    whole store: gone=False leaves that out (ensure_tiles: Overture's once a call, not once a tile)."""
     inbox, args = "", (layer,)
     only, own, lost = "", (), []
     if box:
         lost = con.execute("SELECT venue_id, field FROM venue_facts WHERE layer=? AND venue_id NOT IN (SELECT venue_id "
-                           "FROM venues)", (layer,)).fetchall()
+                           "FROM venues)", (layer,)).fetchall() if gone else []
         only = "venue_id IN (SELECT venue_id FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?) AND "
         own = (box[0], box[2], box[1], box[3])
         inbox = " AND venue_id IN (SELECT venue_id FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?)"
@@ -880,7 +882,9 @@ def run(box, dry_run: bool = False) -> dict:
 _tile_locks: dict[str, threading.Lock] = {}
 _guard = threading.Lock()
 _cli_slots = threading.BoundedSemaphore(2)        # Overture downloads at a time (a wide ask loads up to 64 tiles)
-_check_slots = threading.BoundedSemaphore(1)      # one liveness batch at a time, so CHECK_CONCURRENCY is the total
+# (2026-12-22, docs/DECISIONS.md "The crawl reads as many areas as the Mac has room for") shared by all batches: with
+# one batch at a time, 16 areas read hardly more than 4
+_check_slots = threading.BoundedSemaphore(CHECK_CONCURRENCY)
 _logged: set[str] = set()
 
 
@@ -924,7 +928,7 @@ class _Deferred:
             self.since = None
 
 
-def apply_tile(con, tile: str) -> dict:
+def apply_tile(con, tile: str, gone: bool = True) -> dict:
     """The layers over one loaded map tile, replacing their previous run there. Downloads, parsing and matching run
     outside any write transaction; each layer's undo and its writes are short transactions of their own (`lock_s`:
     the longest). Between the undo and the writes the tile shows the map's own data for a moment."""
@@ -946,7 +950,8 @@ def apply_tile(con, tile: str) -> dict:
     d = _Deferred(con)
     try:
         t = time.monotonic()
-        out = {"undo": {x: undo(con, x, own) for x in (LAYERS if nyc else ("overture",))}}
+        # (review) the city lists' facts on every tile: Overture's undo has just dropped the venues some of them are about
+        out = {"undo": {x: undo(con, x, own, gone or x != "overture") for x in (LAYERS if nyc else ("overture",))}}
         con.commit()
         d.lock_s = time.monotonic() - t
         out["overture"] = apply_overture(d, places, rel, box, dohmh)
@@ -996,7 +1001,7 @@ def ensure_tiles(tiles, check_wall_s: float = CHECK_WALL_S) -> dict:
                     (mk.get("status") != "ok" and _age_s(mk.get("at")) > RETRY_S)
                 if due:
                     try:
-                        out["applied"][t] = apply_tile(con, t)
+                        out["applied"][t] = apply_tile(con, t, gone=not out["applied"])
                     except Exception as ex:  # noqa: BLE001 - the map works without the layers
                         err = store.err(ex)[:200]
                         out["failed"][t] = err
@@ -1433,23 +1438,30 @@ def own_wait(venue_id: str) -> None:
 
 
 async def _fetch_all(rows: list[dict], deadline: float) -> dict:
+    from .. import livefetch as lf
     from . import verify
     sem, locks, out = asyncio.Semaphore(CHECK_CONCURRENCY), {}, {}
     async with _factory() as get:
-        async def one(r):
-            from .. import livefetch as lf
-            async with sem:
-                async with locks.setdefault(verify.reg_domain(host_of(r["url"])), asyncio.Lock()):
-                    # (2026-12-07, onboard.run_parallel) while a per-network spacing is set, the site waits for its
-                    # shared network's room before its 10 s start (livefetch.site_slot; nothing otherwise)
-                    net_site = await lf.site_slot(r["url"], deadline)
+        async def ask(r, url: str, secs: float):
+            """One GET, or None when it was never sent (no room before our wall): our wait, never the site's answer."""
+            async with locks.setdefault(verify.reg_domain(host_of(r["url"])), asyncio.Lock()):
+                # it waits for one of the process's check places and (2026-12-07, onboard.run_parallel, while a
+                # per-network spacing is set) its shared network's room before its own time starts
+                net_site = await lf.site_slot(url, deadline, _check_slots)
+                if net_site is not False:
                     try:
-                        if net_site is False or deadline - time.monotonic() < 1.0:
-                            own_wait(r["venue_id"])      # (its network had no room, or our wall: never asked)
-                            return
-                        p = await get(r["url"], min(deadline, time.monotonic() + 10.0))
+                        if deadline - time.monotonic() >= 1.0:
+                            return await get(url, min(deadline, time.monotonic() + secs))
                     finally:
+                        _check_slots.release()
                         lf.site_slot_release(net_site)
+            own_wait(r["venue_id"])
+
+        async def one(r):
+            async with sem:
+                p = await ask(r, r["url"], 10.0)
+            if p is None:
+                return
             if p.error == "timeout" and deadline - time.monotonic() < 0.5 or str(p.error).startswith("paced"):
                 own_wait(r["venue_id"])
                 return            # our own wall ran out, or the host's Crawl-delay: not the site's fault, next call
@@ -1466,10 +1478,10 @@ async def _fetch_all(rows: list[dict], deadline: float) -> dict:
                 # the place is often only on the contact or locations page (a multi-location independent's home
                 # page names no city): one or two more GETs before calling it someone else's site
                 for u in place_links(p.text or "", final):
-                    if deadline - time.monotonic() < 1.0:
-                        break
-                    async with locks.setdefault(verify.reg_domain(host_of(r["url"])), asyncio.Lock()):
-                        q = await get(u, min(deadline, time.monotonic() + 8.0))
+                    q = await ask(r, u, 8.0)
+                    if q is None or getattr(q, "own_wait", False):       # never sent: our wait, no verdict
+                        own_wait(r["venue_id"])
+                        return
                     if not q.error and q.text and page_placed(q.text, u, r):
                         verdict = "ok"
                         break
@@ -1519,14 +1531,7 @@ def check_sites(con, box, deadline: float, only: set | None = None) -> dict:
     if deadline - time.monotonic() < 2.0:
         return out
     from .. import livefetch as lf
-    if not _check_slots.acquire(timeout=max(0.0, deadline - time.monotonic() - 2.0)):
-        for r in todo:                # (review) another slice's batch held the one check place: never asked
-            own_wait(r["venue_id"])
-        return out
-    try:
-        got = lf.run(_fetch_all(todo, deadline))
-    finally:
-        _check_slots.release()
+    got = lf.run(_fetch_all(todo, deadline))
     now = store.now_iso()
     facts = []
     fetch_fails = ("fail:blocked", "fail:dead", "fail:unreached", "fail:busy", "fail:empty")    # (no page read: not a page's verdict)

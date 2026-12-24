@@ -182,6 +182,42 @@ def test_an_unread_area_says_what_is_around_and_the_nearest_checked_deal():
     assert all(d["venue"]["name"] != "Served Bar" for d in r["deals"])
 
 
+def test_a_page_watched_only_for_its_menu_prices_is_no_offer_wording():
+    from dealfinder.atlas import menu_items as MI
+    vid = IDS["served"]
+    def state(url, deal=False, other=None, **cols):
+        con.execute("INSERT INTO price_seen (place_id, kind, name, price, url, printed, page_hash, source, extractor, diet, first_seen, "
+                    "last_seen, created_at) VALUES (?, 'menu_item', 'pho', 16, ?, 'pho', 'h', 'venue_site', 'code', '[]', ?, ?, ?)",
+                    (vid, url, DAY(2), DAY(2), DAY(2)))
+        watch(url, "unchanged_hash", vid, days=2)
+        for c, x in cols.items():
+            con.execute(f"UPDATE page_watch SET {c}=? WHERE url=?", (x, url))
+        if cols.get("outcome") == "screened_none":
+            con.execute("INSERT INTO page_read (url, hash, owner, first_read, read_at) VALUES (?, 'h', ?, ?, ?)", (url, vid, DAY(2), DAY(2)))
+            assert MI.watch_pages(con) == 1
+        if other:
+            watch(url + "/home", "screened_none", vid, other, days=9)
+        if deal:
+            con.execute("INSERT INTO evidence (deal_id, url) VALUES (?,?)", (IDS["served_deal"], url))
+        con.commit()
+        VS._IDX["until"] = 0.0
+        try:
+            return VS.states([{"venue_id": "x", "website": url}], [], con)["x"]["state"]
+        finally:
+            for t in ("price_seen", "page_watch", "evidence", "page_read"):
+                con.execute(f"DELETE FROM {t} WHERE url LIKE ?", (url + "%",))
+            con.commit()
+            VS._IDX["until"] = 0.0
+    assert state("https://m1.example/menu") == "checked_none"
+    assert state("https://m2.example/menu", other="no_offers") == "checked_none"
+    assert state("https://m0.example/menu", outcome="screened_none", error="no_offers") == "checked_none"
+    # offer text found on the page (counted, waiting for the model, read without a deal kept, an old verdict), wording on
+    # another page of the site, or a deal read off it: as before
+    for i, kw in enumerate(({"offers_stated": 0}, {"offers_stated": 2}, {"needs_extract": 1}, {"extracted_at": DAY(1)},
+                            {"outcome": "screened_none", "error": "no_offer_stored"}, {"other": "no_offer_stored"}, {"deal": True})):
+        assert state(f"https://m{i + 3}.example/menu", **kw) == "offer_wording_unconfirmed", kw
+
+
 def test_a_read_area_answer_is_unchanged_but_for_the_new_fields():
     os.environ["ATLAS_VENUE_STATES"] = "0"
     try:

@@ -167,6 +167,34 @@ def test_lists_read_before_are_loaded_with_the_time_they_were_read():
     assert con.execute("SELECT n FROM chain_list").fetchone()[0] == 4
 
 
+def test_a_branch_has_left_the_list_when_two_reads_miss_it():
+    con = db([])
+    ten = [f"{n}-broadway" for n in range(100, 110)]
+
+    def log():
+        got = [tuple(json.loads(x)[2] if x else None for x in r) for r in con.execute(
+            "SELECT before, after FROM place_change WHERE place_id='subway' AND field='branch' ORDER BY change_id")]
+        con.execute("DELETE FROM place_change")
+        return got
+    keep(con, ten)
+    assert log() == [], "the first read is where it starts"
+    keep(con, ten[1:] + ["200-first-st"])
+    assert log() == [(None, "200")], "added at once; missed once is not gone"
+    keep(con, ten + ["200-first-st"])
+    assert log() == [], "it was back"
+    keep(con, ten[1:])
+    keep(con, ten[1:])
+    assert log() == [("100", None), ("200", None)]
+    # a list that lost more than a fifth says nothing until the next read agrees
+    assert keep(con, ten[1:6]) == "held" and log() == []
+    assert keep(con, ten[1:6]) == "ok" and log() == [(str(n), None) for n in range(106, 110)]
+    keep(con, ["102-broadway-ave"] + ten[3:6])
+    keep(con, ["102-broadway-ave"] + ten[3:6])
+    assert log() == [("101", None)], "102 is spelled another way, the same branch"
+    keep(con, [f"{n}-other-st" for n in range(1, 7)])
+    assert log() == [], "every branch new and every branch gone: the chain changed its pages"
+
+
 def test_only_a_sitemap_may_be_larger_than_a_page():
     from dealfinder import livefetch as lf
     from dealfinder.atlas import verify

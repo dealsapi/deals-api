@@ -338,7 +338,7 @@ def page_city(c: dict, others: list[dict], topics: str = "") -> tuple:
 {topics}
 {hoods}
 {G.jump_html(jump)}
-{R.key()}</div>
+</div>
 {R.strips(secs)}
 <div class=paper>{D.agent_block("site-city", c["lat"], c["lon"])}
 {G.faq_html(G.faq(c["name"], ds, local, c["zone"]))}
@@ -347,8 +347,7 @@ def page_city(c: dict, others: list[dict], topics: str = "") -> tuple:
 <a href="/cities">All cities</a></p>
 {G.FOOT}</div>"""
     title = f"{full} food deals today: {what}"
-    desc = (f"{G.count_text(on)} on today in {full}, with prices and hours, each linked to the place's own page. "
-            f"Updated {local.strftime('%b %-d, %Y')}.")
+    desc = G.meta_desc(f"{len(on):,} deals on today in {full}: {G.kinds_text(on)}.", "Prices and hours from each place's own page.")
     ld = [G.collection_ld(c["path"], title, desc, local, full,
                           G.venues_ld(shown_all or rest_shown, c["path"], locality=c["name"], region=c["state"])), cr_ld]
     return (c["path"], c["path"].lstrip("/") + ".html", title, desc, body, ld,

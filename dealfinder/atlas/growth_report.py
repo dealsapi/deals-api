@@ -32,7 +32,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from .. import feedback, growth, keychain
+from .. import feedback, growth, keychain, nolink
 
 CF_API = "https://api.cloudflare.com/client/v4"
 CF_ZONE = "dealsapi.dev"
@@ -58,7 +58,7 @@ def out_dir() -> Path:
 
 def _lines(p: Path):
     try:
-        with open(p, encoding="utf-8") as fh:
+        with nolink.opened(p) as fh:
             for raw in fh:
                 try:
                     r = json.loads(raw)
@@ -147,7 +147,7 @@ def day_from_hits(day: str, hdir: Path) -> dict | None:
                 new += 1
     places = Counter()
     try:
-        counts = json.loads((hdir / f"asks-{day}.json").read_text())
+        counts = json.loads(nolink.read(hdir / f"asks-{day}.json"))
     except (OSError, ValueError):
         counts = {}
     for key, k in counts.items():
@@ -225,7 +225,7 @@ def work_areas(con, days: list[str], hdir: Path, bdir: Path) -> dict:
                 none[near(lat, lon)] += 1
     for d in days:
         try:
-            counts = json.loads((hdir / f"asks-{d}.json").read_text())
+            counts = json.loads(nolink.read(hdir / f"asks-{d}.json"))
         except (OSError, ValueError):
             continue
         for key, k in counts.items():
@@ -347,18 +347,12 @@ def city_views(zones: list) -> dict:
     return {p: dict(c) for p, c in out.items()}
 
 
-def cf_pull(day: str, odir: Path) -> dict:
-    """{ok, ...} for one UTC day; caches the summary in cf/<day>.json. A missing scope is reported, not raised."""
-    cache = odir / "cf" / f"{day}.json"
-    if cache.exists():
-        try:
-            return {"ok": True, **json.loads(cache.read_text())}
-        except ValueError:
-            pass
+def cf_access(odir: Path) -> tuple[str, str, dict | None]:
+    """(analytics token, zone id, None), or what cf_pull answers when one of them is missing."""
     token = os.environ.get("ATLAS_CF_ANALYTICS_TOKEN") or _keychain(CF_KEYCHAIN)
     if not token:
-        return {"ok": False, "stop": True, "why": f"no token: add Keychain item account deals-api, service {CF_KEYCHAIN}, "
-                                    f"permission {CF_PERMISSION}"}
+        return "", "", {"ok": False, "stop": True, "why": f"no token: add Keychain item account deals-api, service {CF_KEYCHAIN}, "
+                                            f"permission {CF_PERMISSION}"}
     zone = os.environ.get("ATLAS_CF_ZONE_ID")
     if not zone:
         zc = odir / "cf" / "zone.json"
@@ -377,7 +371,21 @@ def cf_pull(day: str, odir: Path) -> dict:
                     zc.write_text(json.dumps({"id": zone, "name": CF_ZONE}))
                     break
     if not zone:
-        return {"ok": False, "why": f"zone id of {CF_ZONE} not readable (set ATLAS_CF_ZONE_ID)"}
+        return "", "", {"ok": False, "why": f"zone id of {CF_ZONE} not readable (set ATLAS_CF_ZONE_ID)"}
+    return token, zone, None
+
+
+def cf_pull(day: str, odir: Path) -> dict:
+    """{ok, ...} for one UTC day; caches the summary in cf/<day>.json. A missing scope is reported, not raised."""
+    cache = odir / "cf" / f"{day}.json"
+    if cache.exists():
+        try:
+            return {"ok": True, **json.loads(cache.read_text())}
+        except ValueError:
+            pass
+    token, zone, refused = cf_access(odir)
+    if refused:
+        return refused
     since = f"{day}T00:00:00Z"
     until = (date.fromisoformat(day) + timedelta(days=1)).isoformat() + "T00:00:00Z"
     vars_ = {"zone": zone, "since": since, "until": until}

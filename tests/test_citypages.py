@@ -201,7 +201,7 @@ def test_city_page_content_and_structured_data():
     blob = json.dumps(docs)
     for bad in ("aggregateRating", "review", "Rating", "sponsor"):
         assert bad not in blob
-    assert "<script" not in page.replace('<script type="application/ld+json">', "")
+    assert page.replace('<script type="application/ld+json">', "").count("<script") == 1      # /assets/theme.js
     assert "style=" not in page and "<style" not in page
 
 

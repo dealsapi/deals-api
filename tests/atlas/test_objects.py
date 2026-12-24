@@ -23,7 +23,7 @@ os.environ["ATLAS_OSM_EXTRACT"] = "0"                     # hermetic: never the 
 os.environ.pop("DEALFINDER_PUBLIC", None)
 sys.path.insert(0, str(ROOT))
 
-from dealfinder.atlas import dishes as D, objects as O, ontology as onto, store  # noqa: E402
+from dealfinder.atlas import dishes as D, keep as K, objects as O, ontology as onto, store  # noqa: E402
 
 URL = "https://patty.example/specials"
 T1, T2 = "2026-12-01T00:00:00+00:00", "2026-12-02T00:00:00+00:00"
@@ -109,6 +109,41 @@ def raises(fn, *a, **k) -> bool:
     return False
 
 
+# tables of other files: scratch copies, and derived or operational databases of their own
+ELSEWHERE = {"page", "place", "spot", "el", "held_offer", "pace", "request_log", "run", "parked", "robots_override", "opt_out"}
+
+
+def test_everything_we_keep_is_labelled_and_nothing_unlabelled_can_be_sold():
+    import re
+    from dealfinder.atlas import ask_read, event_triggers, evidence_units, extraction_ledger, market, site_reason, verify
+    made = {m for f in (ROOT / "dealfinder").rglob("*.py") for m in re.findall(r"CREATE TABLE (?:IF NOT EXISTS )?(\w+) ?\(", f.read_text())}
+    assert len(made) > 60 and not made - set(K.KEEP) - ELSEWHERE, made - set(K.KEEP) - ELSEWHERE
+    con = store.connect()
+    for ddl in (ask_read.SCHEMA, event_triggers.SCHEMA, evidence_units.DDL, extraction_ledger.DDL, site_reason.DDL):
+        con.executescript(ddl)                                  # tables their own modules make
+    with ro() as c:
+        assert O.problems(c) == [], O.problems(c)
+        for t, k in K.KEEP.items():
+            assert k.sale in ("sell", "lawyer", "opt-in", "never") and k.what and k.source and k.kept, t
+            assert not set(k.never.split()) - set(k.columns.split()), t
+            if k.layer != "file":
+                assert set(k.columns.split()) == {r[1] for r in c.execute(f"PRAGMA table_info({t})")}, t
+    assert tuple(K.KEEP["market-bank"].columns.split()) == market.FIELDS
+    assert tuple(K.KEEP["market-export"].columns.split()) == market.EXPORT
+    for t, k in K.KEEP.items():                                 # today: nothing leaves
+        assert raises(K.check_export, t, k.columns.split(), ()), t
+    real, tos = K.KEEP["deal_field"], "held chain"
+    K.KEEP["deal_field"], chains = real._replace(sale="sell"), verify.policy_chains
+    verify.policy_chains = lambda: {verify.alias_key(tos): "held"}
+    try:
+        K.check_export("deal_field", ["field", "value"], ["no such chain", None])
+        for bad in ((["field", "exact"], [None]), (["field", "new_column"], [None]), ([], [None]), (["field"], [None, tos]), (["field"], ())):
+            assert raises(K.check_export, "deal_field", *bad), bad
+    finally:
+        K.KEEP["deal_field"], verify.policy_chains = real, chains
+    assert raises(K.check_export, "new_table", ["x"], ())
+
+
 def test_schema_has_no_drift():
     """Every table of store.SCHEMA has a layer; every view returns exactly its declared properties; every link's
     columns are its ends' keys; every type states its provenance or the gap."""
@@ -125,13 +160,15 @@ def test_schema_has_no_drift():
             n, distinct = con.execute(f"SELECT COUNT(*), COUNT(DISTINCT {' || char(31) || '.join(pk.split(', '))}) "
                                       f"FROM {t['view']}").fetchone()
             assert n == distinct, (t["id"], n, distinct)
-        # the drift check itself notices a table with no layer and a view that lost a column
-        real = O.LAYERS["ops"]
-        O.LAYERS["ops"] = [x for x in real if x != "jobs"]
+        # the drift check itself notices a table or column nobody labelled, and a view that lost a column
+        real = K.KEEP["jobs"]
         try:
-            assert O.problems(con) == ["table jobs has no layer in objects.LAYERS"], O.problems(con)
+            K.KEEP["jobs"] = real._replace(columns=real.columns.replace(" wall_s", ""))
+            assert O.problems(con) == ["jobs.wall_s is not in keep.KEEP"], O.problems(con)
+            del K.KEEP["jobs"]
+            assert O.problems(con) == ["table jobs is not in keep.KEEP"], O.problems(con)
         finally:
-            O.LAYERS["ops"] = real
+            K.KEEP["jobs"] = real
         deal = O._TYPES["Deal"]
         deal["properties"].append({"name": "ghost", "type": "string", "description": "x"})
         try:

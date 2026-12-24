@@ -27,6 +27,7 @@ import os
 import random
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -87,6 +88,9 @@ NET_PACE_S = 0.5
 # and never runs a site's budget out (the rescreen met that at its 0.5 s pace on 2026-12-07: 484 sites deferred
 # "shared network busy")
 NET_SITE_CONCURRENCY = 2
+# (2026-12-23) ... and sites being read or checked at once on all networks together: set only by atlas/room.py while the
+# Mac is short of room (None: no number). A site waits for this the same way, before its own time starts
+SITES_MAX: int | None = None
 NET_KEY_TTL_S = 600.0
 NET_BUSY_WHY = "robots.txt not read: its shared host is busy"   # our own queue: never cached against the site
 
@@ -137,23 +141,66 @@ def blocked(url: str) -> str | None:
     return None
 
 
+def _real_ip(ip: str):
+    """The address `ip` stands for: the IPv4 one inside a mapped or NAT64 IPv6 address."""
+    a = ipaddress.ip_address(ip)
+    if a.version == 6 and a.ipv4_mapped:
+        return a.ipv4_mapped
+    # 64:ff9b::a9fe:a9fe is 169.254.169.254 behind a NAT64 gateway
+    return ipaddress.IPv4Address(int(a) & 0xFFFFFFFF) if a.version == 6 and a in NAT64 else a
+
+
 def public_ip(ip: str) -> bool:
     """A globally routable unicast address (ipaddress' is_global already excludes 100.64.0.0/10)."""
     try:
-        a = ipaddress.ip_address(ip)
+        a = _real_ip(ip)
     except ValueError:
         return False
     if isinstance(a, ipaddress.IPv6Address):
-        if a.ipv4_mapped:
-            a = a.ipv4_mapped
-        elif a in NAT64:  # 64:ff9b::a9fe:a9fe is 169.254.169.254 behind a NAT64 gateway
-            a = ipaddress.IPv4Address(int(a) & 0xFFFFFFFF)
-        elif a not in GLOBAL_UNICAST6:  # is_global passes ::7f00:1 (IPv4-compatible) and fec0::/10 (site-local)
+        if a not in GLOBAL_UNICAST6:  # is_global passes ::7f00:1 (IPv4-compatible) and fec0::/10 (site-local)
             return False
     return a.is_global and not a.is_multicast
 
 
 NAT64, GLOBAL_UNICAST6 = ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("2000::/3")
+PORTS = frozenset({80, 443})     # no page in the store is on another (2026-12-23)
+OWN_S = 30.0                     # an IPv6 network gives out new addresses: read again after this long
+_OWN = {"at": float("-inf"), "nets": ()}
+_INET = re.compile(r"\binet6? ([0-9a-fA-F:.]+)(?:%\w+)?(?:/(\d+))?(?: --> \S+)?(?:\s+(?:netmask|prefixlen) (\S+))?")
+
+
+def own_networks() -> tuple:
+    """The networks this machine is on now, its own addresses with them: public addresses too are a home network's
+    under IPv6, whose sites get a /56 at most as a rule. A failed read keeps the last answer and is tried again soon; empty
+    only when there never was one."""
+    if time.monotonic() - _OWN["at"] >= OWN_S:
+        nets = []
+        for cmd in (["/sbin/ifconfig"], ["ip", "addr"]):         # macOS and BSD; Linux
+            try:
+                text = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
+            for ip, slash, mask in _INET.findall(text):
+                n = slash or mask
+                try:
+                    net = ipaddress.ip_network(f"{ip}/{int(n, 16).bit_count() if n.startswith('0x') else n}" if n else ip, strict=False)
+                    if net.prefixlen < (8 if net.version == 4 else 16):      # a tunnel that says it is on every network
+                        net = ipaddress.ip_network(ip)
+                    elif net.version == 6 and net.prefixlen > 56:
+                        net = net.supernet(new_prefix=56)
+                except ValueError:                       # not an address: another system's way to print them
+                    continue
+                nets.append(net)
+            if nets:
+                break
+        _OWN.update(at=time.monotonic() - (0 if nets else OWN_S - 2), nets=tuple(nets) or _OWN["nets"])
+    return _OWN["nets"]
+
+
+def reachable_ip(ip: str) -> bool:
+    """An address we may connect to: public, and not on a network of this machine's. None is while those are unknown."""
+    nets = own_networks()
+    return public_ip(ip) and bool(nets) and not any(_real_ip(ip) in n for n in nets)
 
 
 # (2026-12-22, docs/DECISIONS.md "No answer is not a dead site") "no such name" is believed only while names that always
@@ -198,13 +245,17 @@ def names_down() -> bool:
 
 
 class PublicOnlyBackend(httpcore.AsyncNetworkBackend):
-    """Connects only to public addresses: resolves the host, refuses it if ANY answer is not public, and connects to
-    the checked IP literal. TLS still verifies the URL's host name (httpcore passes it to start_tls separately)."""
+    """Connects only to public addresses off our own network, on PORTS: resolves the host, refuses it if ANY answer is
+    not one (reachable_ip), and connects to the checked IP literal. TLS still verifies the URL's host name (httpcore passes it to start_tls separately)."""
 
     def __init__(self):
         self.inner = httpcore.AnyIOBackend()
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        if port not in PORTS:
+            raise httpcore.ConnectError(f"port {port} is never fetched")
+        if not own_networks():                           # our fault, so no site is judged by it
+            raise httpcore.ConnectError("this machine's own networks cannot be read" + NAME_UNSURE)
         try:
             infos = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM),
                                            timeout)
@@ -212,8 +263,8 @@ class PublicOnlyBackend(httpcore.AsyncNetworkBackend):
             gone = await names_answer() and no_such_name(e)
             raise httpcore.ConnectError(f"cannot resolve {host}" + ("" if gone else NAME_UNSURE)) from e
         ips = list(dict.fromkeys(i[4][0] for i in infos))
-        if not ips or not all(public_ip(ip) for ip in ips):
-            raise httpcore.ConnectError(f"{host} resolves to a non-public address")
+        if not ips or not all(reachable_ip(ip) for ip in ips):
+            raise httpcore.ConnectError(f"{host} resolves to a non-public address, or one of our own network")
         err = None
         firsts = [ip for i, ip in enumerate(ips) if all((":" in ip) != (":" in o) for o in ips[:i])]  # 1 per family
         for ip in firsts:  # anyio no longer tries every address for us: e.g. IPv4 after a dead IPv6 route
@@ -1273,6 +1324,11 @@ async def net_slot(client, url: str, deadline: float):
                 # (2026-12-22) a start whose event loop was busy comes late: the ones after it wait for it, so the gap
                 # is between real starts, never between planned ones
                 while True:
+                    # (review) its network or host began a rest (a 429, a refusal) while this request waited: not sent.
+                    # Asked before the turn is taken, so nothing stands between the turn and the request
+                    if net_resting(key) or resting(url):
+                        got = False
+                        break
                     with _PACE_LOCK:
                         t = time.monotonic()
                         wait = max(at, _SENT.get(key, -1e9) + pace, _SENT.get(host, -1e9) + hg) - t
@@ -1284,9 +1340,7 @@ async def net_slot(client, url: str, deadline: float):
                     if not got or wait <= 0:
                         break
                     await asyncio.sleep(wait)
-                if not got or net_resting(key) or resting(url):
-                    # (review) its turn moved past the deadline, or its network or host began a rest (a 429, a refusal)
-                    # while this request waited: not sent; the caller's next look at the host answers from the rest
+                if not got:         # (or its turn moved past the deadline) the caller's next look answers from the rest
                     with _NET_LOCK:
                         _NET_BUSY[key] = max(0, _NET_BUSY.get(key, 1) - 1)
                     got, key = False, None
@@ -1300,20 +1354,24 @@ async def net_slot(client, url: str, deadline: float):
                 _NET_BUSY[key] = max(0, _NET_BUSY.get(key, 1) - 1)
 
 
-async def site_slot(url: str, deadline: float) -> str | bool | None:
+async def site_slot(url: str, deadline: float, room=None) -> str | bool | None:
     """While NET_PACE_S is set (onboard.run_parallel): wait, until the deadline, for one of the NET_SITE_CONCURRENCY
     places for sites of the url's shared network, process-wide; returns the key to give back (site_slot_release);
     None when no place is needed (no spacing set, a host that does not resolve); False when the deadline came first:
     the site was never asked, and the caller must record that as OUR wait (no verdict, no strike), never as the
     site's answer. Keyed by the /24 of the site's listed host (a redirect to another network is not followed here;
-    net_slot's spacing is per hop). Asks the name server only (as net_slot does), no request."""
-    if NET_PACE_S <= 0:
-        return None
-    key = await _net_key(host_of(url))
-    while key is not None:
+    net_slot's spacing is per hop). Asks the name server only (as net_slot does), no request.
+    room: a semaphore of the caller's own ceiling, taken together with the network's place, both or neither (so
+    neither is held while waiting for the other); unless the answer is False the caller releases it."""
+    key = await _net_key(host_of(url)) if NET_PACE_S > 0 else None
+    while key is not None or room is not None:
+        cap = SITES_MAX                 # read once: room.py may lift it meanwhile
         with _NET_LOCK:
-            if _NET_SITES.get(key, 0) < NET_SITE_CONCURRENCY:
-                _NET_SITES[key] = _NET_SITES.get(key, 0) + 1
+            if (key is None or _NET_SITES.get(key, 0) < NET_SITE_CONCURRENCY and
+                    (cap is None or sites_reading() < cap)) and \
+                    (room is None or room.acquire(blocking=False)):
+                if key is not None:
+                    _NET_SITES[key] = _NET_SITES.get(key, 0) + 1
                 return key
         if time.monotonic() >= deadline - 1.0:
             return False
@@ -1324,7 +1382,14 @@ async def site_slot(url: str, deadline: float) -> str | bool | None:
 def site_slot_release(key) -> None:
     if key:
         with _NET_LOCK:
-            _NET_SITES[key] = max(0, _NET_SITES.get(key, 1) - 1)
+            left = _NET_SITES.pop(key, 1) - 1
+            if left > 0:
+                _NET_SITES[key] = left
+
+
+def sites_reading() -> int:
+    """Sites being read or checked now, process-wide (those whose host resolves)."""
+    return sum(list(_NET_SITES.values()))
 
 
 @dataclass

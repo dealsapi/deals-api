@@ -50,7 +50,7 @@ OVERTURE_R_M = 150               # Overture and the map can place one business ~
 SHORT_GUESS = 8                  # a guessed domain label shorter than this needs the venue's street or phone on it
 MAX_GUESSES = 8                  # domains guessed per venue (the sample's hits came from the first five)
 DNS_THREADS = 16
-CONCURRENCY = 4                  # sites in flight (layers.CHECK_CONCURRENCY)
+CONCURRENCY = 4                  # sites in flight
 PAGE_TIMEOUT_S = 12.0
 UNREADABLE_TARGETS = ("dead", "parked", "not_own_site")     # venue_state 'unreadable' reasons a new address can fix
 # the city's own short forms in venues' domains ("lacaletany.com", "clarkwoodhtx.com"); any other city: its squashed

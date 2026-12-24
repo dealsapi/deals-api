@@ -1638,6 +1638,25 @@ def test_round5_site_hours_closures_and_name_keys():
     V.ensure_venues(LAT, LON, 1000)
     assert oh(1) == "Mo-Su 11:00-20:00" and V.hours_source(con, "node/1") == "osm", "once the map agrees its value stands and the mark goes"
 
+    # what a page changed is kept; a doubted reading, another page and the map are no change of the place's
+    con = fresh_db()
+    changes = lambda: [tuple(r) for r in con.execute("SELECT before, after, url FROM place_change ORDER BY change_id")]  # noqa: E731
+    with con:
+        con.execute("INSERT INTO venues (venue_id, name, lat, lon, cell, source) VALUES ('node/5','Moved Hours',?,?,?,'osm')",
+                    (LAT, LON, store.cell_of(LAT, LON)))
+        A, B, C, D = "Mo-Su 11:00-20:00", "Mo-Su 11:00-22:00", "Mo-Su 09:00-15:00", "Mo-Su 10:00-22:00"
+        for spec, url, sure in ((A, "https://h.example/", None), (A, "https://h.example/", True), (B, "https://h.example/", None),
+                                (C, "https://h.example/", False), (B, "https://h.example/", None), (D, "https://h.example/visit", None)):
+            V.set_site_hours(con, "node/5", spec, url, sure)
+    assert changes() == [(A, B, "https://h.example/")], changes()
+    with con:       # page and map agreed first: the page's own words are what changed
+        con.execute("DELETE FROM place_change")
+        con.execute("INSERT INTO venues (venue_id, name, lat, lon, cell, source, opening_hours) VALUES ('node/6','Agreed',?,?,?,'osm',?)",
+                    (LAT, LON, store.cell_of(LAT, LON), "Mo-Su 11:00-20:30"))
+        for spec, sure in ((A, None), (B, True)):
+            V.set_site_hours(con, "node/6", spec, "https://h.example/", sure)
+    assert [c[:2] for c in changes()] == [(A, B)], changes()
+
     # one business mapped under two spellings: abbreviation-folded name keys (11th St. Bar / 11th Street Bar, 5 m apart)
     assert V.name_key("11th St. Bar") == V.name_key("11th Street Bar") and V.name_key("Phebe’s Tavern") == V.name_key("Phebes")
     assert V.name_key("Fourth Avenue Pub") == V.name_key("4th Ave Pub") and V.name_key("St. Mazie") == V.name_key("Saint Mazie")
@@ -2058,6 +2077,50 @@ def test_venue_layers_per_tile_and_site_check():
     assert _facts(con, "node/1")[("site_check", "sitecheck")] == "ok"      # the check outlives a re-run
     L.AUTO = False
     assert L.ensure_tiles(tiles) == {"applied": {}, "failed": {}, "check": {"due": 0, "checked": 0, "ok": 0, "fail": {}}}
+
+
+def test_facts_of_venues_that_are_gone_are_looked_for_once_a_call():
+    """(2026-12-22) the look reads the layer's facts in the whole store; it ran for every tile of an area."""
+    con, L = _layers_db()
+    L.AUTO, L.NYC_BOX = True, (10.0, 10.0, 10.1, 10.1)
+    L.overture_food = lambda box: (FIX / "overture.geojsonseq", "2026-10-21.0")
+    with con:
+        con.execute("INSERT INTO venue_facts (venue_id, field, value, layer) VALUES ('node/gone', 'phone', '1', 'overture')")
+    ran, own_con = [], V._own_con
+
+    def traced():
+        c = own_con()
+        c.set_trace_callback(ran.append)
+        return c
+    V._own_con = traced
+    try:
+        out = L.ensure_tiles([V.tile_of(40.0, -75.0), V.tile_of(40.0, -75.006)], check_wall_s=0)
+    finally:
+        V._own_con, L.AUTO = own_con, False
+    assert len(out["applied"]) == 2 and not _facts(con, "node/gone"), out
+    looks = [q for q in ran if q.startswith("SELECT venue_id, field FROM venue_facts") and "NOT IN" in q]
+    assert len(looks) == 1, len(looks)
+
+
+def test_the_city_lists_facts_of_a_dropped_venue_go_with_it_on_every_tile():
+    """(2026-12-23, review) in New York the undo of Overture drops the venues it added, and the look that follows takes the
+    city lists' facts about them: needed on every tile, not only the first of a map load."""
+    con, L = _layers_db()
+    L.AUTO = True
+    L.overture_food = lambda box: (FIX / "overture.geojsonseq", "2026-10-21.0")
+    tiles = [V.tile_of(40.0, -75.0), V.tile_of(40.0, -75.006)]
+    try:
+        L.ensure_tiles(tiles, check_wall_s=0)
+        ov5 = V.tile_of(*con.execute("SELECT lat, lon FROM venues WHERE venue_id='overture/ov-5'").fetchone())
+        for order in ([ov5] + [t for t in tiles if t != ov5], [t for t in tiles if t != ov5] + [ov5]):
+            with con:
+                con.execute("INSERT OR REPLACE INTO venue_facts (venue_id, field, value, layer) VALUES "
+                            "('overture/ov-5', 'no_longer_listed', '1', 'dohmh')")
+                con.execute("DELETE FROM meta WHERE k LIKE 'layers:%'")
+            assert len(L.ensure_tiles(order, check_wall_s=0)["applied"]) == 2
+            assert ("no_longer_listed", "dohmh") not in _facts(con, "overture/ov-5"), order
+    finally:
+        L.AUTO = False
 
 
 def _undo_before(con, layer, box):

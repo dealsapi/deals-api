@@ -19,7 +19,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import growth, policy
+from . import growth, nolink, policy
 
 KINDS = ("helped", "wrong_price", "wrong_hours", "ended", "closed_venue", "nothing_nearby", "missing_feature")
 DEAL_KINDS = KINDS[:5]                 # the kinds a deal id goes with; the other two keep none
@@ -148,7 +148,7 @@ def invite(out: dict, post: str | None = None) -> str | None:
 def counts(hdir, day: str) -> dict:
     """One day's file as {(kind, deal_id, surface): n}; anything else in it is ignored."""
     try:
-        doc = json.loads(Path(hdir, f"feedback-{day}.json").read_text())
+        doc = json.loads(nolink.read(Path(hdir, f"feedback-{day}.json")))
         items = list(doc.items())
     except (OSError, ValueError, AttributeError):
         return {}
