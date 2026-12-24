@@ -58,6 +58,9 @@ _T, _D = r"\d{1,2}(?::\d\d)? ?(?:[ap]\.?m\.?)?", r"(?:mon|tues?|wed(?:nes)?|thu(
 _TO = r"[ ,:|()·•–&-]*(?:(?:and|to|from|until|till|served|available|is|on|menu|only)\b[ ,:|()·•–&-]*)*"
 _MEAL_HEAD = re.compile(rf"\b(?:brunch|breakfast|lunch)\b{_TO}(?:(?:{_D})\b{_TO}(?:{_T}{_TO})*|{_T} ?(?:-|–|to|until|till) ?{_T}{_TO})+")
 _NOT_HEAD = re.compile(rf"\b(?:{_D}|hours|closed|order|our menu|lunch|dinner|contact|phone)\b|\breserv|@")    # a list of hours, a site's header
+# ... Bijan's: a menu's tabs, then the first tab's dishes with no heading: "our menu brunch menu lunch menu dinner menu"
+_TABS = re.compile(r"\bour menu (?:weekend )?(?:brunch|breakfast|lunch)\b(?: menu)?(?: (?:brunch|breakfast|lunch|dinner|happy hour|"
+                   r"all day|main)\b(?: menu)?)+")
 _MEAL_END = re.compile(r"\b(?:lunch|dinner|supper|all[- ]day|happy hour|late night)\b")
 _MARKET = re.compile(r"\bmarket price\b|\bm\.?p\b")
 _VARIANT = re.compile(r"[\s/|,.;:()&+•·-]*(?:(?:an? |per |or )?(?:small|medium|large|sm|md|lg|reg|regular|s|m|l|xl|half|full|whole|"
@@ -100,10 +103,16 @@ def _flat(s: str | None) -> str:
 
 
 def _found(text: str, name: str, before: bool = False) -> tuple[float, int] | None:
+    """_read(), None in place of a reason."""
+    got = _read(text, name, before)
+    return None if isinstance(got, str) else got
+
+
+def _read(text: str, name: str, before: bool = False) -> tuple[float, int] | str:
     """(price, where it stands) that `text` (flat) prints for the dish `name`: the first price after it, or right
-    before it on a page that prints prices first. None when none is near, a "market price" comes first, or several
-    prices are printed (sizes, choices of meat, the dish on two menus), or it stands within 1,000 characters after
-    happy hour, late-night or lunch-special hours, or under or beside "serves 10" or more (a catering tray)."""
+    before it on a page that prints prices first; else why not, for the read's report: none is near, a "market price"
+    comes first, several prices are printed (sizes, choices of meat, the dish on two menus), it stands within 1,000
+    characters after happy hour, late-night or lunch-special hours, or under or beside "serves 10" or more (a catering tray)."""
     got = {}
     for m in re.finditer(rf"(?<![a-z]){re.escape(_flat(name))}(?![a-z])", text):
         if before:
@@ -112,39 +121,47 @@ def _found(text: str, name: str, before: bool = False) -> tuple[float, int] | No
             ps = list(_PRICE.finditer(text, m.end(), min(len(text), m.end() + 260)))[:2]
             ps = [p for p in ps if (w := _PRICE.match(text, p.start())) and w.end() == p.end()]  # "11|:30am" cut by the limit
             if ps and _MARKET.search(text, m.end(), ps[0].start()):
-                return None
+                return "market price"
             if ps[1:] and not _VARIANT.fullmatch(text[ps[0].end():ps[1].start()]):
                 ps.pop()                    # (a second price counts only as a variant: "12 / 18", "small 12 large 18")
         got.update({float(p.group(1)): p.start() for p in ps})
     at = min(got.values(), default=0)
-    if len(got) != 1 or _OFF_HOURS.search(text, max(0, at - 1000), at) or _TRAY.search(text, max(0, at - 1000), at + 30) or \
-            _CASH.search(text, max(0, at - 8), at + 20):
-        return None
+    if len(got) != 1:
+        return "several prices" if got else "no price beside it" if _flat(name) in text else "name not printed so"
+    for why, rx, a, b in (("happy hour or special", _OFF_HOURS, 1000, 0), ("tray", _TRAY, 1000, 30), ("cash price", _CASH, 8, 20)):
+        if rx.search(text, max(0, at - a), at + b):
+            return why
     return got.popitem()
 
 
-def _unsure(flat: str, items: list[dict], others: list[str] = ()) -> set[str]:
-    """The names, as printed, of the items ({printed, section, before, meal}) whose price _found() reads off `flat` but the
-    page or the site leaves in doubt: in a "most ordered" block; under a brunch or lunch heading with its days or hours,
-    unlabelled; another menu page of the venue (`others`, flat) prints another price; or the price may be the next
-    dish's. That last one: "pasta 23 rigatoni vodka 24 rigatoni fileto" (Breaking Bread) reads both ways. Every heading
-    followed by a price and none by a dish means the prices come first, and a dish with another price on its other side
+def _unsure(flat: str, items: list[dict], others: list[str] = ()) -> dict[str, str]:
+    """{name as printed: why} of the items ({printed, section, before, meal}) whose price _found() reads off `flat` but the
+    page or the site leaves in doubt: in a "most ordered" block; unlabelled under a brunch or lunch heading with its days
+    or hours, or in the first of a menu's tabs when that is brunch or lunch; another menu page of the venue (`others`,
+    flat) prints another price; or the price may be the next dish's. That last one: "pasta 23 rigatoni vodka 24
+    rigatoni fileto" (Breaking Bread) reads both ways. Every heading followed by a price and none by a dish means the prices come first, and a dish with another price on its other side
     is left out. Pure."""
-    out, secs = set(), {_flat(i["section"]) for i in items if i["section"]}
+    out, secs = {}, {_flat(i["section"]) for i in items if i["section"]}
     names = "|".join(re.escape(_flat(i["printed"])) for i in items)
     led = secs and all(re.search(rf"(?<![a-z]){re.escape(s)}[\s:|•*-]*\$?\s?\d{{1,3}}(?:\.\d\d)?\s+(?=[a-z])", flat) for s in secs) and \
         not any(re.search(rf"(?<![a-z]){re.escape(s)}[\s:|•*-]*(?:{names})(?![a-z])", flat) for s in secs)
+    tabs = _TABS.search(flat)
     for i in items:
         f = _found(flat, i["printed"], i["before"])
         if f is None:
             continue
         side = _found(flat, i["printed"], True) if led and not i["before"] else None
         head = None if i["meal"] else next(reversed([*_MEAL_HEAD.finditer(flat, max(0, f[1] - 4000), f[1])]), None)
-        if _BLOCK.search(i["section"] or "") or side and side[0] != f[0] or \
-                head and not _NOT_HEAD.search(flat, head.end(), head.end() + 80) and not _MEAL_END.search(flat, head.end(), f[1]) or \
-                not i["meal"] and any(o and o[0] != f[0] and re.match(r"\$|\s?\d+\.", t[o[1]:])      # (no street number)
-                                      for t in others for o in [_found(t, i["printed"], i["before"])]):
-            out.add(i["printed"])
+        if _BLOCK.search(i["section"] or ""):
+            out[i["printed"]] = "most ordered block"
+        elif side and side[0] != f[0]:
+            out[i["printed"]] = "maybe the next dish's price"
+        elif tabs and not i["meal"] and 0 < f[1] - tabs.end() < 4000 and not _MEAL_END.search(flat, tabs.end(), f[1]) or \
+                head and not _NOT_HEAD.search(flat, head.end(), head.end() + 80) and not _MEAL_END.search(flat, head.end(), f[1]):
+            out[i["printed"]] = "brunch or lunch, unlabelled"
+        elif not i["meal"] and any(o and o[0] != f[0] and re.match(r"\$|\s?\d+\.", t[o[1]:])      # (no street number)
+                                   for t in others for o in [_found(t, i["printed"], i["before"])]):
+            out[i["printed"]] = "another price on another page"
     return out
 
 
@@ -154,10 +171,11 @@ def _marks(flat: str, name: str, diet: list[str]) -> list[str]:
     return [d for d in diet if d in DIET and m and len(m.group(0)) < 300 and re.search(DIET[d], m.group(0))]
 
 
-def keep_items(text: str, items: list[dict], url: str = "", others: list[str] = ()) -> list[dict]:
-    """The items the page itself bears out, in the page's own print order of name and price. Pure."""
+def keep_items(text: str, items: list[dict], url: str = "", others: list[str] = (), drops: Counter | None = None) -> list[dict]:
+    """The items the page itself bears out, in the page's own print order of name and price; `drops` counts the others by
+    reason. Pure but for that."""
     from .. import safety
-    flat = _flat(text)
+    flat, drops = _flat(text), Counter() if drops is None else drops
     path_meal = _MEAL.search(unquote(urlparse(url).path))
     by_side = {}
     for before in (False, True):
@@ -165,12 +183,17 @@ def keep_items(text: str, items: list[dict], url: str = "", others: list[str] = 
         spots = Counter(f[1] for _i, f in hit)      # two dishes read off one printed price: neither is sure
         by_side[before] = [i for i, f in hit if spots[f[1]] == 1]
     before = len(by_side[True]) > len(by_side[False])
-    out = []
-    for i in by_side[before]:
+    out, kept = [], {id(i) for i in by_side[before]}
+    for i in items:
+        if id(i) not in kept:
+            got = _read(flat, i["name"], before)
+            drops[got if isinstance(got, str) else "another price than the reader's" if got[0] != float(i["price"]) else "two dishes, one price"] += 1
+            continue
         name, sec = re.sub(r"\s+", " ", i["name"]).strip(" -.:*"), re.sub(r"\s+", " ", i.get("section") or "").strip()
         sec = sec if _flat(sec) in flat else ""
         if not 3 <= len(name) <= 60 or not menu_prices.CHEAP_MAX <= i["price"] <= 200 or \
                 _OFF_ITEM.search(f"{name} {sec}") or not safety.screen(name, sec, None, url)[0] or name.lower() in {o["name"].lower() for o in out}:
+            drops["no dish, or listed twice"] += 1
             continue
         meal = _MEAL.search(sec) or path_meal
         kind = _flat(i.get("kind"))         # only a word the page itself prints in the heading
@@ -180,6 +203,7 @@ def keep_items(text: str, items: list[dict], url: str = "", others: list[str] = 
                     "diet": _marks(flat, name, i.get("diet") or []), "before": before,
                     "meal": meal.group(1).lower() if meal else None})
     no = _unsure(flat, out, others)
+    drops.update(no[i["printed"]] for i in out if i["printed"] in no)
     return [i for i in out if i["printed"] not in no][:ITEMS_MAX]
 
 
@@ -202,7 +226,8 @@ def candidates(con, area=None, only: set[str] | None = None) -> tuple[list[dict]
     """One menu page a venue, of the venues in `area` or of `only` these: the newest held text with the most prices, on the
     site of a venue with one location whose own address the site prints, and none of whose held pages says it closed or
     moved."""
-    from . import discover as D, search
+    from . import discover as D, search, verify, tiers
+    barred = verify.policy_chains()
     why, dom = Counter(), Counter(_site(r[0]) for r in con.execute("SELECT website FROM venues WHERE website != ''"))
     gone, now = search._closed_venues(con), datetime.now(timezone.utc)
     vs = {r["venue_id"]: dict(r) for r in con.execute(
@@ -238,9 +263,17 @@ def candidates(con, area=None, only: set[str] | None = None) -> tuple[list[dict]
             why["no menu page"] += 1
         elif said_gone or vid in no:
             why["closed, moved or refused"] += 1
-        elif D.is_national(v["brand_key"]) or dom[_site(v["website"])] > 1 or len(zips) > 1 or \
+        # (2026-12-23) a chain by our list, never by how many places on the map share the name: the 25th "Angelo's Pizza"
+        # ended one's prices. Nor does a second map entry of a listed place end them (one further off: _has_other_branch)
+        # A chain whose terms bar us counts too, in the registry or not (Red Robin)
+        elif verify.listed_chain(v["brand_key"]) or verify.alias_key(v["brand_key"]) in barred or \
+                area is not None and dom[_site(v["website"])] > 1 or len(zips) > 1 or \
                 ident[vid] & {"contradicts", "multi_location"} or D._has_other_branch(con, v):
             why["several locations"] += 1
+        # a name 25 places share: its prices need what its deals need (tiers.own_place)
+        elif D.is_national(v["brand_key"]) and (D.is_national(v["brand_key"], v) or not tiers.own_place(
+                con, v, {u: lineage.snapshot_text(con, h) or "" for u, (h, _at) in by_url.items()}, save=False)):
+            why["common name, own place not shown"] += 1
         elif not at_home:
             why["own address not on its pages"] += 1
         else:
@@ -442,7 +475,7 @@ def run(con, area=None, apply: bool = False, usd: float = 2.6, limit: int | None
     res.update(why, to_read=len(todo), read=0, listed=0, kept=0, venues=0, several=0, failed=0, cost_usd=0.0)
     if not apply:
         return res
-    lock = threading.Lock()
+    lock, drops = threading.Lock(), Counter()
 
     def one(c):
         with lock:
@@ -468,7 +501,8 @@ def run(con, area=None, apply: bool = False, usd: float = 2.6, limit: int | None
             several = got["locations"] > 1
             res["several"] += several
             try:
-                items = [] if several else keep_items(c["text"], got["items"], c["url"], c["others"])
+                items = [] if several else keep_items(c["text"], got["items"], c["url"], c["others"], drops)
+                drops.update({"several locations": len(got["items"])} if several else {})
                 _store(con, c, items, at)
             except Exception:  # noqa: BLE001 - one bad page never costs the others
                 con.rollback()
@@ -478,7 +512,7 @@ def run(con, area=None, apply: bool = False, usd: float = 2.6, limit: int | None
             res["venues"] += bool(items)
             con.commit()                    # one venue at a time: never a write lock held across a model call
     _stamp(con)
-    return res
+    return {**res, "dropped": dict(drops.most_common())}
 
 
 # ---- serving ----
@@ -509,6 +543,7 @@ def _row(k: int, r) -> dict:
 
 
 def _load(con) -> dict:
+    from .. import safety
     stamp = con.execute("SELECT v FROM meta WHERE k=?", (STAMP,)).fetchone()
     stamp = stamp["v"] if stamp else None
     if stamp != _CACHE["stamp"]:
@@ -516,7 +551,7 @@ def _load(con) -> dict:
         # never a row whose page has since been read with a text that did not bear it out (recheck: unclear)
         for r in _open(con, "AND NOT EXISTS (SELECT 1 FROM page_read p WHERE p.url=price_seen.url AND "
                             "p.hash != page_hash AND p.read_at > last_seen)") if stamp else ():
-            if _hold_id(r) in held:
+            if _hold_id(r) in held or safety.unsafe(r["name"], r["section"], r["quote"]):
                 continue
             mine = rows.setdefault(r["place_id"], [])
             mine.append(_row(len(mine), r))

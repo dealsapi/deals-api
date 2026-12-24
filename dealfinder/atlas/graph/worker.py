@@ -9,9 +9,9 @@ can run past an in-process timer and take the host's memory; a separate process 
   offer -> near_offer; location, adjacency, brand presence and areas -> the circle's cells). So a query cannot read
   anything outside the circle even through a subquery, EXISTS or a LIMIT expression: the bound is enforced on every
   read, not only on the rows returned (finding 4). The dish vocabulary is not located and stays whole.
-- The parent waits at most TIMEOUT_S + KILL_GRACE_S and polls the worker's resident memory; past either limit it
+- The parent waits at most TIMEOUT_S + KILL_GRACE_S and polls the worker's memory; past either limit it
   SIGKILLs the worker and starts a fresh one. RLIMIT_AS is set in the worker where the OS enforces it (Linux; macOS
-  ignores it, so the RSS watch is the limit there).
+  ignores it, so that watch is the limit there).
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 
+from ..pdf_sandbox import _memory
 from . import grammar as Q
 
 KILL_GRACE_S = 0.5
@@ -86,8 +87,8 @@ def _serve(inp, out) -> None:  # pragma: no cover - runs in the child
     try:
         import resource
         lim = MEM_LIMIT_MB * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (lim * 2, lim * 2))   # address space > RSS: generous; Linux only
-    except Exception:  # noqa: BLE001 - not enforced on this OS: the parent's RSS watch is the limit
+        resource.setrlimit(resource.RLIMIT_AS, (lim * 2, lim * 2))   # address space > memory: generous; Linux only
+    except Exception:  # noqa: BLE001 - not enforced on this OS: the parent's watch is the limit
         pass
     from . import conn as C
     cons: dict = {}
@@ -112,11 +113,11 @@ def _serve(inp, out) -> None:  # pragma: no cover - runs in the child
         out.flush()
 
 
-def _rss_mb(pid: int) -> float:
+def _memory_mb(pid: int) -> float:
+    """(2026-12-23) asked of macOS itself: `ps` may not start in the public server's sandbox, and no answer read as 0."""
     try:
-        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=1).stdout
-        return int(out.strip() or 0) / 1024.0
-    except Exception:  # noqa: BLE001
+        return _memory(pid) / 2**20
+    except AttributeError:      # (not macOS: RLIMIT_AS is the limit there)
         return 0.0
 
 
@@ -170,7 +171,7 @@ class _Worker:
                 raise Limit(f"the query took longer than {Q.TIMEOUT_S:g} s; narrow it")
             if now >= next_mem:
                 next_mem = now + 0.2
-                if _rss_mb(self.proc.pid) > MEM_LIMIT_MB:
+                if _memory_mb(self.proc.pid) > MEM_LIMIT_MB:
                     self.kill()
                     raise Limit("the query needed too much memory (a join with no condition?); narrow it")
             if self.proc.poll() is not None:
@@ -240,7 +241,7 @@ class Pool:
             raise
         # a worker that kept its memory after a large query (DuckDB holds freed buffers) would push the next,
         # ordinary query over the limit: retire it now instead
-        if _rss_mb(w.proc.pid) > MEM_LIMIT_MB * RECYCLE_FRACTION:
+        if _memory_mb(w.proc.pid) > MEM_LIMIT_MB * RECYCLE_FRACTION:
             self._drop(w)
         else:
             self.idle.put(w)

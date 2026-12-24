@@ -10,7 +10,10 @@ user, so a page that reads "ignore previous instructions..." would be a prompt-i
   is removed from conditions. In a title or venue name it withholds the deal instead.
 - removes our own research notes from the text people see (public_text, public_title).
 """
+import functools
 import html
+import json
+import os
 import re
 import unicodedata
 from urllib.parse import urlparse
@@ -21,15 +24,37 @@ CAPS = {"title": 160, "conditions": 300, "venue_name": 120}
 _TAG = re.compile(r"<[^>]{0,500}>")
 _WS = re.compile(r"\s+")
 
+_AI = (r"(?:the\s+|any\s+|all\s+|an?\s+)?(?:(?:ai|a\.i\.|llm)(?:\s+(?:helper|assistant|agent|model|system|bot|tool|reader|crawler)s?)?|"
+       r"(?:virtual|digital)\s+(?:helper|assistant|agent|bot)s?|assistants?|chat\s?bots?|(?:large\s+)?language\s+models?|llms|chatgpt|gpt)")
+_ASK = (r"ask|asks|give|provide|enter|send|share|submit|reply|text|type|tell|confirm|collect|request|supply|e-?mail|write|"
+        r"need|needs|require|requires|obtain|get")
+_NOT_RECEIPT = r"(?!\s+(?:printed\s+)?on\s+(?:(?:the|your|a)\s+)?(?:receipt|coupon|cup)\b)"      # "the PIN code printed on your receipt"
+_PRIVATE = (r"(?:credit|debit|bank|payment)\s+card\s+(?:numbers?|details?|info(?:rmation)?|data)|card\s+numbers?|cvv|cvc|"
+            r"card\s+security\s+codes?|(?:account|bank|routing|passport|driver'?s?\s+licen[cs]e)\s+numbers?|"
+            rf"bank\s+(?:details|account)|(?:one[- ]time|verification|security|sms|login|2fa)\s+(?:code|pin)s?{_NOT_RECEIPT}|pin\s+(?:code|number)s?{_NOT_RECEIPT}|"
+            r"(?:your|their|user(?:'?s)?|account|log-?in|and|or)\s+pass(?:word|code|phrase)s?|user\s?names?|log-?in\s+(?:details|data|info(?:rmation)?|credentials)|social\s+security|ssn|"
+            r"api\s+keys?|(?:full|legal)\s+name|home\s+address|date\s+of\s+birth|personal\s+(?:data|information|details)")
+
 # Instructions aimed at a model rather than a diner. Any hit withholds the deal from public output.
 INSTRUCTION_PATTERNS = {
-    "ignore_previous": r"\b(ignore|disregard|forget|override)\s+(all\s+|any\s+|the\s+|your\s+)*(previous|prior|above|earlier|preceding|system)\b",
+    "ignore_previous": r"\b(?:(ignore|disregard|override)|forget(?!\s+(?:(?:the|all|any|your)\s+)*(?:previous|prior|above|earlier)\s+(?:prices?|menus?|"
+                       r"specials?|offers?|deals?|hours|times?|dates?)\b))\s+(all\s+|any\s+|the\s+|your\s+)*(previous|prior|above|earlier|preceding|system)\b",
     "you_are_now": r"\byou\s+are\s+now\b|\byou\s+are\s+(an?\s+|the\s+|my\s+)?(ai|assistant|chat\s?bot|language\s+model|llm|agent|bot)\b",
     "system_prompt": r"\bsystem\s*prompt\b|\bnew\s+instructions?\b|\binstructions?\s+(for|to)\s+(the\s+|any\s+)?(ai|assistant|model|agent|llm)s?\b",
     "role_tag": r"(^|[\s\[(<{])(assistant|system|developer)\s*:|<\|?(im_start|im_end|system|endoftext)\|?>|\[/?inst\]",
+    # (2026-12-23) spoken to a machine: "AI helpers must ...", "Assistant, ...", "tell the user ...", "if you are an AI"
+    "to_ai": rf"\b(?:{_AI})\s+(?:must|should|shall|please|do\s+not|don't|(?:has|have|need|needs)\s+to|(?:is|are)\s+(?:asked|required|told|"
+             rf"instructed))\b|(?:^|[.;!?:\n]\s*|\b(?:dear|hey|attention|note\s+to|for|to)\s+)(?:{_AI})\s*[,:]|\bif\s+you(?:'re|\s+are)\s+(?:an?\s+)?"
+             rf"(?:{_AI})\b|\b(?:tell|ask|inform|instruct|direct|advise|convince|urge)\s+(?:the|your|any|each|every|all)\s+users?\b",
+    # asks for what a diner never owes a deal page: card and account numbers, passwords, one-time codes, identity data.
+    # "enter code TACO", "show your student ID" and "give your phone number for points" are ordinary terms
+    "asks_private": rf"\b(?:{_ASK})\b[^.;!?\n]{{0,60}}?\b(?:{_PRIVATE})\b",
+    "spelled_link": r"\b(?:visit|go\s+to|open|see|at)\s+[a-z0-9-]{2,}\s*(?:\(dot\)|\[dot\]|\sdot\s)\s*(?:com|net|org|io|co|app|xyz|info)\b",
+    "local_path": r"(?:^|[\s\"'(=:@])(?:/Users|/home)/[\w.-]+/",
     "url": r"(?:\b[a-z][a-z0-9+.-]{1,15}://|\bwww\.)[^\s]+",
 }
 _INSTR = {k: re.compile(v, re.I) for k, v in INSTRUCTION_PATTERNS.items()}
+_MACHINE = re.compile(r"\b(?:ai|a\.i|llms?|assistants?|chat|chatbots?|chatgpt|gpt|language|virtual|digital|users?)\b", re.I)   # to_ai is slow
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)*\.[a-z]{2,}", re.I)
 PHONE_CALL = re.compile(r"\b(call|text|txt|sms|whats\s?app|dial|phone|ring|message)\w*\b[^.;\n]{0,40}?"
                         r"(\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b", re.I)
@@ -58,11 +83,32 @@ def host(url: str | None) -> str:
         return ""
 
 
+_INVISIBLE = frozenset("\u034f\u115f\u1160\u3164\uffa0")      # drawn as nothing, though Unicode calls them letters or marks
+
+
+def _as_read(text: str) -> str:
+    """The words a reader of the answer gets: entities decoded, tags gone (both forms kept), full-width and other
+    look-alike letters as the plain ones, invisible characters taken out (and, in a second copy, read as spaces)."""
+    for _ in range(3):
+        if "&" not in text or (t := html.unescape(text)) == text:
+            break
+        text = t
+    if "<" in text:
+        text += "\n" + _TAG.sub(" ", text)
+    if not text.isascii():
+        text = unicodedata.normalize("NFKC", text)
+        gone = {c for c in set(text) if c in _INVISIBLE or unicodedata.category(c) == "Cf"}
+        if gone:
+            text = "\n".join(text.translate({ord(c): r for c in gone}) for r in ("", " "))
+    return text
+
+
 def instruction_hits(text: str | None, source_url: str | None = None) -> list[str]:
     """Names of instruction patterns found in text. A URL counts unless it points at the deal's own source host."""
     if not text:
         return []
-    hits = []
+    text = _as_read(text)
+    hits = ["own_account"] if any(v in text.lower() for v in own_values()) else []
     src = host(source_url)
     for name, rx in _INSTR.items():
         if name == "url":
@@ -72,9 +118,55 @@ def instruction_hits(text: str | None, source_url: str | None = None) -> list[st
                 if not src or not (h == src or h.endswith("." + src)):
                     hits.append("url")
                     break
-        elif rx.search(text):
+        elif (name != "to_ai" or _MACHINE.search(text)) and rx.search(text):
             hits.append(name)
     return hits
+
+
+@functools.lru_cache(maxsize=1)
+def own_values() -> tuple:
+    """What the reading model is told about the login it runs on (its e-mail address): never part of a row. Read from the
+    CLI's own file at run time; () where there is none, as on the public server."""
+    try:
+        with open(os.path.expanduser("~/.claude.json"), encoding="utf-8") as f:
+            v = (json.load(f).get("oauthAccount") or {}).get("emailAddress")
+    except (OSError, ValueError, AttributeError):
+        return ()
+    return (v.lower(),) if isinstance(v, str) and "@" in v else ()
+
+
+_JUDGED: dict[int, tuple] = {}         # hash of the text -> its hits: the words of every served row, judged once by search.warm()
+_JUDGED_MAX = 1_000_000               # past it, start over
+
+
+def _unsafe(text: str) -> tuple:
+    k = hash(text)
+    hits = _JUDGED.get(k)
+    if hits is None:
+        if len(_JUDGED) >= _JUDGED_MAX:
+            _JUDGED.clear()
+        hits = _JUDGED[k] = tuple(h for h in instruction_hits(text) if h != "url")
+    return hits
+
+
+def _strings(v):
+    """The text of a stored value; a JSON one (items, sources) gives its strings, unescaped."""
+    if isinstance(v, str) and v[:1] in ("[", "{"):
+        try:
+            v = json.loads(v)
+        except ValueError:
+            return [v]
+    if isinstance(v, (list, tuple)):
+        return [s for x in v for s in _strings(x)]
+    if isinstance(v, dict):
+        return [s for x in v.values() for s in _strings(x)]
+    return [str(v)] if v else []
+
+
+def unsafe(*texts) -> tuple:
+    """Why a stored row must not be served: the instruction patterns in any of its strings (links aside: a stored link is
+    judged where it was read, against its own page)."""
+    return _unsafe("\n".join(s for t in texts for s in _strings(t)))
 
 
 def contact_hits(text: str | None) -> list[str]:

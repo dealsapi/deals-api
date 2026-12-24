@@ -174,6 +174,73 @@ def test_neither_field_nor_a_diet_reaches_the_request_log():
         assert not any(w in got for w in ("veg", "impossible", "plant", "halal", "kosher", "gluten")), (q, got)
 
 
+def test_totals_start_30_days_after_the_notice_and_hold_only_separate_counts():
+    import json, os, tempfile  # noqa: E401
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    from dealfinder import growth, policy
+    from dealfinder.atlas import market
+    now, d = datetime(2027, 3, 10, 18, tzinfo=timezone.utc), tempfile.mkdtemp()
+    day = lambda n: (now + timedelta(days=n)).date().isoformat()  # noqa: E731
+    was, env = policy.ASK_TOTALS_NOTICE, os.environ.get("ATLAS_GROWTH_DIR")
+    ask, plain = I.parse("vegan tacos happy hour for 8 of us, with kids", now), I.parse("tacos", now)
+
+    def note(surface="api", n=3, flag=None, at=0, what=ask):
+        toks = [(growth.SURFACE, growth.SURFACE.set(surface))] + ([(flag, flag.set(True))] if flag else [])
+        try:
+            return growth.note_words(what, n, now + timedelta(days=at))
+        finally:
+            for v, t in toks:
+                v.reset(t)
+    files = lambda: {p.name: json.loads(p.read_text()) for p in Path(d).iterdir()}  # noqa: E731
+    os.environ["ATLAS_GROWTH_DIR"] = d
+    try:
+        policy.ASK_TOTALS_NOTICE = ""
+        assert not note(), "off with no notice"
+        policy.ASK_TOTALS_NOTICE = day(-29)
+        assert not note()
+        policy.ASK_TOTALS_NOTICE = day(-30)
+        assert note() and note("site-tool", n=0)
+        for kw in ({"surface": "mcp"}, {"surface": "web"}, {"surface": None}, {"surface": growth.FOLLOW_UP}, {"flag": market.VIA_MCP},
+                   {"flag": market.INTERNAL}, {"what": I.parse("xyzzy blorp", now)}):
+            assert not note(**kw), kw
+        two = {"word|happy_hour": 2, "word|taco": 2, "nothing|happy_hour": 1, "nothing|taco": 1, "group": 2, "family": 2, "size|5+": 2}
+        assert files() == {"totals-open.json": {"first": day(0), "last": day(0), "searches": 2, "counts": two}}, files()
+        for _ in range(growth.TOTALS_MIN - 3):
+            note(at=3, what=plain)
+        note(at=4, what=plain)                      # 9 before it: the days so far stay one period
+        assert list(files()) == ["totals-open.json"]
+        note(at=5, what=plain)                      # 10 before it: that period is closed
+        got = files()
+        closed, now_open = got[f"totals-{day(0)}_{day(4)}.json"], got["totals-open.json"]
+        assert (closed["first"], closed["last"], closed["searches"]) == (day(0), day(4), 10) and len(got) == 2, got
+        assert closed["counts"] == {**two, "word|taco": 10}
+        assert now_open == {"first": day(5), "last": day(5), "searches": 1, "counts": {"word|taco": 1}}, now_open
+        growth.prune(d, now + timedelta(days=4000))
+        assert files() == got, "no time limit"
+        Path(d, "totals-open.json").write_text("{broken")
+        assert note(at=6) and Path(d, f"totals-bad-{day(6)}.json").read_text() == "{broken", "set aside, and counting goes on"
+        assert json.loads(Path(d, "totals-open.json").read_text())["searches"] == 1
+        assert [who.counted({"group_size": n}) for n in (1, 2, 3, 4, 5, 50)] == [[f"size|{b}"] for b in ("1", "2", "3-4", "3-4", "5+", "5+")]
+    finally:
+        policy.ASK_TOTALS_NOTICE = was
+        os.environ.pop("ATLAS_GROWTH_DIR") if env is None else os.environ.update(ATLAS_GROWTH_DIR=env)
+
+
+def test_a_next_page_is_not_another_search():
+    from dealfinder import growth
+    from dealfinder.atlas import search as S
+    got, was = [], growth.note_words
+    growth.note_words = lambda intent, n, now=None: got.append(n)
+    try:
+        first = V.deals_near_v2(near=NEAR, at=AT, radius_mi=1, limit=2, q="dinner")
+        S.search(*HERE, when=AT, intent="dinner", exclude=[x["id"] for x in first["deals"]])
+        S.search(51.5, -0.12, intent="dinner")
+    finally:
+        growth.note_words = was
+    assert len(got) == 1 and got[0], got
+
+
 if __name__ == "__main__":
     failed = 0
     tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and callable(f)]

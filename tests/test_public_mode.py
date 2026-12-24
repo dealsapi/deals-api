@@ -317,7 +317,7 @@ def test_script_breakout_in_titles():
     assert not any("<" in n or ">" in n for n in names), "markup survived in a title"
     assert all("javascript" not in json.dumps(i["item"].get("url", "")) for b in ld for i in b["itemListElement"])
     csp = r.headers["content-security-policy"]
-    assert "script-src 'none'" in csp and "frame-ancestors" in csp and "huggingface.co" in csp
+    assert "script-src 'none'" in csp and "frame-ancestors 'self'" in csp and "http" not in csp
     assert "access-control-allow-origin" not in r.headers
 
 
@@ -596,6 +596,23 @@ def test_radius_and_limit_caps():
         assert c.get("/v2/deals?lat=40.75&lon=-73.98&radius_m=8000&limit=25", headers=fresh_ip()).status_code == 200
         for url in ("/v2/deals?lat=40.75&lon=-73.98&radius_m=8001", "/v2/deals?lat=40.75&lon=-73.98&limit=0"):
             assert c.get(url, headers=fresh_ip()).status_code == 400, url
+
+
+def test_one_ipv6_network_is_one_caller():
+    k = TestClient(serve.Harden(INNER, rate_per_min=10, trust_hops=1, global_per_min=100), raise_server_exceptions=False)
+    get = lambda ip: k.get("/healthz", headers={"x-forwarded-for": ip}).status_code  # noqa: E731
+    assert [get(f"2001:db8:1:1::{i:x}") for i in range(1, 15)].count(429) >= 3                       # one /64
+    room = int(100 * serve.NET_SHARE)
+    codes = [get(f"2001:db8:2:{i:x}::1") for i in range(1, 80)]                                      # one /48, a new /64 each time
+    assert room <= len(codes) - codes.count(429) <= room + 4 and 503 not in codes, codes
+    say = lambda ip: k.get("/healthz", headers={"x-forwarded-for": ip})  # noqa: E731
+    r = say("2001:db8:2:ffff::1")
+    assert f"limit is {room} requests per minute per network" in r.json()["message"] and r.headers["x-ratelimit-limit"] == str(room)
+    [get("2001:db8:1:1::1") for _ in range(12)]
+    assert "limit is 10 requests per minute per client" in say("2001:db8:1:1::1").json()["message"]  # its own limit, not the network's
+    assert not {get("198.51.100.7"), get("2001:db8:3::1")} & {429, 503}                                        # room is left for the others
+    assert serve.net_key("::ffff:198.51.100.7") == serve.net_key("198.51.100.7") == "198.51.100.7"
+    assert serve.net_key("2001:db8::1%en0") == "2001:db8::/64" and serve.net_key("unknown") == "unknown"
 
 
 def test_trust_proxy_default_and_global_bucket():

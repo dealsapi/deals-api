@@ -1887,7 +1887,26 @@ def load(con, deal_ids: list[str], now: str | None = None, decay: bool = True, h
     for did, o in overrides.in_force(con, deal_ids).items():
         out[did] = {**(out.get(did) or {"page_checked": None}), "tier": "unserved", "src": "owner",
                     "reasons": overrides.REASON, "override": o["status"]}
+    for did in unsafe_text(con, [i for i in deal_ids if (out.get(i) or {}).get("tier") != "unserved"]):
+        t = out.get(did) or {"page_checked": None, "src": None}
+        out[did] = {**t, "tier": "unserved", "reasons": ",".join(x for x in (t.get("reasons"), "unsafe_text") if x)}
     return out
+
+
+def unsafe_text(con, deal_ids: list[str]) -> set[str]:
+    """(2026-12-23) The rows whose own words speak to an AI assistant or ask for private data (safety.unsafe): never
+    served, whatever wrote them, with no switch and no lift."""
+    from .. import safety
+    bad = set()
+    for i in range(0, len(deal_ids), 500):
+        chunk = deal_ids[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        for did, *texts in [*con.execute(f"SELECT d.deal_id, d.title, d.summary, d.items, v.name FROM deals d LEFT JOIN venues v "
+                                         f"ON v.venue_id=d.venue_id WHERE d.deal_id IN ({marks})", chunk),
+                            *con.execute(f"SELECT deal_id, quote FROM evidence WHERE deal_id IN ({marks})", chunk)]:
+            if safety.unsafe(*texts):
+                bad.add(did)
+    return bad
 
 
 def why(con, deal_ids: list[str]) -> dict[str, dict]:
@@ -2018,6 +2037,30 @@ def _identity_with_saved(con, v: dict, site: str, url: str | None, text: str, st
         # site_elsewhere and later reads of the site's other pages are judged with it (jobs tiers reads it again)
         write_identity(con, v["venue_id"], site, sig, _website(con, v["venue_id"]))
     return sig
+
+
+def own_place(con, v: dict, texts: dict[str, str] | None = None, save: bool = True) -> bool:
+    """The venue's own website prints its street or phone and no other place (site_identity `matches`): what a venue whose
+    name 25 places share needs before anything of its site is stored. Read from the pages this run read (`texts`, and the
+    home / contact pages in the fetch cache) with the saved ones; the stored answer when no page is at hand. save: a
+    `matches` is written (caller commits); a no only refuses the new row, it never lowers what is served."""
+    from . import own_source, site_pages
+    from .. import livefetch as lf
+    site = own_source.own_site_of(v)
+    if not site:
+        return False
+    pages = {u: t for u, (t, _at) in site_pages.texts_for_sites(con, [site]).items()}
+    for u, p in list(lf.CACHE.pages.items()):
+        if p.ok and p.text and site_key(u) == site and site_pages.is_identity_page(u) and site_pages.same_site(u, p.final_url):
+            pages[u] = site_pages.page_body(p.text)
+    pages.update({u: t for u, t in (texts or {}).items() if site_key(u) == site})
+    if not pages:
+        return (load_identity(con, v["venue_id"], site) or {}).get("identity") == "matches"
+    us = sorted(pages, key=_site_order(None))[:SITE_PAGES_MAX]
+    sig = site_identity(v, [(u, pages[u]) for u in us], identity_ctx(con, v, site, site_index_cached(con)))
+    if save and sig["identity"] == "matches":
+        write_identity(con, v["venue_id"], site, sig, v.get("website"))
+    return sig["identity"] == "matches"
 
 
 def backfill(con, pages: dict | None = None, dry_run: bool = False, report: str | None = None,

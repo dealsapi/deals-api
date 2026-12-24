@@ -21,8 +21,8 @@ Layer, outermost first:
 - per-IP token bucket (RATE_PER_MIN, default 60 in public mode, none locally since 2026-11-27) across every route: a client starts with 60 requests and gets one
   back every second, so 60 at once pass and a steady one per second passes for ever; the 61st inside a burst is a
   429 JSON with Retry-After. Every response carries X-RateLimit-Limit and X-RateLimit-Remaining, so the limit can
-  be seen working (round 3: testers pacing at one request a second never met it and took it for missing). The
-  key is the client IP: everything on one machine (127.0.0.1) shares one bucket. Plus a global bucket
+  be seen working (the 429 says which limit was hit: the client's, or its network's, NET_SHARE; round 3: testers pacing at one request a second never met it and took it for missing). The
+  key is the client IP, for IPv6 its /64: everything on one machine (127.0.0.1) shares one bucket. Plus a global bucket
   (GLOBAL_RATE_PER_MIN, default 600/min) so one shared key (e.g. TRUST_PROXY_HOPS=0 behind a proxy) or many
   rotating IPs can't take the whole process.
 - request limits: body <= 64 KB (MCP_MAX_BODY) and read within BODY_TIMEOUT_S (default 10 s, else 408); URL query
@@ -30,7 +30,7 @@ Layer, outermost first:
   to resume), POST only on /v2/tools/{name} (one tool call, the same body limit).
 - slow headers: GuardedH11Protocol closes a connection whose request headers aren't complete HEADER_TIMEOUT_S
   (default 10 s) after it opened or after the previous response; uvicorn has no header-read timeout of its own.
-- security headers on every response (CSP with frame-ancestors for the HF Space iframe, nosniff, Referrer-Policy);
+- security headers on every response (CSP, no framing by other sites, nosniff, Referrer-Policy);
   script-src 'none' everywhere except /app, which may run same-origin script and ask for the browser's position;
   CORS * only on the read-only GET API (/v2/*, /openapi.json), and only in public mode.
 - no discovery worker: /v2/deals answers from the stored graph (2026-11-24, ask-time discovery removed).
@@ -64,10 +64,11 @@ MAX_BODY = int(os.environ.get("MCP_MAX_BODY") or 64 * 1024)
 MAX_QUERY = 8192  # exclude= may carry up to 600 eight-character ids (about 5.4 KB)
 MAX_RESPONSE = int(os.environ.get("MAX_RESPONSE_BYTES") or 1024 * 1024)
 GLOBAL_RATE_PER_MIN = os.environ.get("GLOBAL_RATE_PER_MIN")
+NET_SHARE = 0.5   # of the server-wide limit, for one network of many clients: 300 of 600 a minute, five clients' worth, the rest free for others
 # (2026-12-22, docs/DECISIONS.md "Shared addresses get a larger limit") Claude's connector service calls every MCP server
 # from these published ranges, shared by all its customers, so one address there is many people (they share ONE bucket:
 # separate ones would let two busy addresses there use up the server-wide limit):
-# https://platform.claude.com/docs/en/api/ip-addresses (read 2026-12-22). Together they may use half the server-wide limit.
+# https://platform.claude.com/docs/en/api/ip-addresses (read 2026-12-22). Together they may use NET_SHARE of the server-wide limit.
 SHARED_NETS = tuple(ipaddress.ip_network(n) for n in ("160.79.104.0/21", "153.61.208.0/20"))
 # browser pages allowed to call /mcp besides our own hosts: Claude's web app (strict Origin checks are a cause of failed
 # connections, https://claude.com/docs/connectors/building/testing.md)
@@ -98,7 +99,7 @@ def env_hops(env=os.environ) -> int:
 
 TRUST_PROXY_HOPS = env_hops()
 MAX_SESSIONS = 64
-FRAME_ANCESTORS = "'self' https://huggingface.co https://*.huggingface.co https://*.hf.space"
+FRAME_ANCESTORS = "'self'"
 CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; script-src 'none'; connect-src 'self'; "
        f"base-uri 'none'; form-action 'none'; frame-ancestors {FRAME_ANCESTORS}")
 QUICKSTART = "https://dealsapi.dev/quickstart"
@@ -194,6 +195,16 @@ def _peer_ip(scope, hops: int) -> str:
     return parts[-hops][:64] if len(parts) >= hops else peer
 
 
+def net_key(ip: str, bits: int = 64) -> str:
+    """What a limit counts as one caller: an IPv4 address, or an IPv6 network (one connection gets a /64 or more)."""
+    try:
+        a = ipaddress.ip_address(ip.partition("%")[0])
+    except ValueError:
+        return ip
+    a = getattr(a, "ipv4_mapped", None) or a
+    return str(a) if a.version == 4 else str(ipaddress.ip_network((a, bits), strict=False))
+
+
 def _shared(ip: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip)
@@ -282,12 +293,21 @@ class Harden:
         global_per_min = _rate(GLOBAL_RATE_PER_MIN if global_per_min is None else global_per_min, guarded, 600)
         self.bucket = TokenBucket(rate_per_min) if rate_per_min else None
         self.all = TokenBucket(global_per_min, max_keys=1) if global_per_min else None
-        # never below the ordinary limit; the server-wide bucket still bounds everybody
-        self.shared = TokenBucket(max(rate_per_min, global_per_min // 2)) if rate_per_min and global_per_min else self.bucket
+        # many clients behind one network: a shared address, or (2026-12-23) all the /64s of an IPv6 /48, which may be the phones
+        # of a mobile network. Never below the ordinary limit; the server-wide bucket still bounds everybody
+        self.shared = TokenBucket(max(rate_per_min, int(global_per_min * NET_SHARE))) if rate_per_min and global_per_min else self.bucket
         self.hops = trust_hops
         self.body_timeout = body_timeout
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            async def stopping():
+                msg = await receive()
+                if msg["type"] == "lifespan.shutdown":          # the last request is done: write the counts still in memory
+                    from . import growth
+                    growth.flush_asks()
+                return msg
+            return await self.app(scope, stopping, send)
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         path, method = scope.get("path") or "/", scope.get("method") or "GET"
@@ -310,17 +330,23 @@ class Harden:
         if hit is not None:
             send, receive = _growth_wrap(hit, status, send, receive)
         authed = self.token is not None and self._authed(headers)
-        key = "token" if authed else "shared" if _shared(ip) else ip
+        key = "token" if authed else "shared" if _shared(ip) else net_key(ip)
         try:
             bucket = self.shared if key == "shared" else self.bucket
             ok, wait = bucket.take(key) if bucket else (True, 0.0)
+            many = "network (many clients together)"
+            who = many if key == "shared" else "client"
+            if ok and key.endswith("/64") and self.shared is not self.bucket:
+                ok, wait = self.shared.take(net_key(ip, 48))
+                if not ok:
+                    bucket, key, who = self.shared, net_key(ip, 48), many
             left = int((bucket.keys.get(key) or (0, 0))[0]) if bucket else 0
             rate_headers = [(b"x-ratelimit-limit", str(int(bucket.burst)).encode()),
                             (b"x-ratelimit-remaining", str(max(0, left)).encode())] if bucket else []
             if not ok:
                 return await _send_json(send, 429, {
                     "error": "rate_limited", "retry_after_s": int(wait) + 1,
-                    "message": f"limit is {int(bucket.burst)} requests per minute per client (a burst of "
+                    "message": f"limit is {int(bucket.burst)} requests per minute per {who} (a burst of "
                                f"{int(bucket.burst)}, refilled one every {60 / max(1.0, bucket.burst):g} s); "
                                f"retry in {int(wait) + 1} s"},
                     [(b"retry-after", str(int(wait) + 1).encode()), *rate_headers])

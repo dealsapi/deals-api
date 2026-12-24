@@ -1306,6 +1306,28 @@ def test_review58_restore_never_reactivates_a_row_the_refresh_retired_meanwhile(
     overrides.decide(con, "d2", "restore", "test: lift")
     assert con.execute("SELECT status FROM deals WHERE deal_id='d2'").fetchone()[0] == "active"
 
+def test_pages_with_a_deal_or_unread_offers_get_a_head_start_and_no_page_waits_for_ever():
+    """(2026-12-23) Past a shared network's cap pages wait a day. A page with an active deal, or one whose new offer
+    text no model has read yet, goes before a page with neither that is a little longer overdue; one overdue by more
+    than the head start still goes first, so none is passed over every morning."""
+    con = fresh_db()
+    now = datetime(2026, 12, 1, 11, tzinfo=timezone.utc)
+    late = refresh.DEAL_HEAD_START_D
+    for name, days, unread in (("deal", 0.1, 0), ("unread", 0.2, 1), ("plain", late - 0.5, 0), ("ended", late - 0.4, 0),
+                               ("old", late + 0.5, 0)):
+        con.execute("INSERT INTO page_watch (url, scope, owner, outcome, next_due, needs_extract) VALUES "
+                    "(?, 'venue', 'node/1', 'new', ?, ?)",
+                    (f"https://bar.test/{name}", (now - timedelta(days=days)).isoformat(timespec="seconds"), unread))
+    con.execute("INSERT INTO page_watch (url, scope, owner, outcome) VALUES ('https://bar.test/never', 'venue', 'node/1', 'new')")
+    for name in ("deal", "ended"):
+        add_deal(con, name, f"https://bar.test/{name}")
+    refresh.link(con)
+    con.execute("UPDATE deals SET status='expired' WHERE deal_id='ended'")
+    con.commit()
+    got = [t["url"].rsplit("/", 1)[1] for t in refresh.targets(con, now=now)]
+    assert got == ["never", "old", "unread", "deal", "ended", "plain"], got
+
+
 if __name__ == "__main__":
     tests = [(k, f) for k, f in list(globals().items()) if k.startswith("test_") and callable(f)]
     only = sys.argv[1:]

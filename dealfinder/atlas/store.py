@@ -1217,6 +1217,9 @@ def upsert_deal(con: sqlite3.Connection, d: dict, tags: dict[str, list[str]], ev
         from . import scope
         if d["status"] == "active" and scope.venue_out(con, d.get("venue_id")):
             d["status"] = "expired"
+    from .. import safety
+    if d["status"] == "active" and safety.unsafe(d.get("title"), d.get("summary"), d.get("items")):
+        d["status"] = "rejected"        # (2026-12-23) words for an AI assistant, or a request for private data
     from . import rank, windows
     bad = windows.faults(rank._jlist(d.get("days")), d.get("start_time"), d.get("end_time"))
     if bad:

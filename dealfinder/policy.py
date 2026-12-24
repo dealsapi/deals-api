@@ -50,6 +50,18 @@ CLIENT_CODE_EFFECTIVE = "2027-01-22"
 # on dealsapi.dev by that date.
 FEEDBACK_EFFECTIVE = "2026-12-23"      # owner, 2026-12-21: optional and nothing about a person is kept, so no 30-day wait
 
+# (2026-12-23, growth.note_words) daily totals of what people look for. ASK_TOTALS_NOTICE is the day /privacy goes live
+# saying so, "YYYY-MM-DD", set in that deploy commit; empty = off, and the page says nothing of it. The count starts
+# PRIVACY_NOTICE_DAYS later, worked out here, so a late deploy cannot shorten the notice. If that deploy
+# slips, move it later in the deploy commit, never earlier.
+PRIVACY_NOTICE_DAYS = 30
+ASK_TOTALS_NOTICE = "2026-12-24"
+
+
+def ask_totals_start() -> str:
+    return (_date.fromisoformat(ASK_TOTALS_NOTICE) + _timedelta(days=PRIVACY_NOTICE_DAYS)).isoformat() if ASK_TOTALS_NOTICE else ""
+
+
 # where people write to us: the site, llms.txt and the tools all read it here
 CONTACT_EMAIL = "hello@dealsapi.dev"
 

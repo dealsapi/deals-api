@@ -89,7 +89,7 @@ def reason_of(s: dict, stored: int) -> str | None:
     'no_offer_stored'."""
     from .. import livefetch as lf
     code, err, bad = s.get("code"), str(s.get("error") or ""), s.get("unusable")
-    if s.get("model_error") and not stored:
+    if (s.get("model_error") or s.get("own_wait")) and not stored:      # (own_wait: we did not read all of it)
         return None
     if code in ("x", "f", "z") and lf.throttle_error(err):
         # (2026-12-06, docs/DECISIONS.md "A throttle is not a refusal") a 429 / 503 Retry-After (page or robots.txt)

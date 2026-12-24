@@ -68,7 +68,7 @@ def _limit() -> None:
     from . import serve
     if _bucket[0] is None:
         _bucket[0] = serve.TokenBucket(CLIENT_PER_MIN, burst=CLIENT_BURST)
-    ok, _wait = _bucket[0].take(serve.client_ip.get() or "-")
+    ok, _wait = _bucket[0].take(serve.net_key(serve.client_ip.get() or "-"))
     if not ok:
         raise Refused(f"too many reports in a short time; try later, or write to {EMAIL}")
 

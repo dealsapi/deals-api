@@ -146,7 +146,7 @@ def readable(v: dict) -> bool:
     """A venue onboarding would screen: not a national chain's branch, and an own website (not a social or
     directory page, an ordering marketplace's storefront or a link-in-bio page: onboard._site)."""
     from . import onboard
-    if onboard._national(v.get("brand_key")):
+    if onboard._national(v):
         return False
     return onboard._site(v.get("website"))[1] is not None
 

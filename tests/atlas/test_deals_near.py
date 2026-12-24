@@ -322,15 +322,89 @@ for n in range(12):
                           items=[{"name": "drafts", "price": 3 + n % 4}]), T.store.now_iso(), T.store.now_iso()))
 RING = (36.9000, -95.2000)
 RING_FAR = []
+PUBS = ("Anchor", "Bramble", "Copper", "Drover", "Ember", "Falcon", "Garnet", "Harrow", "Indigo", "Juniper", "Kestrel", "Larch")
 for n in range(12):
     far = n >= 6
-    vid = T.venue(RING, (6500 if far else 300) + 50 * n, 30 * n, f"Ring Pub {n}", amenity="pub", website=f"https://ring{n}.example")
+    vid = T.venue(RING, (6500 if far else 300) + 50 * n, 30 * n, f"{PUBS[n]} Pub", amenity="pub", website=f"https://ring{n}.example")
     did = T.deal(vid, f"${4 + n % 3} wells at pub {n}", start="15:00", end="19:00", items=[{"name": "wells", "price": 4 + n % 3}])
     T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
                   (did, T.store.now_iso(), T.store.now_iso()))
     if far:
         RING_FAR.append(did)
+LATE = (37.3000, -96.0000)          # three kitchens open late on Wednesdays; the other nine places are done for the day by 9pm
+for n in range(12):
+    vid = T.venue(LATE, 200 + 90 * n, 30 * n, f"{PUBS[n]} Grill", amenity="restaurant", website=f"https://late{n}.example")
+    T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
+                  (T.deal(vid, f"${5 + n} {PUBS[n].lower()} burger and fries", start="17:00", end="02:00" if n < 3 else "21:00",
+                          days=[2, 3] if n < 3 else [2, 3 + n % 2], items=[{"name": "burger and fries", "price": 5 + n}]),
+                   T.store.now_iso(), T.store.now_iso()))
+UNSURE = (37.3000, -94.0000)        # Wednesday rows late on a Wednesday: hours over, no hours listed, a start only; and a Friday row
+for n, (title, days, st, en) in enumerate((("$5 anchor burger", [2], "17:00", "21:00"), ("$6 bramble burger", [2], None, None),
+                                           ("$7 copper burger", [2], "18:00", None), ("$8 drover burger", [4], None, None))):
+    vid = T.venue(UNSURE, 200 + 90 * n, 30 * n, f"{PUBS[n]} Grill", amenity="restaurant", website=f"https://unsure{n}.example")
+    T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
+                  (T.deal(vid, title, dayparts=(), cats=("food",), start=st, end=en, days=days, deal_type="special",
+                          items=[{"name": "burger", "price": 5 + n}]), T.store.now_iso(), T.store.now_iso()))
 T.con.commit()
+
+
+def test_a_filled_row_is_called_over_only_when_it_is():
+    """(review of #521) a closing time we assumed never becomes "not on for the rest of today" """
+    from dealfinder.atlas import search as S
+    real = S.search
+    try:
+        S.search = lambda *a, **k: real(*a, **{**k, "_now": T.on_weekday(UNSURE, 2, 23, 50)})
+        o = V.deals_near_v2(near={"lat": UNSURE[0], "lon": UNSURE[1]}, radius_mi=1)
+        got = {d["title"].split()[1]: d.get("label") for d in o["deals"]}
+        over, unsure = "not on for the rest of today", "hours not fully listed"
+        assert got == {"anchor": over, "bramble": unsure, "copper": unsure, "drover": over}, (got, o["say"])
+        assert "not on for the rest of today, or their hours are not fully listed" in o["say"], o["say"]
+    finally:
+        S.search = real
+
+
+def test_asks_for_now_name_a_time():
+    from datetime import datetime
+    now = lambda q: intent.parse(q, datetime(2031, 1, 8, 23, 8))  # noqa: E731
+    for q in ("open now", "still open", "anything open", "what's open", "what is open", "this evening", "tacos rn", "currently on"):
+        assert now(q)["says_now"], q
+    assert not now("anything still open")["leftover"] and not now("tacos rn")["leftover"]     # not the bar "The Still"
+    for q in ("dinner", "open bar", "rn discount", "happy hour", "the still"):
+        assert not now(q)["says_now"], q
+
+
+def test_a_late_evening_is_filled_with_other_days():
+    """(2026-12-23, owner) ten rows at every hour. What is on leads; when the ask names no day or hour, the empty slots hold
+    other days' deals, labelled, and `say` never leads with one. An ask for now lists none of them, looks farther, and says so."""
+    from datetime import datetime, timedelta
+    from dealfinder.atlas import search as S
+    real, t0 = S.search, datetime.fromisoformat(T.on_weekday(LATE, 2, 18))      # Wednesday 6pm, by the place's clock
+    pt, dense = {"lat": LATE[0], "lon": LATE[1]}, (S._rank.FIND_DENSE_VENUES, S._rank.FIND_NEAR_M)
+    try:
+        for h in range(9):
+            now = (t0 + timedelta(hours=h)).isoformat()
+            S.search = lambda *a, **k: real(*a, **{**k, "_now": now})
+            for q in (None, "dinner") if h < 6 else (None,):
+                o = V.deals_near_v2(near=pt, q=q)
+                off = [d.get("label") == "not on for the rest of today" for d in o["deals"]]
+                assert len(off) == 10 and o["trace"]["radius"]["used_mi"] == 3 and off == sorted(off), (now, q, off, o["trace"])
+                assert sum(off) == (0 if h < 3 else 7 if h < 6 else 3) and o["deals"][0]["venue"]["name"][0] in ("ABC" if h > 2 else "ABCDEFGHIJKL"), (now, q, off)
+                assert (f"The last {sum(off)} listed are not on for the rest of today" in o["say"]) == any(off), o["say"]
+                assert not any(off) or all(d["when"]["text"] for d in o["deals"]) and (" (on now" if h < 8 else "Later: ") in o["say"][:120], o["say"]
+            few = V.deals_near_v2(near=pt, q="open now")
+            assert len(few["deals"]) == (10 if h < 3 else 3 if h < 6 else 7) and not any(d.get("label") == "not on for the rest of today" for d in few["deals"]), (now, few["deals"])
+            assert h < 3 or (f"Only {len(few['deals'])} options within 25 miles" in few["say"] and few["trace"]["radius"]["used_mi"] == 25), few["say"]
+        o = V.deals_near_v2(near=pt, limit=5)                 # a caller's own short page is full at its own length
+        assert len(o["deals"]) == 5 and o["trace"]["radius"]["used_mi"] == 3, o["trace"]
+        # an item in a dense area: its other days past the near circle fill the page too, once no wider circle is left
+        S._rank.FIND_DENSE_VENUES, S._rank.FIND_NEAR_M = 1, 400.0
+        now = (t0 + timedelta(hours=4)).isoformat()
+        o = V.deals_near_v2(near=pt, q="burger")
+        assert len(o["deals"]) == 10 and o["trace"]["radius"]["used_mi"] == 25, (o["trace"], o["say"])
+        far = [d["venue"]["distance_m"] for d in o["deals"] if d.get("label") == "not on for the rest of today"]
+        assert len(far) >= 5 and far == sorted(far), far
+    finally:
+        S.search, (S._rank.FIND_DENSE_VENUES, S._rank.FIND_NEAR_M) = real, dense
 
 
 def test_radius_rule_default_three_miles_and_backoff():

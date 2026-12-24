@@ -572,7 +572,8 @@ def test_get_object_never_serves_what_the_search_would_not():
                         ("held", "$4 tacos on Fridays"), ("live", "$5 tacos on Saturdays")):
         made[name] = store.upsert_deal(con, {"scope": "venue", "venue_id": "node/2", "trust": "confirmed", "price": 2.0,
                                              "title": title, "deal_type": "price_point", "days": [2]},
-                                       {"basis": ["below_regular"]}, ev)
+                                       {"basis": ["below_regular"]},
+                                       ev if name != "live" else [{**ev[0], "quote": title}])
     con.execute("UPDATE deals SET status = 'expired' WHERE deal_id = ?", (made["expired"],))
     con.execute("UPDATE deals SET status = 'rejected' WHERE deal_id = ?", (made["rejected"],))
     con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at) VALUES (?, 'unserved', ?)", (made["held"], T1))

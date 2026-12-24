@@ -94,7 +94,7 @@ IDS["named"] = venue(2600, "Zebra Lounge", "https://zebralounge.example")
 watch("https://zebralounge.example/", "screened_none", IDS["named"], "no_offers", days=10)
 con.commit()
 
-onboard._NATIONAL["mcd"] = True                   # a national chain (discover.is_national), as on the live store
+onboard._NATIONAL[("mcd", "https://mcdonalds.example", "read")] = True   # a national chain (discover.is_national), as on the live store
 STARTED = []
 AR._start = lambda: STARTED.append(1)            # no worker thread unless a test starts one
 

@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import store
+from .pdf_sandbox import pdf_text, pdf_tool
 
 BUDGET_S = 8.0   # per deal, URLs in parallel
 REQ_TIMEOUT_S = 6.0
@@ -429,6 +430,13 @@ def brand_aliases() -> dict[str, str]:
     return out
 
 
+def listed_chain(brand_key: str | None) -> bool:
+    """A chain of the registry under any of its map names (brand_aliases: "DQ Grill & Chill"), or one that asked us to stop."""
+    from . import brand_policy
+    return bool(brand_key) and (brand_info(brand_key)["known"] or alias_key(brand_key) in brand_aliases() or
+                                _squash(brand_key) in brand_policy.stopped())
+
+
 def brand_names(brand_key: str | None) -> list[str]:
     """Every name the registry knows a chain by: its name and aliases (for rank.brand_name_agrees)."""
     pg = (_brand_sources().get("pages") or {}).get(_squash(brand_key)) or {}
@@ -681,27 +689,8 @@ def pdf_cap(*urls: str | None) -> int:
     if MENU_PDF_URLS and any(u and (u in MENU_PDF_URLS or u.split("#")[0] in MENU_PDF_URLS) for u in urls):
         return max(PDF_MAX_BYTES, MENU_PDF_MAX_BYTES)
     return PDF_MAX_BYTES
+PDF_WAITS = "PDF not read: our own reader did not run"
 PDF_MIN_CHARS = 200         # less text than this: an image-only scan
-
-
-def pdf_tool() -> str | None:
-    """Path of poppler's `pdftotext`, or None when it is not installed (then PDFs stay unread, as before)."""
-    import shutil
-    return shutil.which("pdftotext")
-
-
-def pdf_text(data: bytes) -> str:
-    """Text of a PDF's first pages via `pdftotext` (no Python PDF library is a dependency); '' when the tool is
-    missing, fails, or the PDF holds only images. Never raises."""
-    tool = pdf_tool()
-    if not tool or not data.startswith(b"%PDF"):
-        return ""
-    import subprocess
-    try:
-        p = subprocess.run([tool, "-l", "6", "-layout", "-enc", "UTF-8", "-", "-"], input=data, capture_output=True, timeout=8)
-        return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else ""
-    except Exception:  # noqa: BLE001
-        return ""
 
 
 # (local precision, 2026-11-20) a page over the byte cap is mostly inline style and script before its words: Yuca Bar's
@@ -783,6 +772,7 @@ class _P:  # the little a check needs from a fetched page
         self.cut = False        # the body was cut off by the caller's deadline (not the byte cap)
         # (2026-12-06, docs/DECISIONS.md "Rescreen outage guard per network") no request went out: our own queue for
         # the page's shared network (net_slot) or its pace turn came after the deadline. Not the site's answer
+        # (2026-12-23) or it is a PDF and our reader did not run (PDF_WAITS)
         self.own_wait = False
         # (2026-12-06, docs/DECISIONS.md "A throttle is not a refusal") the answer was a throttle (429, or 503 with
         # Retry-After), or a rest one set: "not now", never the site refusing us. Callers retry the site later
@@ -941,23 +931,33 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                 if "pdf" in ctype or "image/" in ctype:
                     cap = pdf_cap(url, cur)
                     big = int(re.sub(r"\D", "", r.headers.get("content-length") or "") or 0) >= cap
-                    if "pdf" in ctype and r.status_code == 200 and pdf_tool() and not big:   # (never downloaded)
+                    if "pdf" in ctype and r.status_code == 200 and not big:   # (never downloaded)
                         # a text PDF menu: read its text (pdftotext); an image-only scan gives none and stays 'pdf'
-                        buf = bytearray()
-                        async for chunk in r.aiter_bytes():
-                            buf += chunk
-                            if len(buf) >= cap or time.monotonic() > deadline:
-                                break
                         import asyncio
-                        text = await asyncio.to_thread(pdf_text, bytes(buf)) if len(buf) < cap else ""
+                        buf, text, cut = bytearray(), None, False
+                        if await asyncio.to_thread(pdf_tool):
+                            async for chunk in r.aiter_bytes():
+                                buf += chunk
+                                cut = len(buf) < cap and time.monotonic() > deadline
+                                if cut or len(buf) >= cap:
+                                    break
+                            text = await asyncio.to_thread(pdf_text, bytes(buf)) if len(buf) < cap else ""
+                        if text is None:        # (our tool did not run: not the site's answer, asked again later)
+                            out = _P(url, error=PDF_WAITS)
+                            out.own_wait = True
+                            return noted(out, "pdf_tool")
                         if len(re.sub(r"\s+", "", text)) >= PDF_MIN_CHARS:
                             html_ = "<html><body><pre>" + _html.escape(text) + "</pre></body></html>"
                             p = lf.Page(url, 200, cur, html_, time.time(), 0.0, content_type="text/html; from=pdf")
                             if cache:
                                 lf.CACHE.put(p)
                             out = _P(url, 200, html_, p.content_type, None)
-                            out.final_url = cur
+                            out.final_url, out.cut = cur, cut
                             return noted(out, "pdf", r)
+                        if cut:                 # (our own deadline, mid-download: a failed read, not a PDF without text)
+                            out = _P(url, error="ReadTimeout (PDF cut off at our deadline)")
+                            out.cut = True
+                            return noted(out, "pdf_cut")
                     return noted(_P(url, r.status_code, "", ctype, error="pdf" if "pdf" in ctype else "image"),
                                  "pdf" if "pdf" in ctype else "image", r)
                 buf, got, dropped_at, cut = bytearray(), 0, -max_bytes, False

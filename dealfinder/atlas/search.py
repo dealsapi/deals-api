@@ -42,9 +42,10 @@ import sys
 import threading
 import time
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from itertools import groupby
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -1328,7 +1329,37 @@ def _after_place_prep(qtoks: list[str], part: list[str]) -> bool:
 _DISH_PLACE = re.compile(r"\b([a-z]{3,})\s+(?:shop|shack|joint|spot|house|kitchen|grill|bar|stand|truck|hut|express)\b")
 
 
-def venue_focus(q: str | None, venues: list[dict], deals: list[dict], brand_names: dict | None = None) -> dict | None:
+_DISH_RUNS: dict = {"rows": None, "runs": frozenset()}
+
+
+def dish_runs(con) -> frozenset:
+    """What the menus call their dishes, as word runs printed at three venues or more: whole names ("burrata") and runs of
+    two to four words of one that name a dish ("chicken parm" of "chicken parm hero", no "la casa" of "la casa burger").
+    From the stored menu prices, built once per read."""
+    rows = _menu_items._load(con)
+    if _DISH_RUNS["rows"] is not rows:
+        at, whole = defaultdict(set), set()
+        for vid, mine in rows.items():
+            for r in mine:
+                t = tuple(_name_tokens(json.loads(r["items"])[0]["name"]))
+                whole.add(t)
+                for run in {t} | {t[i:i + n] for n in (2, 3, 4) for i in range(len(t) - n + 1)}:
+                    at[run].add(vid)
+        _DISH_RUNS.update(rows=rows, runs=frozenset(run for run, v in at.items() if len(v) >= 3 and (
+            run in whole or ontology.dishes_in(" ".join(run), guard=False))))
+    return _DISH_RUNS["runs"]
+
+
+def _names_dish(qtoks: list[str], part: list[str], kind: int, dishes: frozenset) -> bool:
+    """The matched words are a dish's, not a venue's: "parm" of "chicken parm" (the bar Parm), "fried" of "fried
+    calamari" (Fried Dumpling). A name asked whole ("Parm", "Parm happy hour") stays a venue."""
+    i, k = _find(qtoks, part), len(part)
+    return i >= 0 and any(tuple(qtoks[a:b]) in dishes for a in range(max(0, i - 3), i + 1)
+                          for b in range(i + k, min(len(qtoks), i + k + 3) + 1) if kind or b - a > k)
+
+
+def venue_focus(q: str | None, venues: list[dict], deals: list[dict], brand_names: dict | None = None,
+                dishes: frozenset = frozenset()) -> dict | None:
     """Does the ask name a nearby venue or brand ("City Tacos", "Coin-Op happy hour", "McDonald's", "OTB", "Riki",
     "Fish Shop")? Venue names are tried before anything else is read from the words (see _name_match for what
     counts). Returns {"name", "venues": set of venue ids (map entries that are the same business included),
@@ -1365,6 +1396,8 @@ def venue_focus(q: str | None, venues: list[dict], deals: list[dict], brand_name
         if not m:
             continue
         kind, k, part = m
+        if _names_dish(qtoks, part, kind, dishes):
+            continue
         if _after_place_prep(qtoks, part) and (kind != 0 or qtoks[_find(qtoks, part) - 1] == "in"):
             continue
         cand = (0 if kind == 0 else 1, 0 if with_deals.get(v["venue_id"]) else 1, -k, v.get("distance_m") or 0)
@@ -1373,7 +1406,7 @@ def venue_focus(q: str | None, venues: list[dict], deals: list[dict], brand_name
     for bk, name in (brand_names or {}).items():
         ntoks = _name_tokens(name)
         m = _name_match(qtoks, ntoks, name_words) if ntoks and name_words and (qset & set(ntoks)) else None
-        if m and m[0] == 0 and (best is None or (0, 0, -m[1]) < best[0][:3]):
+        if m and m[0] == 0 and not _names_dish(qtoks, m[2], 0, dishes) and (best is None or (0, 0, -m[1]) < best[0][:3]):
             v = next((x for x in venues if x.get("brand_key") == bk), None)
             if v is not None:
                 best = ((0, 0, -m[1], v.get("distance_m") or 0), v, m[2])
@@ -4806,7 +4839,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     unknown = None
     words = None
     if q_text and q_text.strip():
-        focus = venue_focus(q_text, venues_all, deals_all, names)
+        focus = venue_focus(q_text, venues_all, deals_all, names, dish_runs(con) if _menu_items.on() else frozenset())
         if focus and set(_name_tokens(focus["phrase"])) <= _OUTING_WORDS | _NOT_CHAIN and \
                 re.search(rf"\b{re.escape(focus['phrase'])} (?:chains?|restaurants)\b", q_text):
             focus = None                             # "independent restaurants" is a kind of place, not The Independent
@@ -5440,7 +5473,27 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     ranked, chains_r, also, again_r, alts, menu_r = drop_folded([ranked, chains_r, also, again_r, alts, menu_r])
     _dup = {(d.get("venue") or {}).get("venue_id") for d in ranked + chains_r + also + alts}
     filler = [d for d in filler if (d.get("venue") or {}).get("venue_id") not in _dup]
-    rows = ranked + chains_r + also + again_r + ([farther_raw] if farther_raw else []) + alts + filler
+    # (2026-12-23, owner: ten rows) an ask that names no day or hour, still short: other days' deals take the empty slots,
+    # last, in their order (the soonest first where they tie), each labelled, its `when` saying its day; `say` never leads
+    # with one as if it were on
+    days_r: list[dict] = []
+    if aside and not ring and not exhausted and not unknown and not _rank.names_a_day(ctx):
+        keys = lambda d: {d["deal_id"], (d.get("venue") or {}).get("venue_id"), d.get("brand_key")} - {None}  # noqa: E731
+        listed = set().union(*map(keys, ranked + chains_r + filler))
+        waits = lambda d: (d["when"].get("minutes") is None, d["when"].get("minutes") or 0)  # noqa: E731
+        # (NEEDED: a wider circle is still to come; an item's other days past the near circle wait for the last one)
+        pool = (res.get("days") or []) + ((res.get("far_days") or []) if not NEEDED.get() else [])
+        for _score, tied in groupby(pool, key=lambda d: d["score"]):
+            for d in sorted(tied, key=waits):
+                if not keys(d) & listed and not d.get("hh_alt") and not d.get("dtype_note"):
+                    days_r.append(d)
+                    listed |= keys(d)
+        days_r = [{**d, "label": _rank.off_label(d, ctx["now"])} for d in
+                  days_r[:max(0, min(limit, _rank.CHAIN_FILL_TO) - len(ranked) - len(chains_r) - len(filler))]]
+        alts = [a for a in alts if not any(keys(a) & keys(d) for d in days_r)]
+        near = {d["deal_id"] for d in res.get("days") or []}      # (far_days were never in the count)
+        remaining = max(0, remaining - sum(d["deal_id"] in near for d in days_r))
+    rows = ranked + chains_r + also + again_r + ([farther_raw] if farther_raw else []) + alts + filler + days_r
     bks =sorted({d.get("brand_key") or (d.get("venue") or {}).get("brand_key") for d in rows} - {None})
     brand_names = {r["brand_key"]: r["name"] for r in con.execute(
         f"SELECT brand_key, name FROM brands WHERE brand_key IN ({','.join('?' * len(bks))})", bks)} if bks else {}
@@ -5535,7 +5588,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
             shaped_near.append(s_)
     # what this client is recorded as shown: the answer's rows, never `alternatives` (2026-11-19, seed 6): a row offered
     # as "not donut: a lunch deal later" was then left off the lunch ask it answers, as a price already shown
-    ids = [d["deal_id"] for d in ranked + chains_r + also + again_r + filler]
+    ids = [d["deal_id"] for d in ranked + chains_r + also + again_r + filler + days_r]
 
     if not label:
         # (no reverse geocode: the cached name only, as every store-only server did; 2026-11-24)
@@ -5623,8 +5676,6 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
             pieces.pop()
         if pieces:
             say = say.rstrip() + lead + "; ".join(pieces) + "."
-    if shaped_menu:
-        say = menu_say(say, shaped_menu, raws, intent, tz_name)
     holiday = ontology.holiday_on(at.date()) if country in (None, "US") else None
     hol = next((n for d in _within(deals_all, radius) for n in [_rank.holiday_doubt(d, at.date())] if n), None) \
         if holiday else None
@@ -5641,6 +5692,15 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         fill_say = f"{'The last' if shaped else 'All' if many else 'The only'} {len(filler) if many else 'one'} listed " + \
             ("are chain deals, not happy hours." if many else "is a chain deal, not a happy hour.")
         fill_first, shaped = not shaped, shaped + [sh(d) for d in filler]
+    if days_r:
+        n = len(days_r)
+        unsure = ", or their hours are not fully listed" if any(d["label"] == _plain.OPEN_ENDED for d in days_r) else ""
+        days_say = f"{'The last' if shaped else 'All' if n > 1 else 'The only'} {n if n > 1 else 'one'} listed " + \
+            f"{'are' if n > 1 else 'is'} not on for the rest of today{unsure}; each row gives its day, when the page lists one."
+        if filler:
+            days_say = f"The last {len(filler) + n} listed are {len(filler)} chain deal{'s' if len(filler) > 1 else ''} on now, " \
+                f"not happy hours, then {n} not on for the rest of today{unsure}."
+        fill_say, fill_first, shaped = days_say, bool(filler) and fill_first, shaped + [sh(d) for d in days_r]
     drinks_ask = "drinks" in (intent.get("categories") or []) or \
         "alcohol" in ontology.closure_up(set(intent.get("items") or ()))
     law = ontology.drink_law(lat, lon, intent.get("deal_types")) if drinks_ask and country in (None, "US") else None
@@ -5657,9 +5717,11 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         lead = _cut(say, SAY_MAX - len(bit) - 2).rstrip(" ,;:")
         lead += "" if not lead or lead.endswith((".", "!", "?")) else "."   # a cut lead still ends its sentence
         say = f"{bit} {lead}".strip() if not shaped else f"{lead} {bit}".strip()
-    if filler:
+    if filler or days_r:
         rest = say if len(say) + len(fill_say) < SAY_MAX else _cut(say, SAY_MAX - len(fill_say) - 2).rstrip(" ,;:.") + "."
         say = f"{fill_say} {rest}" if fill_first else f"{rest} {fill_say}"
+    if shaped_menu:                                  # last: a holiday's notice makes its room by cutting the end
+        say = menu_say(say, shaped_menu, raws, intent, tz_name)
     out = {"say": say,
            # local_time: the moment this answer is for. asked_at: the clock at the place when the request arrived
            # (present only when the two differ, i.e. `when` or a time in the words moved the ask off "now").
@@ -5915,6 +5977,9 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
             if not (intent.get("audiences") or intent.get("member_of")):
                 _record_seen(client, ids)    # (military-only deal ids beside a client's hash would say who asked)
             _log(lat, lon, intent, len(shaped), coverage["status"], t0)
+            if not paging and not outside:      # a next page, or the inner query of a tool call, is the same search
+                from .. import growth
+                growth.note_words(intent, len(shaped) + len(shaped_chains))
             # (2026-12-15, atlas/market.py) the public server's coarse demand event, kept outside the snapshot the
             # log above lives in; off unless ATLAS_MARKET_BANK is set and the privacy policy is in effect
             _market.record(lat, lon, intent, len(shaped), coverage["status"])

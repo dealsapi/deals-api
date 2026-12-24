@@ -436,6 +436,55 @@ def test_conditions_title_only_terms_of_the_evening_gate():
     assert ("day_part", "last_hour", None, "title") in _cond("Last hour: $7 2 slices & soda, daily")
 
 
+def test_add_on():
+    """(2026-12-23, "$1 lunch combo: any burger or sandwich with a side and fountain drink") The price of what is added is
+    never the price of the whole; a price for the whole, a list and a row already said right stay as they are."""
+    q = "order any melt or bowl and add a side and fountain drink for just $2. only dine-in mon to fri"
+    say = "add a side and fountain drink to any melt or bowl for $2"
+    r = R("$2 lunch combo: any melt or bowl with a side and fountain drink, dine-in Mon-Fri until 3pm",
+          [I("any melt or bowl + side + fountain drink", 2.0)], 2.0,
+          "For $2 you can order any melt or bowl with a side and fountain drink, dine-in only, until 3pm.")
+    g, _why = P.add_on_of(r, [q])
+    assert g == {"title": f"Lunch combo: {say}, dine-in Mon-Fri until 3pm", "summary": f"A{say[1:]}, dine-in only, until 3pm.",
+                 "items": [I("side and fountain drink added to any melt or bowl", 2.0)]}, g
+    assert P.add_on_of({**r, **g}, [q]) is None                              # said right: nothing more to do
+
+    def title(t, quote):
+        return (P.add_on_of(R(t), [quote]) or [{}])[0].get("title")
+    # the label and the limits stay, the page's words name both parts, the title's capitals stay
+    assert title("Lunch combo Mon-Fri: any melt or bowl plus a side and fountain drink for $2, dine-in", q) == \
+        f"Lunch combo Mon-Fri: {say}, dine-in"
+    assert title("Weekday lunch, any melt or bowl with a side and fountain drink for $2", q) == f"Weekday lunch: {say}"
+    assert title("$2 for any melt or bowl with a side and fountain drink", q) == f"A{say[1:]}"
+    assert title("Melt with Old Bay chips and a drink for $5.50", "add old bay chips and a drink to a melt for only $5.50") == \
+        "Add Old Bay chips and a drink to a melt for $5.50"
+    assert title("Any bagel with a hash brown and coffee for $5.50", "add a hash brown and a coffee to any bagel order $5.50") == \
+        "Add a hash brown and a coffee to any bagel for $5.50"
+    g = P.add_on_of(R("Make any melt a combo with chips for $2", [I("melt combo with chips", 2.0)]),
+                    ["make any melt a combo with chips for $2"])[0]
+    assert g == {"items": [I("chips added to any melt", 2.0)]}, g
+    for t, quote in (
+            ("$2 side and fountain drink with any melt or bowl", q),
+            ("Order any melt or bowl, add a side and fountain drink for $2", q),
+            ("Any melt or bowl with a side and fountain drink $12", q),                      # another price
+            ("Any melt or bowl with a side and fountain drink $2, wings $6", q),             # two prices: not one sentence
+            ("Any melt or bowl on Sundays with a side and fountain drink for $2", q),        # a limit in the middle
+            ("Any melt or bowl 11am-3pm with a side and fountain drink for $2", q),
+            ("Bagel with a coffee for $6", "start with a bagel and add a coffee. all for only $6"),
+            ("Bagel with a coffee for $6", "order a bagel and add a coffee, all for only $6"),
+            ("Melt with a draft beer for $15", "order any melt and add a draft beer for $15 total"),
+            ("Salad with a drink for $9", "salad meal add a drink to any salad $9"),         # the sentence prices the meal
+            ("Tacos and $5 drafts", "$3 tacos + $5 drafts")):
+        assert title(t, quote) is None, (t, title(t, quote))
+    con = fresh_db()                                                         # the write point, and a second read of it
+    for _ in range(2):
+        did, _row = _write(con, r["title"], [dict(i) for i in r["items"]], q, q, price=2.0)
+        got = con.execute("SELECT title, price, status FROM deals WHERE deal_id=?", (did,)).fetchone()
+        assert tuple(got) == \
+            (f"Lunch combo: {say}, dine-in Mon-Fri until 3pm", 2.0, "active"), tuple(got)
+    assert con.execute("SELECT COUNT(*) FROM deals").fetchone()[0] == 1
+
+
 if __name__ == "__main__":
     fns = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
     ok = 0

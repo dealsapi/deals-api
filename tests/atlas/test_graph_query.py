@@ -27,6 +27,8 @@ from dealfinder.atlas.graph import build as B, firewall as F, grammar as Q, quer
 T1 = "2026-12-01T00:00:00+00:00"
 HERE = (40.7500, -73.9800)
 OK = "SELECT n.offer_id FROM near_offer n"
+HOG = ("SELECT a.offer_id FROM near_offer a, dish b, dish c, dish d, dish e "
+       "GROUP BY a.offer_id, concat(b.dish_id, c.dish_id, d.dish_id, e.dish_id)")
 
 
 def plant():
@@ -278,6 +280,31 @@ def test_red_team_2026_12_09():
     # 3. a cross join's hash table or sort reached 3-4 GB inside 3 s: the buffer pool is capped, the error says so
     from dealfinder.atlas.graph import conn as C
     assert C.QUERY_CONFIG["memory_limit"] and C.QUERY_CONFIG["temp_directory"] == ""
+
+
+def test_a_runaway_query_is_stopped_in_the_public_servers_sandbox():
+    """By our own watch (worker.Limit): DuckDB's 1 GB cap answers in the same words, later."""
+    if sys.platform != "darwin":
+        return
+    code = f"""
+from dealfinder.atlas.graph import firewall as F, query as GQ, worker as W
+print(GQ.select_ids({OK!r}, *{HERE}, radius_m=2000)["ids_returned"] > 0, flush=True)
+try:
+    GQ.select_ids({HOG!r}, *{HERE}, radius_m=2000)
+except F.Refused as e:
+    print(type(e.__context__).__name__, e)
+print(GQ.select_ids({OK!r}, *{HERE}, radius_m=2000)["ids_returned"] > 0)
+W.pool().close()
+"""
+    data = Path(os.path.realpath(TMP))
+    params = {"REPO": ROOT, "VENV": Path(sys.executable).parent.parent, "DATA": data, "TMP": data, "HOME_DIR": "/var/empty",
+              "PY_PREFIX": os.path.realpath(sys.base_prefix)}
+    r = subprocess.run(["/usr/bin/sandbox-exec", "-f", str(ROOT / "ops/atlas-public.sb"), *(x for k, v in params.items() for x in ("-D", f"{k}={v}")),
+                        sys.executable, "-c", code], capture_output=True, text=True, cwd=ROOT,
+                       env={**os.environ, "DEALFINDER_ATLAS_DB": str(data / "atlas.db"), "DEALFINDER_GRAPH_DIR": str(data / "graph"),
+                            "TMPDIR": str(data), "PYTHONDONTWRITEBYTECODE": "1", "ATLAS_GRAPH_QUERY_MEM_MB": "300"})
+    got = r.stdout.splitlines()
+    assert got[::2] == ["True", "True"] and got[1].startswith("Limit ") and "too much memory" in got[1], (r.stdout, r.stderr[-1500:])
 
 
 def test_red_team_2026_12_09_second_pass():

@@ -37,6 +37,9 @@ point (writer.write_local, every venue row but the rolling parser's) and as the 
                same way, and the row's headline price when it was that item's
   amount_off   (2026-12-22, "$2 off house margarita" stored as a $2 house margarita) an item priced $A where the row's own words
                give $A only as an amount off, beside that item's name: "name ($A off)", price null
+  add_on       (2026-12-23, "$1 lunch combo: any burger or sandwich with a side and fountain drink") the quote gives $A as
+               the price of what is added ("order any burger or sandwich and add a side and fountain drink for just
+               $1") and the title, summary or item at $A sells both for it: they say "add <that> to <this> for $A"
   meal_hours   a row with no end hour that names one meal period (lunch, brunch) in its own words, or whose cited
                page's URL names one ("/lunch-menu/"): the window the page states for that meal, when every place
                on its pages that ties a clock window to that meal word gives the same one ("lunch menu saturdays &
@@ -58,10 +61,11 @@ from datetime import datetime, timezone
 
 SOURCE = "price-terms"
 STATUS = "repaired"
-KINDS = ("range", "from", "fill_price", "free", "quote_items", "price_side", "amount_off", "item_price", "meal_hours")
+KINDS = ("range", "from", "fill_price", "free", "quote_items", "price_side", "amount_off", "add_on", "item_price",
+         "meal_hours")
 # (read A, judging/price-terms-2026-12-06) item_price wrote a wrong price or item on 3 of 16 rows read and meal_hours
 # wrong hours on 1 of 4; both are left out of the default (the job runs them only with --kind) and of the write point
-DEFAULT_KINDS = ("range", "from", "fill_price", "free", "quote_items", "price_side", "amount_off")
+DEFAULT_KINDS = ("range", "from", "fill_price", "free", "quote_items", "price_side", "amount_off", "add_on")
 PRICE_KINDS = DEFAULT_KINDS  # what a rolling parser row gets (its schedule is the page's structure), and the write point:
                           # (review) hours added at a re-read are "not stated for this offer" to writer.rewrite_check,
                           # which holds the row; meal_hours is the job's, and keep_hours carries them over a re-read
@@ -424,6 +428,64 @@ def price_side_of(row: dict, quotes: list[str]) -> tuple[dict, str] | None:
     return None
 
 
+# The sentence that prices what is added, its base named. Never "start with a bagel and add a coffee, all for only $6"
+_FOR = rf",?\s+for\s+(?:(?:just|only)\s+)?(?:[-–]\s?)?[$]\s?{_A}(?!\s?(?:total|off|for both|all in)\b)"
+_PART = r"[^$.;:|()!?]"
+_BASE, _ADD = rf"(?P<base>(?:any|an?|your)\s{_PART}{{2,60}}?)", rf"(?P<add>(?:(?!\ball\b){_PART}){{3,80}}?)"
+_ADD_ON = [re.compile(rx, re.I) for rx in (
+    rf"\b(?:order|buy|purchase|get)\s+{_BASE},?\s+(?:and\s+)?add\s+{_ADD}{_FOR}",
+    rf"\badd\s+{_ADD}\s+to\s+{_BASE}(?:\s+order)?{_FOR.replace('for', '(?:for|order)', 1)}",
+    rf"\bmake\s+{_BASE}\s+a\s+(?:combo|meal),?\s+(?:with|including)\s+{_ADD}{_FOR}")]
+_ADDED = re.compile(r"\badd|\bextra\b|\bmore\b|\bupgrade|\bmake\b", re.I)
+_LINK = {"any", "and", "with", "plus", "for", "the", "your", "just", "only", "combo", "meal"}
+
+
+def add_on_of(row: dict, quotes: list[str]) -> tuple[dict, str] | None:
+    """{"title" / "summary" / "items"} of a row that sells the whole at the price its quote asks for the added part. Pure."""
+    def words(t):
+        return [w for w in re.findall(r"[^\W\d_]{3,}|\d+", t.lower()) if w not in _LINK]
+
+    for m in (m for q in quotes for rx in _ADD_ON for m in rx.finditer(q)):
+        price, base, add = float(m[3]), m["base"].strip(), m["add"].strip()
+        cost = f"{price:.2f}".replace(".00", "")
+        amt = rf"[$]\s?(?:{price:.2f}|{re.escape(f'{price:g}')})(?![\d.]*\d)"
+
+        def whole(text: str) -> tuple[int, int] | None:
+            """Where `text` names the base and then what is added, with nothing that says it is added."""
+            at = [[k for w in words(x) for k in [re.search(rf"\b{w}\w*", text, re.I)] if k] for x in (base, add)]
+            if not all(at) or _ADDED.search(text):
+                return None
+            a, b = min(k.start() for k in at[0]), max(k.end() for k in at[1])
+            known = words(f"{base} {add}")
+            return (a, b) if a < min(k.start() for k in at[1]) and \
+                all(any(w.startswith(x) or x.startswith(w) for x in known) for w in words(text[a:b])) else None
+
+        def reword(text: str) -> str | None:
+            """The same text saying what the price buys: the words before the base and after the added part stay."""
+            label = text.find(":") + 1
+            at = whole(text[label:])
+            if not at or not re.search(amt, text) or any(not _same(p, price) for p, _how in _money(text)):
+                return None
+            a, b = at[0] + label, at[1] + label
+            head = re.sub(rf"(?:\bfor\s+)?{amt}\s?", "", text[:a], flags=re.I)
+            head = re.sub(r"\s*\b(?:(?:you can\s+)?(?:order|buy|get)\s+|for\s+)?(?:any|an?|your)?\s*$", "", head, flags=re.I).strip(" ,;:")
+            tail = re.sub(rf"^\s*(?:for\s+)?(?:(?:just|only)\s+)?{amt}", "", text[b:], flags=re.I)
+            caps = {w.lower(): w for w in re.findall(r"(?<=[a-z,&] )[A-Z]\w+", text[a:b])}
+            say = re.sub(r"\w+", lambda k: caps.get(k[0], k[0]), f"add {add} to {base} for ${cost}")
+            return f"{head[0].upper()}{head[1:]}: {say}{tail}" if head else f"A{say[1:]}{tail}"
+
+        out = {k: t for k in ("title", "summary") for t in [reword(str(row.get(k) or ""))] if t}
+        items = _items(row)
+        for i in items:
+            name = str(i.get("name") or "")
+            if _same(_num(i.get("price")), price) and whole(name[name.find(":") + 1:]):
+                i["name"] = re.sub(r"^an? ", "", f"{add} added to {base}", flags=re.I)
+                out["items"] = items
+        if out:
+            return out, f"${cost} is the price of what is added: {m[0][:160]}"
+    return None
+
+
 def amount_off_of(row: dict, quotes: list[str], pages: list[str] = ()) -> tuple[dict, str] | None:
     """{"items", "price"}: an amount off stored as an item's price is taken out of it, unless a page prices the item at it."""
     items, texts, changed = _items(row), [_fold(t) for _s, t in _own(row, quotes)], []
@@ -613,7 +675,8 @@ def changes_of(row: dict, quotes: list[str], pages: list[str], urls: list[str], 
     qs = [q for q in quotes or [] if q]
     steps = (("quote_items", lambda: quote_items_of(r, qs)), ("fill_price", lambda: fill_price_of(r, qs)),
              ("free", lambda: free_of(r, qs)), ("price_side", lambda: price_side_of(r, qs)),
-             ("amount_off", lambda: amount_off_of(r, qs, pages)), ("item_price", lambda: item_price_of(r, qs, pages)),
+             ("amount_off", lambda: amount_off_of(r, qs, pages)), ("add_on", lambda: add_on_of(r, qs)),
+             ("item_price", lambda: item_price_of(r, qs, pages)),
              ("range", lambda: range_of(r, qs)), ("from", lambda: from_of(r, qs)),
              ("meal_hours", lambda: meal_hours_of(r, qs, pages, urls)))
     for kind, fn in steps:

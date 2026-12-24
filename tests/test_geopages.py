@@ -547,12 +547,12 @@ def test_real_seed_places_known_points():
 def test_deploy_script_is_guarded():
     with open(os.path.join(REPO, "ops", "site-deploy.sh")) as f:
         sh = f.read()
-    assert "cloudflare-site-token" in sh and "wrangler@4 deploy" in sh
+    assert "cloudflare-site-token" in sh and "wrangler.sh\" deploy" in sh
     assert "geopages build" in sh and "set -eu" in sh
-    assert sh.index("geopages build") < sh.index("wrangler@4 deploy")   # a failed build never deploys
+    assert sh.index("geopages build") < sh.index("wrangler.sh\" deploy")   # a failed build never deploys
     assert "SITE_DEPLOY_DRY_RUN" in sh
     for must in ("nyc/deals.json", "assets/map.js", "-size +24M"):      # the map's data and code, the per-file cap
-        assert must in sh and sh.index(must) < sh.index("wrangler@4 deploy"), must
+        assert must in sh and sh.index(must) < sh.index("wrangler.sh\" deploy"), must
 
 
 if __name__ == "__main__":

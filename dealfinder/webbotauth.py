@@ -531,12 +531,13 @@ def build_site(out_dir: str | None = None, agent: str | None = None, key=None, c
         f.write(DIRECTORY_PATH + "\n" + "".join(f"  {k}: {v}\n" for k, v in hdrs.items()) + static_headers())
     with open(out_dir.rstrip("/") + ".directory-headers.txt", "w") as f:   # beside the folder: not deployed
         f.write("".join(f"{k}: {v}\n" for k, v in hdrs.items()))
+    from . import legaltext
     from dealfinder.livefetch import UA as ua       # the page shows the label the code sends, never a copy
     contact = contact or os.environ.get("ATLAS_CONTACT") or DEFAULT_CONTACT
     with open(PAGE_TEMPLATE) as f:
         page = f.read()
     page = (page.replace("{{AGENT}}", agent).replace("{{UA}}", ua).replace("{{TOKEN}}", ua.split("/", 1)[0])
-            .replace("{{TRAINING}}", training_words()).replace("{{REFUSALS}}", refusal_words()).replace("{{REFUSALS_SHORT}}", refusal_words(short=True))
+            .replace("{{TRAINING}}", training_words()).replace("{{FACTS}}", legaltext.added("bot")).replace("{{REFUSALS}}", refusal_words()).replace("{{REFUSALS_SHORT}}", refusal_words(short=True))
             .replace("{{KEYID}}", thumbprint(key)).replace("{{CONTACT}}", contact)
             .replace("{{DIRECTORY}}", directory_url(agent)))
     with open(os.path.join(out_dir, BOT_PAGE_PATH.strip("/") + ".html"), "w") as f:

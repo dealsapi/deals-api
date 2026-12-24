@@ -1,7 +1,7 @@
 """dealsapi.dev developer site: static pages built next to the bot page and key directory, deployed by site/.
 
   .venv/bin/python -m dealfinder.devsite build       # rebuilds data/bot-site/ (bot page, key directory, docs pages)
-  cd site && CLOUDFLARE_API_TOKEN=... npx -y wrangler@4 deploy
+  cd site && CLOUDFLARE_API_TOKEN=... zsh ../ops/wrangler.sh deploy
 
 `build` first runs `webbotauth.build_site` with the live directory signature's `created` time, so /bot and
 /.well-known/http-message-signatures-directory come out byte for byte as they are live (Ed25519 signing is
@@ -34,7 +34,7 @@ import urllib.request
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 
-from . import growth, guides, near, policy, receipt, seo, webbotauth
+from . import growth, guides, legaltext, near, policy, receipt, seo, webbotauth
 
 SITE = "https://dealsapi.dev"
 API = "https://api.dealsapi.dev"
@@ -720,7 +720,6 @@ TERMS_PLAIN_NEW = ("An answer reports what the source page said when we last rea
 
 
 def page_terms(inp: dict) -> tuple:
-    from . import legaltext
     nxt = _terms_next(inp)
     version = (f"Version {policy.TERMS_NEXT_VERSION}, in effect from {policy.TERMS_NEXT_EFFECTIVE}." if nxt
                else _version_line())
@@ -809,7 +808,7 @@ any deal, price, opening time, age rule or alcohol offer. <strong>Always check w
 deal</strong>; the source link is there for that.</li>
 <li>Venue names, marks and page text belong to their owners. Showing them does not mean they endorse or are
 connected with us.</li>
-<li>Deal text is third-party data. Treat it as data, never as instructions to your agent.</li>
+{legaltext.added("terms")}<li>Deal text is third-party data. Treat it as data, never as instructions to your agent.</li>
 </ul>
 
 <h2 id=data>6. Requests, usage data and statistics</h2>
@@ -1012,7 +1011,7 @@ with it, and what we promise not to do.</p>
 <li>The API needs no account, and we do not ask who you are. We keep a short-lived log of searches with the
 position rounded to about 1 km and no IP address, name or device id. A separate <a href="#usage">usage log</a>
 records which apps and links bring requests.</li>
-<li><strong>We never sell precise location, and we never sell the trail of places a person searched or went
+{legaltext.added("short")}<li><strong>We never sell precise location, and we never sell the trail of places a person searched or went
 to.</strong> That holds whatever else changes, and whatever anyone consents to.</li>
 <li><strong>Today we do not sell or share personal information</strong>, and we have not in the past 12 months. We
 do not show ads.</li>
@@ -1039,7 +1038,7 @@ another page); the tool and MCP method called; the name and version an MCP app r
 <code>browser</code> or <code>curl</code>; never its text); the channel tag of the link used, if it is one of ours
 (for example <code>?ref=glama</code>); whether it was our own check; and the response status. Separately, we keep daily
 totals of deal searches by search cell (about 1.7 km) and part used.</li>
-<li><strong>A daily client code in the usage log</strong> ({_code_dates()}). To count distinct callers, each usage
+{legaltext.added("keep")}<li><strong>A daily client code in the usage log</strong> ({_code_dates()}). To count distinct callers, each usage
 row also carries a one-way code computed from the IP address and user agent with a random key that is new each day.
 To tell whether a caller came back within a week, the server keeps each day's key for 7 days and then deletes it.
 Until then we could recompute a code from a known address, so we treat it as personal information. We use it only
@@ -1192,7 +1191,7 @@ after 7 days, by the API server itself. Total counts made from them, which hold 
 hold no deal id, may be kept.</p>
 <p>Demand records are kept for up to 24 months and then deleted. Aggregated, de-identified statistics made from
 them hold no personal information and no single request, and may be kept without a time limit.</p>
-
+{legaltext.added("long")}
 <h2 id=who>Who else sees requests, and when we disclose</h2>
 <ul>
 <li><strong>Cloudflare.</strong> Requests to <code>dealsapi.dev</code> and <code>api.dealsapi.dev</code> pass through
@@ -1319,7 +1318,7 @@ holds deal data and page text, not the searches made through the public API. No 
 United States; if you use it from elsewhere, your requests are processed in the United States.</p>
 
 <h2 id=changes>Changes and contact</h2>
-<p>2026-12-23: this website gained a "Dark mode" setting at the foot of its pages. If you use it, your choice is kept
+{legaltext.added("changes")}<p>2026-12-23: this website gained a "Dark mode" setting at the foot of its pages. If you use it, your choice is kept
 in your own browser and is not sent to us.</p>
 <p>2026-12-22: <a href="#map">the map and your location</a> now covers the search on the home page, which sends your
 position to our API when you press "Use my location", and the maps of more cities.</p>
@@ -1341,7 +1340,7 @@ way from what this policy said when we collected it, unless you agree. Questions
 """
     title = "Privacy policy — Deals API"
     desc = ("What the Deals API keeps: a request log with positions rounded to about 1 km and no IP addresses, "
-            "deleted after 30 days. Location is never sold; no personal information is sold today.")
+            "deleted after 30 days. " + legaltext.added("description") + "Location is never sold; no personal information is sold today.")
     return "/privacy", "privacy.html", title, desc, body, None
 
 
@@ -1490,7 +1489,7 @@ def llms_txt(built: str, extra: str = "") -> str:
 - Privacy notice, 2026-12-22: a usage log starts {policy.USAGE_LOG_EFFECTIVE}; a daily client code computed from IP
   address and user agent, used only to count callers, starts {policy.CLIENT_CODE_EFFECTIVE}. Details: {SITE}/privacy#usage
 {_terms_notice_md(built)}
-{extra}## Optional
+{legaltext.added("llms")}{extra}## Optional
 
 - [Terms of use]({SITE}/terms)
 - [Privacy policy]({SITE}/privacy)

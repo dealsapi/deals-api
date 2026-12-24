@@ -62,7 +62,7 @@ if [[ "${SITE_DEPLOY_DRY_RUN:-0}" == 1 ]]; then
   log "dry run: not deploying"; exit 0
 fi
 token="$(zsh "$HERE/keychain.sh" cloudflare-site-token)" || { log "not deployed: no token (see the line above)"; exit 1; }
-(cd site && CLOUDFLARE_API_TOKEN="$token" npx -y wrangler@4 deploy)
+(cd site && CLOUDFLARE_API_TOKEN="$token" zsh "$HERE/wrangler.sh" deploy)
 unset token
 code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' https://dealsapi.dev/nyc)
 log "deployed; https://dealsapi.dev/nyc answered $code"

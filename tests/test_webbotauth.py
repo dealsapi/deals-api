@@ -213,6 +213,20 @@ def test_keygen_outside_repo_only():
     assert not os.path.commonpath([os.path.abspath(w.KEY_PATH), w.REPO]) == w.REPO
 
 
+def test_bot_page_says_what_facts_we_keep_once_the_notice_is_set():
+    from unittest import mock
+    from dealfinder import policy
+
+    def bot():
+        with tempfile.TemporaryDirectory() as d:
+            w.build_site(d, "https://bot.example.com", KEY, contact="ops@example.com", now=1_800_000_000)
+            return " ".join(open(os.path.join(d, "bot.html")).read().split())
+    with mock.patch.object(policy, "ASK_TOTALS_NOTICE", ""):
+        assert "esides deals, we keep" not in bot() and "{{" not in bot()
+    with mock.patch.object(policy, "ASK_TOTALS_NOTICE", "2027-01-02"):
+        assert "Besides deals, we keep menu prices, opening hours, closures and chains' branch lists" in bot() and "{{" not in bot()
+
+
 def test_site_build():
     with tempfile.TemporaryDirectory() as d:
         r = w.build_site(d, "https://bot.example.com", KEY, contact="ops@example.com", now=1_800_000_000)

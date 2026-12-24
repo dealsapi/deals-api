@@ -28,10 +28,17 @@ One HIT line per request (hits-YYYY-MM-DD.jsonl, UTC day), each field from a clo
         anonymous, until then
 
 One COUNT file per day (asks-YYYY-MM-DD.json): searches by search cell (1.67 km), surface and internal flag. Totals, not
-rows, so there is no order or time to line up with the hits. The store's `requests` table cannot serve for this: the
+rows, written once a minute (flush_asks), so there is no order or time to line up with the hits. The store's `requests` table cannot serve for this: the
 public snapshot that holds it is replaced every few hours.
 
-Retention: files are deleted KEEP_DAYS after their day by the server itself (only its account can delete in its folder).
+TOTALS files (totals-FIRSTDAY_LASTDAY.json, the running one totals-open.json; note_words()), off until 30 days after their
+notice (policy.ASK_TOTALS_NOTICE): how many searches used each fixed-list word, how many of those found nothing, how many were
+for a group, a family, a size. Each on its own; a period is a day, or as many days as it takes to hold TOTALS_MIN counted
+searches; no place, time, typed word or client. Only our own page and direct HTTP. Never pruned. Not sold today; /privacy
+promises a notice before that changes.
+
+Retention: hit, ask and feedback files are deleted KEEP_DAYS after their day by the server itself (only its account can
+delete in its folder).
 `jobs growth` (atlas/growth_report.py) keeps aggregate counts only.
 """
 from __future__ import annotations
@@ -46,6 +53,7 @@ import os
 import re
 import secrets
 import threading
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl
@@ -53,6 +61,7 @@ from urllib.parse import parse_qsl
 from . import nolink, policy
 
 KEEP_DAYS = 35                   # hit / ask files: five weeks (week-over-week needs two)
+TOTALS_MIN = 10                  # counted searches a stored period of totals holds at least (/privacy prints it)
 RETURN_DAYS = 7                  # day salts kept this long, so "returning" means "seen in the 6 days before"
 BODY_PEEK = 16 * 1024            # bytes of an MCP request body read for its method / clientInfo
 CHANNELS_PATH = Path(__file__).with_name("channels.json")
@@ -75,6 +84,7 @@ _SEEN_MAX = 200_000
 
 def reset() -> None:
     """Forget what is held in memory, as a restart does (tests)."""
+    flush_asks()
     _state.update(key=None, salts={}, seen={}, prev={})
 
 
@@ -475,7 +485,7 @@ def finish(hit: dict | None, status: int | None, internal: bool, now: datetime |
     except Exception:  # noqa: BLE001
         pass
     try:
-        if hit["s"] == FOLLOW_UP:
+        if hit["s"] == FOLLOW_UP or status in (429, 503):      # a refused request: a flood must not grow the log
             return None
         d = hit.pop("_dir")
         ip, ua, body = hit.pop("_ip"), hit.pop("_ua"), bytes(hit.pop("_body"))
@@ -508,6 +518,54 @@ def finish(hit: dict | None, status: int | None, internal: bool, now: datetime |
         return None
 
 
+ASK_FLUSH_S = 60.0          # how long counts wait in memory; one write takes them all, so a file never shows the order of asks
+ASK_KEYS_MAX = 20_000       # distinct keys a file; past it a new cell counts under "other", so the totals stay right
+_asks: dict[tuple[str, str], Counter] = {}
+_asks_lock = threading.Lock()       # not _lock: finish() never waits for this file
+_asks_timer: list = []
+
+
+def _count(d: str, name: str, keys) -> None:
+    """Add one to each key of the day's totals file `name`, within ASK_FLUSH_S."""
+    with _asks_lock:
+        _asks.setdefault((d, name), Counter()).update(keys)
+        if not _asks_timer:
+            t = threading.Timer(ASK_FLUSH_S, flush_asks)
+            t.daemon = True
+            _asks_timer.append(t)
+            t.start()
+
+
+def flush_asks() -> None:
+    """Write the waiting counts: once a minute, and at an orderly stop (serve.Harden). Never raises."""
+    from .atlas import market
+    with _asks_lock:
+        batch = dict(_asks)
+        _asks.clear()
+        while _asks_timer:
+            _asks_timer.pop().cancel()
+    for (d, name), counts in batch.items():
+        try:
+            path = os.path.join(d, name)
+            os.makedirs(d, mode=0o755, exist_ok=True)
+            with _folder_lock(d):                       # two servers write here for a moment during a switch
+                try:
+                    doc = json.loads(Path(path).read_text())
+                except (OSError, ValueError):
+                    doc = {}
+                for key, n in counts.items():
+                    if key not in doc and len(doc) >= ASK_KEYS_MAX:
+                        key = "other|" + key.partition("|")[2]
+                    doc[key] = int(doc.get(key) or 0) + n
+                tmp = path + ".tmp"
+                Path(tmp).write_text(json.dumps(doc, sort_keys=True))
+                market._strip_acl(tmp)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - attribution is best-effort
+            pass
+
+
 def note_ask(cell: str | None, now: datetime | None = None) -> bool:
     """Count one search in the day's totals (cell, surface, internal flag). Never raises."""
     d = growth_dir()
@@ -516,16 +574,41 @@ def note_ask(cell: str | None, now: datetime | None = None) -> bool:
     try:
         from .atlas import market
         s = SURFACE.get() or ("mcp" if market.VIA_MCP.get() else "other")
-        day = _today(now)
-        key = f"{str(cell)[:24]}|{s}|{int(bool(market.INTERNAL.get()))}"
-        path = os.path.join(d, f"asks-{day}.json")
-        with _lock, _folder_lock(d):
+        _count(d, f"asks-{_today(now)}.json", [f"{str(cell)[:24]}|{s}|{int(bool(market.INTERNAL.get()))}"])
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def note_words(intent: dict, n: int, now: datetime | None = None) -> bool:
+    """Count one search's fixed-list words, group, family and size band. The running count is closed on the first counted
+    search of a later day, and only once it holds TOTALS_MIN searches: a quieter day joins the days after it. Never raises."""
+    d = growth_dir()
+    try:
+        from . import who
+        from .atlas import intent as _intent, market
+        if not d or not _on(policy.ask_totals_start(), now) or SURFACE.get() not in ("api", "site-tool") \
+                or market.VIA_MCP.get() or market.INTERNAL.get():
+            return False
+        words = _intent.words(intent)
+        keys = [f"word|{w}" for w in words] + ([] if n else [f"nothing|{w}" for w in words]) + who.counted(intent)
+        if not keys:
+            return False
+        day, path = _today(now), os.path.join(d, "totals-open.json")
+        with _folder_lock(d):
             try:
-                doc = json.loads(Path(path).read_text())
-            except (OSError, ValueError):
+                doc = json.loads(Path(path).read_text()) if os.path.exists(path) else {}
+            except ValueError:                  # unreadable: set aside, or nothing would be counted again
+                os.replace(path, os.path.join(d, f"totals-bad-{day}.json"))
                 doc = {}
-            doc[key] = int(doc.get(key) or 0) + 1
-            os.makedirs(d, mode=0o755, exist_ok=True)
+            if doc and day > doc["last"] and doc["searches"] >= TOTALS_MIN:
+                os.replace(path, os.path.join(d, f"totals-{doc['first']}_{doc['last']}.json"))
+                doc = {}
+            doc = doc or {"first": day, "last": day, "searches": 0, "counts": {}}
+            doc["last"] = max(day, doc["last"])
+            doc["searches"] += 1
+            for k in keys:
+                doc["counts"][k] = doc["counts"].get(k, 0) + 1
             tmp = path + ".tmp"
             Path(tmp).write_text(json.dumps(doc, sort_keys=True))
             market._strip_acl(tmp)

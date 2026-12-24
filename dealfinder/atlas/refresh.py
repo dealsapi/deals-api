@@ -93,6 +93,9 @@ MAX_RUN_S = float("inf")
 # (review of #84) the holder's heartbeat (LockBeat, every LOCK_BEAT_S from its own thread) keeps the lock fresh, so a
 # lock not refreshed for 30 min is a crashed job's (a holder whose process is gone is taken over at once)
 LOCK_STALE_S = 30 * 60.0
+# (2026-12-23) what a network's cap leaves for tomorrow is last in line: a page with a deal or unread offer text goes
+# before one with neither that is up to this many days longer overdue (a head start: every page still gets its turn)
+DEAL_HEAD_START_D = 3
 NET_CAP = 1500   # page requests per shared /24 per run (Squarespace) -- protects the shared platform: unchanged
 # (2026-12-10, docs/DECISIONS.md "Limits lifted for recall", docs/LIMITS.md L1) per-network caps from the tolerance
 # ramp (ops/net_ramp.py; data/logs/net-ramp-2026-12-10.json): on top of that day's refresh (1,500 pages a Squarespace
@@ -958,14 +961,17 @@ def rereads_pending(con) -> set[str]:
 
 def targets(con, due_only: bool = True, now: datetime | None = None) -> list[dict]:
     """Pages to read this run: every enrolled or linked venue page (due by its next_due, or all), most overdue first,
-    then the held no_offer_stored sites whose weekly hash check or fortnightly LLM re-read is due (re-reads capped at
+    with a head start (DEAL_HEAD_START_D) for one that carries an active deal or waits for its extraction; then the
+    held no_offer_stored sites whose weekly hash check or fortnightly LLM re-read is due (re-reads capped at
     HELD_REREAD_CAP a run: a site past the cap waits for a later run). Pages with a requested re-read (page_reread)
     come first, due or not, marked `forced`."""
     now = now or datetime.now(timezone.utc)
     iso = now.isoformat(timespec="seconds")
     pages = [dict(r) for r in con.execute(
         "SELECT url, owner, next_due FROM page_watch WHERE scope='venue' AND outcome != 'screened_none' AND owner IS NOT NULL "
-        + ("AND COALESCE(next_due, '') <= ? " if due_only else "") + "ORDER BY COALESCE(next_due, '')",
+        + ("AND COALESCE(next_due, '') <= ? " if due_only else "") + "ORDER BY julianday(next_due) - "
+        f"{DEAL_HEAD_START_D} * (COALESCE(needs_extract, 0) OR EXISTS (SELECT 1 FROM deal_refresh r JOIN deals d "
+        "USING(deal_id) WHERE r.url=page_watch.url AND d.status='active'))",
         (iso,) if due_only else ())]
     cut = (now - timedelta(hours=HELD_CHECK_H)).isoformat(timespec="seconds")
     rcut = held_reread_cut(now)

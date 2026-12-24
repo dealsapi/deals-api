@@ -580,7 +580,8 @@ def _prepare(text: str | None, fuzzy: bool = True) -> tuple[str, list[str], list
 MOMENT_NOW_WITHIN = timedelta(hours=2)   # a part of the day in words starting this soon means now
 
 
-_SAYS_NOW = re.compile(r"\b(?:now|today|tonight)\b")      # (rank.names_a_time)
+_SAYS_NOW = re.compile(r"\b(?:now|today|tonight|this evening|currently|(?:still|anything|what(?:['’]?s| is)) open"
+                       r"|rn(?! (?:discount|deal|special|offer)))\b")      # (rank.names_a_day; "rn discount": nurses)
 
 
 def parse(text: str | None, local_now: datetime, fuzzy: bool = True) -> dict:
@@ -833,7 +834,7 @@ _FILLER = re.compile(
     r"what|whats|what's|where|wheres|where's|when|is|are|the|a|an|for|on|at|in|near|around|to|of|and|or|with|please|i|we|"
     r"want|looking|look|get|got|have|my|our|right|this|that|there|here|places?|spots?|open|under|over|below|less|than|"
     r"up|max|most|more|no|by|from|after|before|until|till|today|tonight|tomorrow|tmrw|morning|afternoon|evening|night|"
-    r"weekend|next|later|soon|time(?! out\b)|day|bucks|dollars|can|could|do|does|you|know|something|anything|different|nearby|"
+    r"weekend|next|later|soon|still(?= open\b)|rn$|time(?! out\b)|day|bucks|dollars|can|could|do|does|you|know|something|anything|different|nearby|"
     r"close|walking|distance|area|neighbou?rhood|hood|location|current|cheap(?:est|er)?|bargains?|budget|inexpensive|"
     r"affordable|value|bang|steals?|now|currently|asap|immediately|o'?clock|happening|going|available|valid|but|just|only|"
     r"instead|either|else|other|options?|ideas?|"
@@ -884,6 +885,15 @@ def strip_phrase(text: str, phrase: str) -> str:
         return text
     rx = re.compile(r"(?<![A-Za-z0-9])" + r"[^A-Za-z0-9]*".join(toks) + r"(?:'s)?(?![A-Za-z0-9])", re.I)
     return re.sub(r"\s+", " ", rx.sub(" ", text, count=1)).strip()
+
+
+def words(intent: dict) -> list[str]:
+    """The fixed-list foods and deal kinds of an ask, for the daily totals (growth.note_words). A diet can say something
+    of a person's health or faith: left out."""
+    said = intent.get("dayparts") if intent.get("daypart_source") == "text" else []
+    return sorted({*(said or []), *(intent.get("categories") or []), *(intent.get("deal_types") or []),
+                   *(i for i in intent.get("items") or [] if i not in _lex.DIET_DISHES),
+                   *(c for c in intent.get("cuisines") or [] if c not in _lex.DIETS)})
 
 
 def summary(intent: dict | None) -> str:

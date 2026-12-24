@@ -158,6 +158,8 @@ KEEP = {
     "growth hits": Keep("file", "one line a request", "users", "35 days", "never", "d s p m tool mc mv ua ref int st cid fd ret"),
     "growth asks": Keep("file", "asks by square, day and surface", "users", "35 days", "never", "cell surface internal n"),
     "growth feedback": Keep("file", "reports by kind, deal and surface", "users", "35 days", "never", "kind deal_id surface n"),
+    "growth totals": Keep("file", "asks by word, group and size (totals-*.json, the running and set-aside ones too)", "users", "no limit",
+         "lawyer", "first last searches counts"),
     "usage ledger": Keep("file", "our model calls", "our work", "no limit", "never",
          "ts job step model backend web ok model_ids in_tok cache_write_tok cache_read_tok out_tok cost_usd wall_s err util_pct "
          "resets_at status"),

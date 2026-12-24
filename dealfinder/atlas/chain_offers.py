@@ -376,6 +376,8 @@ def _put(con, o: dict) -> None:
     # the limits that module stored on the row before are kept)
     from . import chain_regions
     o = chain_regions.at_write(con, o)
+    if o.get("status") in SERVABLE and unsafe_text(o):
+        o = {**o, "status": "excluded"}
     con.execute(f"INSERT OR REPLACE INTO chain_offer ({','.join(_COLS)}) VALUES ({','.join('?' * len(_COLS))})",
                 [o.get(c) for c in _COLS])
     brand_row(con, o.get("brand_key"))
@@ -2624,6 +2626,12 @@ def dead_sources(con, offers: list[dict]) -> set[str]:
     return {oid for oid, us in own.items() if all(u in dead for u in us)}
 
 
+def unsafe_text(o: dict) -> bool:
+    """(2026-12-23) as tiers.unsafe_text, for a chain offer: neither stored as servable nor served."""
+    from .. import safety
+    return bool(safety.unsafe(o.get("title"), o.get("terms"), o.get("items"), o.get("sources")))
+
+
 def served(con, brand_keys, with_holds: bool = True) -> list[dict]:
     """The read path for chain offers (always, since 2026-11-23; ATLAS_CHAIN_TABLE is no longer read): every active or uncertain offer of these chains as the
     ranker's brand-deal row (as_deal). Excluded, ended and rejected offers are never served. (2026-11-27, after #78)
@@ -2651,7 +2659,7 @@ def served(con, brand_keys, with_holds: bool = True) -> list[dict]:
             f"({','.join('?' * len(chunk))})", chunk)]
     dead = dead_sources(con, rows) if with_holds else set()
     for o in rows:
-        if o["offer_id"] in hold:
+        if o["offer_id"] in hold or unsafe_text(o):
             continue
         if o["offer_id"] in dead or disagrees(o, o.get("brand_row_status"), o.get("brand_row_checked")):
             locked = owner_locked(con) if locked is None else locked

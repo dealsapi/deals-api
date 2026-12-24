@@ -1,0 +1,8 @@
+{
+  "name": "deals-api-wrangler",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "wrangler": "4.177.0"
+  }
+}

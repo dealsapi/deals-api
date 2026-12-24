@@ -419,18 +419,21 @@ def census_area(name: str, state: str, fetch: bool = True, path: Path | None = N
 
 
 # ------------------------------------------------------------------------------------------------ venues
-_NATIONAL: dict[str, bool] = {}
+_NATIONAL: dict[tuple, bool] = {}
 LINK_HOSTS = ("linktr.ee", "linktree.com", "beacons.ai", "bio.link", "linkin.bio", "lnk.bio", "msha.ke", "tap.bio",
               "campsite.bio", "bit.ly", "tinyurl.com", "goo.gl", "g.page", "maps.app.goo.gl")
 
 
-def _national(bk: str | None) -> bool:
-    from . import discover
+def _national(v: dict) -> bool:
+    """discover.is_national of a venue, kept per name, website and read policy (all it depends on)."""
+    from . import brand_policy, discover
+    bk = v.get("brand_key")
     if not bk:
         return False
-    if bk not in _NATIONAL:
-        _NATIONAL[bk] = discover.is_national(bk)
-    return _NATIONAL[bk]
+    k = (bk, v.get("website"), brand_policy.policy(bk))
+    if k not in _NATIONAL:
+        _NATIONAL[k] = discover.is_national(bk, v)
+    return _NATIONAL[k]
 
 
 def _site(url: str | None) -> tuple[str | None, str | None]:
@@ -453,7 +456,7 @@ def _site(url: str | None) -> tuple[str | None, str | None]:
 def _venue(area: Area, r: dict, src: str) -> dict:
     url, key = _site(r.get("website"))
     return {"venue_id": r["venue_id"], "name": r["name"], "lat": r["lat"], "lon": r["lon"], "amenity": r.get("amenity"),
-            "brand_key": r.get("brand_key"), "chain": _national(r.get("brand_key")), "url": url, "key": key,
+            "brand_key": r.get("brand_key"), "chain": _national(r), "url": url, "key": key,
             "src": src if url else None, "in_circle": area.in_circle(r["lat"], r["lon"])}
 
 

@@ -250,7 +250,8 @@ def label(r: dict) -> str:
     if stage == "exception":
         return f"exception: {err or 'unknown'}"
     if stage:
-        return {"paced": "Crawl-delay past the deadline", "no_slot": "our own deadline / queue",
+        return {"paced": "Crawl-delay past the deadline", "no_slot": "our own deadline / queue", "pdf_tool": "our own PDF reader",
+                "pdf_cut": "our own deadline, in the middle of a PDF",
                 "blocked_host": "a blocked host (delivery platform)", "redirects": "too many redirects"}.get(stage, stage)
     return "unknown"
 

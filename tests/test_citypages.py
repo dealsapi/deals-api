@@ -96,7 +96,7 @@ def _store():
 def _model():
     con, served, menu = _store()
     return C.collect(con, NOW, _areas(), serving=served, menu_kind=lambda d: "menu_price" if d in menu else None,
-                     chain_of=lambda bk: bk == "bigchain")
+                     chain_of=lambda r: r["brand_key"] == "bigchain")
 
 
 def _site(m=None, nyc=False):
@@ -149,11 +149,25 @@ def test_rows_follow_the_nyc_rules_plus_freshness_and_the_menu_split():
     assert {d["venue_id"] for d in chain} == {"t0"}
 
 
+def test_the_chain_mark_comes_from_the_venue_check_itself():
+    """(2026-12-24) Every other test injects chain_of, so a changed onboard._national broke the live site build unseen."""
+    from dealfinder.atlas import discover
+    con, served, _ = _store()
+    asked, old = [], discover.is_national
+    discover.is_national = lambda bk, v: asked.append(v["website"]) or bk == "bigchain"
+    try:
+        m = C.collect(con, NOW, _areas(), serving=served, menu_kind=lambda d: None)
+    finally:
+        discover.is_national = old
+    assert {d["venue_id"] for c in m["cities"] for d in c["deals"] if d["chain"]} == {"t0"}
+    assert asked == ["https://t0.example"], asked
+
+
 def test_dropping_one_row_drops_the_page():
     con, served, menu = _store()
     con.execute("UPDATE deals SET status = 'expired' WHERE deal_id = 'tl3'")
     m = C.collect(con, NOW, _areas(), serving=served, menu_kind=lambda d: "menu_price" if d in menu else None,
-                  chain_of=lambda bk: False)
+                  chain_of=lambda r: False)
     assert m["pages"] == []                                # 29 deals: under MIN_DEALS, no page (never padded)
 
 

@@ -40,6 +40,13 @@ def party_range(deal: dict) -> tuple[int, int | None]:
     return lo, hi
 
 
+def counted(intent: dict) -> list[str]:
+    """The daily totals' keys for who an ask is for (growth.note_words): a size is a band, never the number."""
+    n = intent.get("group_size")
+    band = n and ("1" if n == 1 else "2" if n == 2 else "3-4" if n < 5 else "5+")
+    return [k for ok, k in ((intent.get("several"), "group"), (intent.get("family"), "family"), (band, f"size|{band}")) if ok]
+
+
 def seats(deal: dict, n: int) -> bool:
     lo, hi = party_range(deal)
     return lo <= n and (hi is None or n <= hi)

@@ -1637,25 +1637,10 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
         return {"out": out, "trace": tr, "next": (out.get("next") or {}).get("exclude_ids"),
                 "res": {"say": out.get("say"), "deals": rows, "chains": chains, "menu_prices": out.get("menu_prices")}}
 
-    def options(g: dict, radius_m: int) -> int:
-        """How many options fit in the circle, up to RADIUS_MIN_OPTIONS: the page's rows when they settle it, else
-        the typed reading of the ask run once uncurated (a first page in words lists one row a venue and a few a
-        group, so a short page with `next` does not say how many fit)."""
-        n = len(g["res"]["deals"]) + len(g["res"]["chains"])
-        if n >= RADIUS_MIN_OPTIONS or not g["next"]:
-            return n
-        tq = {k: v for k, v in (g["trace"].get("query") or {}).items() if k not in ("exclude_ids", "limit", "radius_m", "at")}
-        tq.update(radius_m=radius_m, limit=RADIUS_MIN_OPTIONS, **({"at": at} if at else {}))
-        try:
-            c = query_deals(tq, default_wait, _now=_now, _max_radius_m=cap)
-        except BadInput:
-            return n
-        return len(c.get("deals") or []) + len(c.get("chains") or [])
-
     # ---- the radius rule (owner, 2026-12-08; plan PR 16). A brand ask backs off until one offer of the brand fits (its
     # offers all sit on its nearest branch); a local venue named in the words and not found in the circle widens too
     steps = [r_mi] if r_mi is not None else list(RADIUS_LADDER_MI)
-    need = 1 if brand else RADIUS_MIN_OPTIONS
+    need = 1 if brand else min(want, RADIUS_MIN_OPTIONS)
     tried, got, n_last, first, named_at = [], None, 0, None, 0
     for mi in steps:
         rm = int(round(mi * MILE_M))
@@ -1664,8 +1649,8 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
             got = run(rm)
         finally:
             S.NEEDED.reset(tok)
-        n_last = len(got["res"]["deals"]) + len(got["res"]["chains"]) if brand else options(got, rm)
-        tried.append({"mi": mi, "options": n_last if n_last < need or brand else f"{RADIUS_MIN_OPTIONS}+"})
+        n_last = len(got["res"]["deals"]) + len(got["res"]["chains"])     # the rows of the answer: nothing else is counted
+        tried.append({"mi": mi, "options": n_last if n_last < need or brand else f"{need}+"})
         unknown = (got["out"].get("match") or {}).get("unknown") if not typed else None
         if unknown and r_mi is None:
             first = first or (got, n_last, len(tried))

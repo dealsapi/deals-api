@@ -820,19 +820,15 @@ def _venue_rows(con) -> list[dict]:
         deals.setdefault(vid, []).append((did, last or ""))
     tier = tiers.load(con, [d for ds in deals.values() for d, _ in ds])
     read = _site_keys_read(con)
-    chain: dict[str, bool] = {}
     out = []
     for r in con.execute("SELECT venue_id, lat, lon, amenity, brand_key, website, source FROM venues"):
         if r["amenity"] not in FOOD:
             continue
         url, key = O._site(r["website"])
-        bk = r["brand_key"]
-        if bk and bk not in chain:
-            chain[bk] = O._national(bk)
         ds = deals.get(r["venue_id"], ())
         shown = [at for d, at in ds if (tier.get(d) or {}).get("tier") in TIERS]
         out.append({"amenity": r["amenity"], "url": url, "deals": [d for d, _ in ds], "shown": len(shown),
-                    "lat": r["lat"], "lon": r["lon"], "source": r["source"], "chain": bool(bk and chain[bk]),
+                    "lat": r["lat"], "lon": r["lon"], "source": r["source"], "chain": O._national(dict(r)),
                     "site": bool(url), "read": bool(key and (key in read or discover._site_key(url) in read)),
                     "deal_at": max(shown, default=None)})
     return out

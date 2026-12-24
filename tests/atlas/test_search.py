@@ -3568,6 +3568,8 @@ def test_warm_fills_caches_writes_nothing_and_changes_no_answer():
             raise RuntimeError("database is locked")     # a metro that fails is skipped, the others are asked
         return real(*a, **k)
     S.search = ask
+    from dealfinder import safety
+    safety._JUDGED.clear()
     try:
         r = S.warm()
     finally:
@@ -3584,7 +3586,9 @@ def test_warm_fills_caches_writes_nothing_and_changes_no_answer():
     S.flush_writes()
     assert con.execute("SELECT count(*) FROM requests").fetchone()[0] == n_req, "a warm-up is not a request"
     assert con.execute("SELECT count(*) FROM seen").fetchone()[0] == n_seen
+    judged = len(safety._JUDGED)
     after = S.search(*SD, when=local(SD, 17), limit=25, fields="full")
+    assert judged and len(safety._JUDGED) == judged, "a visitor's ask judged texts the warm-up had not"
     strip = lambda a: json.dumps({k: v for k, v in a.items() if k not in ("debug", "took_ms")}, sort_keys=True, default=str)  # noqa: E731
     assert strip(before) == strip(after)
     # refresh: an index about to expire is rebuilt with a new expiry; readers are never left without one

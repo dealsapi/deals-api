@@ -3888,7 +3888,7 @@ def _score_row(d: dict, now: datetime, ref: datetime, intent: dict, ex_full: set
         tier = TIER_REPEAT                   # a place already shown on an earlier page: after every place not yet shown
     return {**d, "score": score, "why": why, "intent_matched": matched, "fits": _who.feeds_say(prof["made"], intent), "_feeds": feeds, "standing": prof["standing"],
             "at_status": status, "certainty": "conditional" if cond else certainty, "rank_tier": tier,
-            "_base": score / md["fit"] if md["fit"] else 0.0, "when": when,
+            "_base": score / md["fit"] if md["fit"] else 0.0, "when": when, "end_guessed": _end_guessed(d, shown.get("basis")),
             "categories": list(prof["cats"]), "chain": chain, "chain_venue": chain_venue, "trust_kind": tk, "note": note,
             "dtype_note": dtype_note, "needs": needs, "_gated": gated,
             "_near": md["near"], "_guess": guess and tier == TIER_LATER, "_fee": fee, "_weak": prof["value"] < REAL_DEAL_VALUE,
@@ -3928,12 +3928,17 @@ def span_moment(deal: dict, venue: dict, at: datetime, span: tuple | None, st: d
     return (same if s <= same < min(e, b) else s).replace(tzinfo=at.tzinfo)
 
 
+def names_a_day(ctx: dict) -> bool:
+    """The ask names a day or an hour: `when=`, one in its words, "now", "today", "tonight". "dinner" or "happy hour" alone
+    names neither: a page still short is filled with other days' deals (search `days_r`)."""
+    q = ctx.get("intent") or {}
+    return bool(ctx.get("when_asked") or q.get("when") or q.get("says_now") or q.get("span"))
+
+
 def names_a_time(ctx: dict) -> bool:
     """The ask says when: `when=` (ctx.when_asked), a day or an hour in its words, a meal or happy hour, or "now",
     "today", "tonight". "tacos" does not: it is asked of any day, and its other-day rows stay on the page, labelled."""
-    q = ctx.get("intent") or {}
-    return bool(ctx.get("when_asked") or q.get("when") or q.get("daypart_source") == "text" or q.get("says_now")
-                or q.get("span"))
+    return names_a_day(ctx) or (ctx.get("intent") or {}).get("daypart_source") == "text"
 
 
 def off_day(x: dict) -> bool:
@@ -3941,6 +3946,19 @@ def off_day(x: dict) -> bool:
     hours today are over (its days listed or not). A days-not-listed row that may still be on is not one."""
     return x.get("at_status") == "other_day" or \
         (x.get("at_status") == "unconfirmed" and x.get("rank_tier") == TIER_OTHER_DAY)
+
+
+def _end_guessed(d: dict, basis: str | None) -> bool:
+    """No page says when it ends: only a start, or no hours at all (a meal its title names does end with the meal)."""
+    return basis in ("allday", "open_end") or basis in ("assumed", "assumed_open") and unlisted_hours(d) == "hours not listed"
+
+
+def off_label(x: dict, now: datetime) -> str:
+    """The label of a filled `off_day` row. One that runs today, whose end is our guess, at a place not known to be shut
+    may still be on: its label says that its hours are not listed, not that it is over."""
+    if x.get("end_guessed") and now.weekday() in (_days(x) or range(7)) and is_open(x.get("venue"), now) is not False:
+        return _plain.OPEN_ENDED
+    return "not on for the rest of today"
 
 
 def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
@@ -3982,7 +4000,8 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
       LATER rows only while the list is shorter than TODAY_TO, CONDITIONAL shorter than FILL_TO, STANDING
       shorter than SHORT, OTHER_DAY only when nothing is on or coming today (up to SHORT), SIGNUP only an empty
       list. When the ask named a daypart ("happy hour" at 8pm) LATER is not capped, nor is OTHER_DAY when nothing is
-      on or coming that day. Else another day's rows are returned apart (`other_day`), never in `deals`. Later pages continue from the cut, so the tier never goes back up from
+      on or coming that day. Else another day's rows are returned apart (`other_day`; `days`: all of them), never in `deals`: search fills
+      a short page with them when the ask names no day. Later pages continue from the cut, so the tier never goes back up from
       one page to the next (rows of a tier the pages have passed are served last, as REPEAT).
     National chain offers: never tier 1; in a tier they follow the local deals; at most CHAINS_IN_FIRST in the
       first CHAIN_WINDOW rows (then one per CHAIN_EVERY). The rest go to `chains` (at most CHAINS_MAX, one per
@@ -4389,12 +4408,13 @@ def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
             # (2026-11-19, seed 6) an everyday price in a best-mode answer to an ask says so, as find mode's rows do
             # (no-words answers stay unlabelled, round 10)
             x["label"] = everyday_label(x, profile(x), _label_intent(x), "everyday price")
-    for x in out + chains + also + other_day + chain_other + hh_vary:
+    days = [] if paging else [x for x in full if off_day(x)]       # all of them, for a page that is short (search `days_r`)
+    for x in out + chains + also + other_day + chain_other + hh_vary + days:
         x["score"] = round(x["score"], 4)
         for k in ("_narrow", "_base", "_near", "_vid", "_bk", "_biz", "_tier0", "_tier_unseen", "_cls", "_seen", "_excluded", "_pk",
                   "_text_sched", "_third", "_termless", "_otoks", "_dist", "_misses", "_fits", "_fee", "_weak", "_chainv", "_guess", "_gated"):
             x.pop(k, None)
-    return {"deals": out, "chains": chains, "also": also, "other_day": other_day, "chain_other": chain_other, "hh_vary": hh_vary, "skipped": skipped, "skip_reasons": dict(skip_reasons), "withheld": withheld, "withheld_meal": withheld_meal, "total": len(full),
+    return {"deals": out, "chains": chains, "also": also, "other_day": other_day, "days": days, "chain_other": chain_other, "hh_vary": hh_vary, "skipped": skipped, "skip_reasons": dict(skip_reasons), "withheld": withheld, "withheld_meal": withheld_meal, "total": len(full),
             # (2026-12-14) every scored row that fits the ask, placed or not (one row a place on a first page): the
             # same place's other offers for search.also_here
             "pool": pool,
@@ -5203,6 +5223,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
         superseded = set()
 
     rows, also_pool, skipped = [], [], 0
+    far_pool: list[dict] = []
     memo = ctx.get("row_memo")               # {(id(row), id(intent)): scored row}, kept by search() for one request
     withheld: list = []                      # (m67) everyday rows this ask does not get (debug.withheld)
     withheld_meal: list = []                 # (v10) ... of them, meal-menu lines (rank.meal_menu)
@@ -5407,6 +5428,9 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             sub = g
             if near_m is not None and dist > near_m + 1e-6:
                 if g not in FIND_NEAR_GROUPS and not groups and not x["_mine"]:
+                    if g == "another_day":
+                        x["group"] = g
+                        far_pool.append(x)
                     continue                     # beyond the near circle only the asked thing itself is worth the walk
                 g = "farther"
             x["group"], x["_sub"] = g, sub
@@ -5839,7 +5863,13 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
             continue
         also.append(x)
         used_v.add(x["_vid"])
-    for x in out + also + aside_rows:
+    days = [] if paging else [x for x in full if off_day(x)]       # as rank_all's; far_days: those past the near circle
+    far_days, placed = [], _SameIndex()
+    for x in sorted(far_pool, key=lambda x: (int(x["_dist"] // BAND_M), -x["score"], str(x.get("deal_id")))) if not paging else ():
+        if off_day(x) and not placed.any_business(x["_biz"]) and not placed.any_offer(x):
+            placed.add(x)
+            far_days.append(x)
+    for x in out + also + aside_rows + days + far_days:
         x["score"] = round(x["score"], 4)
         for k in ("_narrow", "_base", "_near", "_vid", "_bk", "_biz", "_tier0", "_tier_unseen", "_cls", "_seen", "_excluded", "_pk",
                   "_text_sched", "_third", "_termless", "_otoks", "_dist", "_misses", "_fits", "_fee", "_weak", "_chainv",
@@ -5848,7 +5878,7 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                   "_party_links", "_group_key", "_general"):
             x.pop(k, None)
     locals_on = [x for x in out if not x["chain"] and not x["chain_venue"] and x["at_status"] in ("on_now", "starts_soon")]
-    return {"deals": out, "chains": [], "also": also, "other_day": aside_rows, "skipped": skipped, "skip_reasons": dict(skip_reasons), "withheld": withheld, "withheld_meal": withheld_meal, "total": len(full), "mode": "find",
+    return {"deals": out, "chains": [], "also": also, "other_day": aside_rows, "days": days, "far_days": far_days, "skipped": skipped, "skip_reasons": dict(skip_reasons), "withheld": withheld, "withheld_meal": withheld_meal, "total": len(full), "mode": "find",
             "matched_total": len(full), "group_totals": totals,
             # the same place's other offers, for search.also_here (as rank_all's pool)
             "pool": [x for x in rows if x["group"] in ("match_now", "match_later", "another_day")],

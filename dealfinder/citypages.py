@@ -153,7 +153,7 @@ def _zone_label(tz: ZoneInfo) -> str:
 def collect(con: sqlite3.Connection, now: datetime | None = None, areas: list[dict] | None = None,
             serving=None, menu_kind=None, chain_of=None) -> dict:
     """Every city's listed deals and which cities clear the bar. Reads only. serving / menu_kind / chain_of are for
-    tests: {deal_id: {"served": bool}}, deal_id -> kind or None, brand_key -> is a national chain."""
+    tests: {deal_id: {"served": bool}}, deal_id -> kind or None, row -> is a national chain."""
     now = now or datetime.now(timezone.utc)
     areas = areas if areas is not None else onboarded_areas(con)
     con.row_factory = sqlite3.Row
@@ -202,18 +202,14 @@ def collect(con: sqlite3.Connection, now: datetime | None = None, areas: list[di
             if c["kind"] in G.CONDITION_KINDS and c["text"]:
                 cond[c["deal_id"]].append(c["text"])
     per: dict = defaultdict(list)
-    chains: dict = {}
     for r in placed:
         srcs = sorted((x for x in ev[r["deal_id"]] if str(x["url"]).startswith(("https://", "http://"))),
                       key=lambda x: (-(x["page_confirmed"] or 0), x["url"]))
         days = G._json(r.get("days"))
-        bk = r.get("brand_key")
-        if bk and bk not in chains:
-            chains[bk] = bool(chain_of(bk))
         cities = r.pop("cities")
         r.update(items=G._json(r.get("items")) or [], days=days if isinstance(days, list) else None,
                  source=srcs[0]["url"], checked=(r.get("last_checked") or "")[:10],
-                 conditions=list(dict.fromkeys([*who.get(r["deal_id"], []), *(cond.get(r["deal_id"]) or [])]))[:2], chain=bool(bk and chains[bk]))
+                 conditions=list(dict.fromkeys([*who.get(r["deal_id"], []), *(cond.get(r["deal_id"]) or [])]))[:2], chain=bool(chain_of(r)))
         for i in cities:
             per[i].append(r)
     return model(areas, per, now)

@@ -461,6 +461,36 @@ def test_shared_assets_are_copied_and_self_hosted():
     assert not any("google" in h for h in hosts)
 
 
+def test_the_totals_notice_is_one_text_on_every_page_and_off_until_its_day_is_set():
+    from datetime import date
+    from unittest import mock
+    from dealfinder import growth, policy
+    flat = lambda t: re.sub(r"\s+", " ", t)  # noqa: E731
+
+    def pages():
+        pr = d.page_privacy({})
+        return {"privacy": flat(pr[4]), "description": pr[3], "terms": flat(d.page_terms({})[4]), "llms": flat(d.llms_txt("2027-01-02"))}
+    if day := policy.ASK_TOTALS_NOTICE:         # as shipped: a date, and the count starts the notice period later
+        assert (date.fromisoformat(policy.ask_totals_start()) - date.fromisoformat(day)).days == policy.PRIVACY_NOTICE_DAYS >= 30
+        assert day in pages()["privacy"] and policy.ask_totals_start() in pages()["privacy"]
+    with mock.patch.object(policy, "ASK_TOTALS_NOTICE", ""):
+        off = pages()
+    assert not [k for k, v in off.items() if "what people look for" in v or "esides deals, we keep" in v]
+    with mock.patch.object(policy, "ASK_TOTALS_NOTICE", "2027-01-02"):
+        on = pages()
+    assert all(on[k] != off[k] for k in off)
+    for k in ("privacy", "llms"):
+        assert "2027-02-01" in on[k] and "2027-01-02" in on[k], k           # 30 days, worked out
+    p = on["privacy"]
+    assert p.count("id=ask-totals") == 1 and "kept without a time limit" in p and "30-day notice for them" in p
+    assert f"fewer than {growth.TOTALS_MIN} counted searches" in p
+    assert "We do not sell these totals today. If that changes, this page will say so at least 30 days before, and only totals counted after that are covered." in p
+    for k in ("privacy", "terms"):
+        assert "menu prices, opening hours, closures and chains' branch lists as their own pages state them" in on[k], k
+    assert "We also store your menu prices" in on["terms"]
+    assert not [k for k, v in on.items() if "may charge for these" in v or "{{" in v]
+
+
 def test_terms_change_is_under_notice_until_its_date():
     """Terms section 14: a change that adds to a user's duties is posted on /terms and in /llms.txt at least
     policy.TERMS_NOTICE_DAYS days before it applies. Until policy.TERMS_NEXT_EFFECTIVE the wording in force stays, beside

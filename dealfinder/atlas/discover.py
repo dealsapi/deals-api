@@ -3512,17 +3512,25 @@ def _area_label(lat: float, lon: float, network: bool = True) -> str:
         return f"the area around {lat:.4f}, {lon:.4f}"
 
 
-def is_national(brand_key: str | None) -> bool:
-    """Chains a brand job covers: in data/seed/brand_sources.json, or with 25+ venues on the map so far."""
+def is_national(brand_key: str | None, venue: dict | None = None) -> bool:
+    """Chains a brand job covers: in data/seed/brand_sources.json, or with 25+ venues on the map so far. With the `venue`: may
+    its site not be READ. 25 "Angelo's Pizza" are 25 owners, so one that is a chain by the count alone is read when its own
+    website stands for at most two map entries; what is stored of it needs tiers.own_place. Never a chain that bars us, nor a
+    link below a home page: a mall's or an operator's page about the place prints one address too (review of #520)."""
     if not brand_key:
         return False
-    if verify.brand_info(brand_key)["known"]:
+    if verify.listed_chain(brand_key):
         return True
     try:
         r = store.connect().execute("SELECT n_venues FROM brands WHERE brand_key=?", (brand_key,)).fetchone()
-        return bool(r and (r["n_venues"] or 0) >= 25)
+        if not r or (r["n_venues"] or 0) < 25:
+            return False
     except Exception:  # noqa: BLE001
         return False
+    from . import own_source, tiers
+    site = own_source.own_site_of(venue)
+    return not site or not 1 <= len(tiers.site_index_cached(store.connect()).get(site, ())) <= 2 or \
+        tiers.page_role(venue.get("website")) != "home" or verify.alias_key(brand_key) in verify.policy_chains()
 
 
 def registry_gaps(con=None, country: str = "US", min_venues: int = 3, min_cells: int = 2) -> dict:
@@ -5475,6 +5483,12 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                     if p.error in ("pdf", "image"):
                         unread.append(u)
                         continue
+                    if p.error == verify.PDF_WAITS:
+                        out["own_wait"] = True      # (2026-12-23) no verdict on the site without it (screen.reason_of)
+                        continue
+                    if p.error and p.cut:           # (2026-12-23) a PDF cut off at our deadline: a failed read, asked again
+                        out["error"] = p.error      # on that schedule (screen.AGAIN_D)
+                        continue
                     is_pdf = "from=pdf" in (p.content_type or "") or bool(re.search(r"\.pdf(?:\?|$)", u, re.I))
                     if p.error or not p.text or (is_pdf and menu_stale(menu_date(u, p.text, True))):
                         continue                # (a July 2020 menu PDF is not today's)
@@ -5578,7 +5592,8 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                                          "blocks": blocks_of.get(u)})
                 out["unread"] = list(dict.fromkeys(unread))[:3]
                 out["pages_read"] = len(pages)
-                out["code"] = "l" if out.get("deeper_left") else "d" if out["snips"] else "u" if out["unread"] else "n"
+                out["code"] = "l" if out.get("deeper_left") else "d" if out["snips"] else \
+                    "f" if out.get("own_wait") or out["error"] else "u" if out["unread"] else "n"
             finally:
                 lf.site_slot_release(net_site)
                 lock.release()
@@ -6459,7 +6474,7 @@ def _read_venue_sites(venue_ids: list[str], key: str, today: str, now: datetime,
         url = v["website"].strip()
         if not re.match(r"^https?://", url):
             url = "https://" + url
-        if verify.classify(url) != "other" or is_national(v.get("brand_key")):
+        if verify.classify(url) != "other" or is_national(v.get("brand_key"), v):
             continue
         sites.setdefault(_site_key(url), {"url": url, "key": _site_key(url), "venues": [],
                                           **({"deep": True} if deep else {})})["venues"].append(v)
@@ -7002,8 +7017,10 @@ def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[f
                     # (2026-11-29) a page-set REWRITE of a venue row already stored at a chain venue is not refused
                     # here: the row exists, and its page now states other terms (the labelled rewrites: proposed right
                     # 19 of 21); a NEW chain offer still goes to the chain table
-                    _bump(drops, "chain")
-                    continue
+                    if is_national(v.get("brand_key"), v):
+                        _bump(drops, "chain")
+                        continue
+                    d["_own_place"] = True           # a common name: stored only when its site prints this one place (C)
                 d["_ps_admit"] = ps_admit_of(key, raw) or None
                 d.update(scope="venue", venue_id=v["venue_id"], brand_key=None, regions=None)
                 d["_from_page"] = bool(raw.get("_from_page"))
@@ -7204,6 +7221,14 @@ def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[f
     _write_lock.acquire()
     try:
         for d, venue, ev, trust, want_prices in checked:
+            if d.get("_own_place"):
+                from . import tiers
+                site = tiers.site_key(venue.get("website"))      # and the deal was read there, not at a namesake's in another town
+                if not any(e.get("page_confirmed") and tiers.site_key(e["url"]) == site for e in ev) or \
+                        not tiers.own_place(con, venue, d.get("_tier_texts")):
+                    _bump(drops, "chain")
+                    _bump(drops, "chain:own_place_not_shown")
+                    continue
             if d.get("_reject"):
                 if str(d["_reject"]).startswith("other_country"):
                     _bump(drops, "other_country")

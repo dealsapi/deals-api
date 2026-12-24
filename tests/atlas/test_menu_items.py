@@ -15,7 +15,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_search as T  # noqa: E402
 
-from dealfinder.atlas import lineage, menu_items as M, search as S, store  # noqa: E402
+from dealfinder.atlas import lineage, menu_items as M, search as S, store, tiers  # noqa: E402
 
 os.environ.pop("ATLAS_MENU_ITEMS", None)
 
@@ -81,6 +81,11 @@ def test_a_price_the_page_or_the_site_leaves_in_doubt_is_not_listed():
                [it("patty melt", 18, section="mains")]) == {}
     for head in ("hours: mon-fri 5pm-10pm brunch sat-sun 11am-3pm dinner daily our menu", "island breakfast sunny-side eggs 18"):
         assert got(f"{head} burger | 26", items[2:]) == {"burger": 26}, head
+    # the first tab's dishes have no heading of their own; a dish of a later menu, or a first tab for the whole day, stays
+    tabs = "our menu {} menu lunch menu dinner menu happy hour v - vegetarian brioche french toast $19 served with berries {} short rib $32"
+    dish = [it("brioche french toast", 19, section="sweets"), it("short rib", 32, section="mains")]
+    assert got(tabs.format("brunch", "dinner"), dish) == {"short rib": 32} and got(tabs.format("brunch", ""), dish) == {}
+    assert len(got(tabs.format("main", ""), dish)) == 2
     # a delivery widget's block; two prices by how one pays
     assert got("most ordered lamb burger $13.47", [it("lamb burger", 13.47, section="most ordered")]) == {}
     assert got("cash 9.75 / cc $10.01 jambon beurre ham and butter cash 9.75 / cc $10.01", [it("jambon beurre", 9.75)]) == {}
@@ -105,7 +110,7 @@ def page(v, url, text, days=0.01):
 
 
 def place(name, site, dx, addr="5 Main St"):
-    v = T.venue(BASE, dx, 0, name, cuisine="vietnamese", oh="Mo-Su 10:00-23:00")
+    v = T.venue(BASE, dx, 0, name, cuisine="vietnamese", oh="24/7")    # open whenever this runs
     T.con.execute("UPDATE venues SET website=?, addr=? WHERE venue_id=?", (site, addr, v))
     return v
 
@@ -115,6 +120,9 @@ def rows(v):
 
 
 def test_only_one_location_sites_are_read_and_rows_stay_out_of_the_deals():
+    barred = place("Red Robin", "https://redrobinofnowhere.test", 800)        # its terms bar us; not in the registry
+    T.con.execute("UPDATE venues SET brand_key='red robin' WHERE venue_id=?", (barred,))
+    page(barred, "https://redrobinofnowhere.test/menu", TEXT)
     one, two, three = place("Pho One", "https://phoone.test", 100), place("Twin Soup", "https://twin.test", 200), \
         place("Zip Noodle", "https://zipnoodle.test", 300)
     place("Twin Soup Two", "https://twin.test/b", 900)
@@ -132,7 +140,7 @@ def test_only_one_location_sites_are_read_and_rows_stay_out_of_the_deals():
     T.con.execute("INSERT INTO page_watch (url, scope, owner, error) VALUES ('https://nobots.test/menu', 'venue', ?, "
                   "'resting: robots.txt disallows the site')", (no,))
     cand, why = M.candidates(T.con, HERE)
-    assert [c["venue_id"] for c in cand] == [one] and why == {"several locations": 4, "closed, moved or refused": 2,
+    assert [c["venue_id"] for c in cand] == [one] and why == {"several locations": 5, "closed, moved or refused": 2,
                                                               "own address not on its pages": 1, "menu page": 1}, why
     was, M.candidates = M.candidates, lambda con, *a, **k: (cand, dict(why))
     asks = []
@@ -141,6 +149,7 @@ def test_only_one_location_sites_are_read_and_rows_stay_out_of_the_deals():
         ask = lambda p, meta: asks.append(p) or {"locations": 1, "items": [it("beef pho", 16, section="soups"), it("chicken curry", 99)]}  # noqa: E731
         r = M.run(T.con, HERE, apply=True, ask=ask)
         assert (r["read"], r["listed"], r["kept"], r["venues"]) == (1, 2, 1, 1), r
+        assert r["dropped"] == {"another price than the reader's": 1}, r
         assert M.run(T.con, HERE, apply=True, ask=ask)["to_read"] == 0 and len(asks) == 1       # a page is read once
         assert T.con.execute("SELECT count(*) FROM deals").fetchone()[0] == n
     finally:
@@ -154,6 +163,13 @@ def test_only_one_location_sites_are_read_and_rows_stay_out_of_the_deals():
         assert m["title"] == "$16 Beef pho" and m["label"] == "regular menu price, not a deal" and m.get("section") == "soups", m
         assert m["sources"] == ["https://phoone.test/menu"] and m["ref"]["type"] == "Venue", m
         assert on["deals"] == off["deals"] and "Regular menu prices, not deals: $16 Beef pho" in on["say"], on["say"]
+        # a holiday's notice cuts the end of a full `say` to fit: the menu line comes after it, still "not deals"
+        day, full, S.ontology.holiday_on, S.SAY_MAX = S.ontology.holiday_on, S.SAY_MAX, lambda d: "Flag Day", 130
+        try:
+            say = S.search(*BASE, intent="pho")["say"]
+        finally:
+            S.ontology.holiday_on, S.SAY_MAX = day, full
+        assert 0 < say.index("Flag Day") < say.index("1 regular menu price nearby (not deals)"), say
         assert not S.search(*BASE, intent="deals").get("menu_prices")                    # an ask for deals lists none
         assert not S.search(*BASE, intent="pho under $10").get("menu_prices")
         # the newest text prints another price: the old row ends, a new one opens, no model call; undo takes that back
@@ -206,6 +222,24 @@ def test_pages_are_read_weekly_and_one_price_can_be_taken_down():
             pass
 
 
+def test_a_dish_the_menus_print_is_no_venues_name():
+    """"chicken parm" was read as the restaurant Parm, "fried calamari" as Fried Dumpling."""
+    vs = [{"venue_id": n, "name": n, "lat": 1.0, "lon": 1.0, "distance_m": 9} for n in ("Parm", "Fried Dumpling", "Burrata Basil Pizza", "La Casa Bella")]
+    was, M._load = M._load, lambda con: menus
+    menus = {v: [{"items": json.dumps([{"name": n}])} for n in ("chicken parm hero", "fried calamari", "burrata", f"parm {v}", "la casa burger")] for v in "abc"}
+    try:
+        runs = S.dish_runs(None)
+    finally:
+        M._load = was
+    name = lambda q, d=runs: (S.venue_focus(q, vs, [], None, d) or {}).get("name")  # noqa: E731
+    for q in ("chicken parm", "chicken parm deals", "fried calamari", "burrata"):
+        assert name(q, frozenset()) and name(q) is None, q
+    for q, n in (("Parm", "Parm"), ("parm happy hour", "Parm"), ("chicken at Parm", "Parm"), ("Fried Dumpling", "Fried Dumpling"),
+                 ("fried dumpling calamari", "Fried Dumpling"), ("Burrata Basil", "Burrata Basil Pizza"),
+                 ("la casa happy hour", "La Casa Bella")):        # words of a dish that name no dish
+        assert name(q) == n, (q, name(q))
+
+
 def test_a_recheck_never_ends_the_prices_of_another_city():
     T.con.execute("DELETE FROM price_seen")
     item = {"name": "beef pho", "printed": "Beef Pho", "price": 16.0, "section": None, "diet": [], "before": False, "meal": None}
@@ -219,7 +253,21 @@ def test_a_recheck_never_ends_the_prices_of_another_city():
         M._store(T.con, {"venue_id": v, "url": u, "hash": h, "at": at, "text": TEXT}, [item], "run0")
     page(vs[2], "https://gone.test/", "we are permanently closed", 1)
     ended = lambda: [rows(v)[0][1] for v in vs]  # noqa: E731
-    assert M.run(T.con, recheck_only=True)["recheck"] == {"items": 2, "place": 1} and ended() == [None, None, "place"]
+    # the crawl finds 30 more places called "Sfo Pho", and the same place a second time: neither makes it a chain
+    T.con.execute("UPDATE venues SET brand_key='sfo pho' WHERE venue_id=?", (vs[0],))
+    T.con.execute("INSERT OR REPLACE INTO brands (brand_key, name, n_venues) VALUES ('sfo pho', 'Sfo Pho', 31)")
+    twin = place("SFO Pho & Grill", "https://sfo.test", 1001)
+    own, asked = tiers.own_place, []
+    try:                                                        # its own site still prints it alone (tiers.own_place)
+        tiers.own_place = lambda con, v, texts, save: asked.append((v["venue_id"], save)) or True
+        assert M.run(T.con, recheck_only=True)["recheck"] == {"items": 2, "place": 1} and ended() == [None, None, "place"]
+        assert set(asked) == {(vs[0], False)}, asked
+        tiers.own_place = lambda *a, **k: False
+        assert vs[0] not in {c["venue_id"] for c in M.candidates(T.con, only=set(vs))[0]}
+    finally:
+        tiers.own_place = own
+    T.con.execute("UPDATE brands SET n_venues=3 WHERE brand_key='sfo pho'")
+    T.con.execute("UPDATE venues SET website='' WHERE venue_id=?", (twin,))
     # a run that reads one city rechecks the others' rows the same way
     r = M.run(T.con, HERE, apply=True, ask=lambda p, meta: {"locations": 1, "items": []})
     assert r["recheck"] == {"items": 2} and ended() == [None, None, "place"], r

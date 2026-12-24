@@ -188,7 +188,7 @@ def test_normalise_drops_only_build_stamps():
 def test_deploy_script_pings_after_a_good_deploy_only():
     with open(os.path.join(REPO, "ops", "site-deploy.sh")) as f:
         sh = f.read()
-    i, j = sh.index("wrangler@4 deploy"), sh.index("dealfinder.seo indexnow")
+    i, j = sh.index("wrangler.sh\" deploy"), sh.index("dealfinder.seo indexnow")
     assert i < j and 'SITE_INDEXNOW:-1' in sh and '[[ "$code" == 200 ]] || exit 1' in sh[i:j]
     assert sh.index("SITE_DEPLOY_DRY_RUN") < i                                      # a dry run never pings
 

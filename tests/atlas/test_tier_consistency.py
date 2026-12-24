@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -104,7 +105,7 @@ def raw(url, quote):
             "_from_page": True, "_venue_id": "node/1", "_extractor": discover.EXTRACTOR_ID}
 
 
-def ingest(site, rows):
+def ingest(site, rows, key="cell:test:drinks"):
     real = lf.client
 
     def client(limits=None, **kw):
@@ -112,7 +113,7 @@ def ingest(site, rows):
         return lf.httpx.AsyncClient(transport=lf.httpx.MockTransport(site.handler), **kw)
     lf.client = client
     try:
-        return discover.ingest("cell:test:drinks", rows, scope="venue", today="2026-11-24", centre=(LAT, LON),
+        return discover.ingest(key, rows, scope="venue", today="2026-11-24", centre=(LAT, LON),
                                expire=False, capture=False)
     finally:
         lf.client = real
@@ -130,6 +131,48 @@ def cache(*urls_html):
 def tier_row(con, did):
     r = con.execute("SELECT tier, reasons, url FROM deal_tier WHERE deal_id=?", (did,)).fetchone()
     return tuple(r) if r else None
+
+
+def test_a_common_name_stores_a_deal_only_when_its_site_prints_its_own_place_alone():
+    """25 places share the name: whatever job found the deal, it needs the venue's own street or phone on its own site and
+    no second place there. A chain that asked us to stop stores none, whatever its site prints."""
+    from dealfinder.atlas import brand_policy as BP
+    os.environ["ATLAS_BRAND_POLICY_FILE"] = str(TMP / "policy.json")
+    bare, two = EVENT.replace(LD, ""), "<html><body><main><h1>Contact</h1><p>442 Amsterdam Ave, New York, NY 10024</p>" \
+        "<p>1900 Broadway, New York, NY 10023</p>" + FILL + "</main></body></html>"
+
+    def stored(key, event, contact=None, stop=False, url=A):
+        con = fresh()
+        con.execute("UPDATE venues SET brand_key='gin mill'")
+        con.execute("INSERT INTO brands (brand_key, name, n_venues) VALUES ('gin mill', 'Gin Mill', 30)")
+        con.commit()
+        Path(os.environ["ATLAS_BRAND_POLICY_FILE"]).unlink(missing_ok=True)
+        BP._CACHE.update(path=None, mtime=None, data={})
+        if stop:
+            BP.set_policy("gin mill", "stop", note="asked us to stop")
+        if contact:                          # a contact page the same run read
+            u = "https://bar.test/contact"
+            lf.CACHE.pages[u] = lf.Page(u, 200, u, contact, time.time(), 0.1)
+        out = ingest(Site({"/event/happy-hour/": event}), [raw(url, Q_EVENT)], key)
+        n = con.execute("SELECT COUNT(*) FROM deals WHERE status='active'").fetchone()[0]
+        assert n == len(out.get("deal_ids") or []) and (n or out["dropped"].get("chain")), out
+        if url != A:
+            return n
+        said = {r[0] for r in con.execute("SELECT identity FROM venue_site_identity")}
+        assert said == ({"matches"} if n else set()), "a refused row leaves no verdict that could lower a served deal"
+        return n
+    try:
+        for key in ("cell:test:drinks", "onboard:x", "refresh", "rescreen", "watch", "ask", "catchup", "rolling:x", "pageset:x"):
+            assert [stored(key, EVENT), stored(key, bare), stored(key, EVENT, two), stored(key, EVENT, stop=True)] == [1, 0, 0, 0], key
+            # the own site shows its place, but the deal was read at a namesake's in another town
+            assert stored(key, bare, EVENT, url="https://ginmillhouston.test/event/happy-hour/") == 0, key
+    finally:
+        Path(os.environ.pop("ATLAS_BRAND_POLICY_FILE")).unlink(missing_ok=True)
+        BP._CACHE.update(path=None, mtime=None, data={})
+    # no other way in: only ingest writes a deal (discover.py), through the one writer
+    src = {p.name: p.read_text() for p in (ROOT / "dealfinder" / "atlas").glob("*.py")}
+    assert {n for n, s in src.items() if re.search(r"(?<!def )\bwrite_local\(", s)} - {"writer.py"} == {"discover.py"}
+    assert {n for n, s in src.items() if re.search(r"(?<!def )\bupsert_deal\(", s)} == {"discover.py", "writer.py"}
 
 
 # ---------------------------------------------------------------------------------------------- fault 1
