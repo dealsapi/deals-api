@@ -71,6 +71,7 @@ from datetime import datetime, timedelta, timezone
 from . import dead_pages, doubt, lineage, modelpool, page_set, page_store, plain, render, rolling, siblings, site_pages, store, verify, watch, writer
 
 DAILY_H = 20.0              # a page that supports a stored deal is due again this soon: the next morning's run sees it
+RUN_H = 6.0                # about as long as a morning's run: a page due within it is read in it (12-24: 5.5 h)
 HELD_CHECK_H = 24 * 7       # hash-only re-check of a no_offer_stored site
 HELD_HOLD_H = 24 * 30       # ... which keeps it out of the cell sweep this long after each check
 HELD_REREAD_H = 24 * 14.0   # LLM re-read of a held site
@@ -960,19 +961,21 @@ def rereads_pending(con) -> set[str]:
 
 
 def targets(con, due_only: bool = True, now: datetime | None = None) -> list[dict]:
-    """Pages to read this run: every enrolled or linked venue page (due by its next_due, or all), most overdue first,
+    """Pages to read this run: every enrolled or linked venue page (due by its next_due within RUN_H, or all; one
+    that rests after a refusal not before it is due: asked in its rest it would wait another), most overdue first,
     with a head start (DEAL_HEAD_START_D) for one that carries an active deal or waits for its extraction; then the
     held no_offer_stored sites whose weekly hash check or fortnightly LLM re-read is due (re-reads capped at
     HELD_REREAD_CAP a run: a site past the cap waits for a later run). Pages with a requested re-read (page_reread)
     come first, due or not, marked `forced`."""
     now = now or datetime.now(timezone.utc)
-    iso = now.isoformat(timespec="seconds")
+    until = (now + timedelta(hours=RUN_H)).isoformat(timespec="seconds")
     pages = [dict(r) for r in con.execute(
         "SELECT url, owner, next_due FROM page_watch WHERE scope='venue' AND outcome != 'screened_none' AND owner IS NOT NULL "
-        + ("AND COALESCE(next_due, '') <= ? " if due_only else "") + "ORDER BY julianday(next_due) - "
+        + ("AND (COALESCE(next_due, '') <= ? OR next_due <= ? AND outcome NOT IN ('refused', 'skipped')) " if due_only
+           else "") + "ORDER BY julianday(next_due) - "
         f"{DEAL_HEAD_START_D} * (COALESCE(needs_extract, 0) OR EXISTS (SELECT 1 FROM deal_refresh r JOIN deals d "
         "USING(deal_id) WHERE r.url=page_watch.url AND d.status='active'))",
-        (iso,) if due_only else ())]
+        (now.isoformat(timespec="seconds"), until) if due_only else ())]
     cut = (now - timedelta(hours=HELD_CHECK_H)).isoformat(timespec="seconds")
     rcut = held_reread_cut(now)
     held, n_reread = [], 0

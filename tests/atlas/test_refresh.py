@@ -1328,6 +1328,26 @@ def test_pages_with_a_deal_or_unread_offers_get_a_head_start_and_no_page_waits_f
     assert got == ["never", "old", "unread", "deal", "ended", "plain"], got
 
 
+def test_a_page_due_while_the_run_goes_on_is_read_in_it():
+    """(2026-12-24) A page read near the end of a run is due DAILY_H later, after the next run has begun: it waited for
+    the run after that. The held sites keep their week, and a refused page its whole rest: next_due is when it ends."""
+    con = fresh_db()
+    now = datetime(2026, 12, 1, 11, tzinfo=timezone.utc)
+    read = now - timedelta(days=1) + timedelta(hours=5.5)            # the last page of yesterday's run (12-24's took 5.5 h)
+    for name, due in (("late", read + timedelta(hours=refresh.DAILY_H)), ("tomorrow", now + timedelta(hours=refresh.DAILY_H))):
+        con.execute("INSERT INTO page_watch (url, scope, owner, outcome, next_due) VALUES (?, 'venue', 'node/1', 'new', ?)",
+                    (f"https://bar.test/{name}", due.isoformat(timespec="seconds")))
+    for outcome in ("refused", "skipped"):
+        con.execute("INSERT INTO page_watch (url, scope, owner, outcome, next_due) VALUES (?, 'venue', 'node/1', ?, ?)",
+                    (f"https://rest.test/{outcome}", outcome, (now + timedelta(hours=2)).isoformat(timespec="seconds")))
+    held = now - timedelta(hours=refresh.HELD_CHECK_H - 1)
+    con.execute("INSERT INTO page_watch (url, scope, owner, outcome, error, checked_at) VALUES ('https://bar.test/held', "
+                "'venue', 'node/1', 'screened_none', 'no_offer_stored', ?)", (held.isoformat(timespec="seconds"),))
+    con.commit()
+    got = [t["url"].rsplit("/", 1)[1] for t in refresh.targets(con, now=now)]
+    assert got == ["late"], got
+
+
 if __name__ == "__main__":
     tests = [(k, f) for k, f in list(globals().items()) if k.startswith("test_") and callable(f)]
     only = sys.argv[1:]

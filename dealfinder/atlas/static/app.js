@@ -242,11 +242,12 @@
     var chain = d.chain === true && o.chainBadge;
     // find mode: the row's own label when its group is not plainly "the thing you asked for, on now / later"
     var glabel = d.group && ["everyday", "menu_price", "whole_pie", "venue_match", "gated", "walk_in"].indexOf(d.group) >= 0 && d.label && !d.note ? d.label : "";
-    if (gates.length || d.code || d.note || chain || d.shown_before || d.other_site || glabel) {
+    if (gates.length || d.code || d.note || chain || d.shown_before || d.other_site || glabel || d.not_said) {
       var ul = el("ul", "badges");
       ul.setAttribute("aria-label", "Conditions");
       if (d.shown_before) { ul.appendChild(el("li", "badge note", "Shown before")); }
       if (d.other_site) { ul.appendChild(el("li", "badge note", "Reported by another site")); }
+      if (d.not_said) { ul.appendChild(el("li", "badge note", d.not_said.charAt(0).toUpperCase() + d.not_said.slice(1))); }
       if (chain) { ul.appendChild(el("li", "badge chain", "Chain offer")); }
       if (d.code) { ul.appendChild(el("li", "badge code", "code " + d.code)); }
       if (d.note) { ul.appendChild(el("li", "badge note", d.note === "venue match" ? "Venue match: the deal does not name it" : d.note)); }
@@ -258,6 +259,7 @@
     // 3. how we know (the server's words, as they are), where to look, and why it is here
     var meta = el("div", "meta");
     var label = String(d.trust_label || "");
+    if (d.not_said) { label = label.replace(/ it(?= \(|$)/, " the deal"); }     // "does not say halal ... mentions it": not the diet
     var checked = shortDate(d.last_checked);
     if (checked && !/(^|[\s,])checked /.test(label)) { label += (label ? " · " : "") + "last checked " + checked; }
     meta.appendChild(el("span", "trust" + (d.trust === "reported" ? " reported" : ""), label));
@@ -512,15 +514,16 @@
       restore(keep);
       state.sig = sig;
     }
-    els.hint.hidden = !res.hint;
-    els.hint.textContent = said(res.hint);
+    var hint = [res.diet_note, res.hint].filter(Boolean).join(" ");
+    els.hint.hidden = !hint;
+    els.hint.textContent = said(hint);
     syncUrl();
 
     var excluded = state.shown.length > 0 || state.paged;
     var any = deals.length || also.length || chains.length;
     var chainRows = chains.length + deals.concat(also).filter(function (d) { return d.chain === true; }).length;
     // (2026-11-24) answers come from the store at once: nothing is searched while the page waits, so no polling
-    var askLead = String(res.say || "").split(". ")[0];
+    var askLead = String(res.say || "").replace(res.diet_note || "", "").trim().split(". ")[0];
     els.results.setAttribute("aria-busy", "false");
     if (res.exhausted) {
       setStatus("quiet", res.say || "No more deals nearby; that's everything we have for this area.", "",
@@ -640,6 +643,12 @@
     els.place.select();
   }
 
+  function refused(body) {
+    if (body.error === "ambiguous_place" && choosePlace(body)) { return; }
+    els.place.focus();
+    noPlace(body, typeof body.message === "string" ? body.message : "");
+  }
+
   // ---------- the request ----------
   // qs: the query without `wait`. opts: poll (background refresh), different ("Show more"), retried (one automatic
   // retry used), shout, first ({qs, body}: a short first answer, shown unless this wider ask holds more),
@@ -686,9 +695,9 @@
             return setStatus("note", "One moment", "Too many requests from this connection; trying again shortly.", true);
           }
           if (r.status === 400) {
-            if (r.body.error === "ambiguous_place" && choosePlace(r.body)) { return; }
-            els.place.focus();
-            return noPlace(r.body, msg);
+            var place = new URLSearchParams(qs).get("place");
+            if (place && !/^place_lookup/.test(r.body.error || "")) { state.bad = { place: place, body: r.body }; }
+            return refused(r.body);
           }
           if (r.status >= 500 && !opts.retried) {                // one quiet retry before asking the person
             state.timer = setTimeout(function () { run(qs, { poll: opts.poll, different: opts.different, retried: true, shout: opts.shout }); }, RETRY_5XX_MS);
@@ -750,6 +759,8 @@
 
   function search() {
     state.fix = null;
+    // a place the server refused is not asked again when the words or a button change
+    if (state.placeText && state.bad && state.bad.place === state.placeText) { return refused(state.bad.body); }
     var p = new URLSearchParams();
     if (state.placeText) { p.set("place", state.placeText); }      // a typed place stays a typed place (and keeps its name)
     else if (state.lat !== null) { p.set("lat", state.lat.toFixed(5)); p.set("lon", state.lon.toFixed(5)); }
@@ -803,7 +814,13 @@
       return setStatus("note", "Where should we look?", "Type a neighborhood, an address or a city, or use your location.");
     }
     if (state.pin && text === state.pin && state.lat !== null) { return newSearch(); }   // the place they already picked
+    if (/^((near|around) )?(me|us|here|nearby|my (current )?location|current location)[.!?]*$/i.test(text)) {   // no place to send
+      state.lat = state.lon = null; state.placeText = state.pin = "";
+      return fail("Where are you?", "Press “Use my location”, or type a city and state or a ZIP code.", "note");
+    }
     state.lat = null; state.lon = null; state.label = ""; state.placeText = text; state.pin = "";
+    var point = /^(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)$/.exec(text);        // "32.22, -110.97" is the point itself
+    if (point) { state.lat = +point[1]; state.lon = +point[2]; state.placeText = ""; state.pin = text; }
     state.shown = []; state.paged = false;
     els.where.classList.remove("ask");
     search();

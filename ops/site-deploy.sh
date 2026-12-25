@@ -8,10 +8,12 @@
 # Order: the store is read first and a thin store (< geopages.FLOOR listed NYC deals) stops the build; then the live
 # API documents; then the pages are written into data/bot-site/; then the output is checked; only then `wrangler
 # deploy` (static assets, Workers free tier). Any failure exits non-zero before the deploy, and the last good deploy
-# stays live. The Cloudflare token comes from the login Keychain (service cloudflare-site-token, account deals-api;
+# stays live. Exit 90: nothing crashed, but the store holds too little for the site (a minimum below or in the build).
+# The Cloudflare token comes from the login Keychain (service cloudflare-site-token, account deals-api;
 # docs/VERIFIED-BOT.md) and is passed in the environment of the wrangler process only.
 #
 #   SITE_DEPLOY_DRY_RUN=1   build and check, do not deploy
+#   SITE_DEPLOY_OFFLINE=1   with a dry run: this checkout answers for the API, no network (the trial build in ops/ship.sh's checks)
 #   SITE_MIN_NYC_PAGES=N    fewer NYC pages than N: do not deploy (default 20)
 #   SITE_MIN_CITY_PAGES=N   fewer city pages (/<state>/<city>) than N: do not deploy (default 100)
 #   SITE_DEPLOY_BUSY_EXIT=N exit code when another run holds the lock (default 0; ops/ship.sh waits and tries again)
@@ -35,22 +37,23 @@ zmodload zsh/system
 zsystem flock -t 0 "$LOCK" || { log "another run holds $LOCK; skipping"; exit "${SITE_DEPLOY_BUSY_EXIT:-0}"; }
 
 log "build start ($(git log --oneline -1 | cut -c1-60))"
-.venv/bin/python -m dealfinder.geopages build --out "$OUT"
+.venv/bin/python -m dealfinder.geopages build ${SITE_DEPLOY_OFFLINE:+--offline} --out "$OUT"
 
 # the output check: the hub, the sitemap entries and enough neighbourhood pages
 n=$(ls "$OUT"/nyc/*.html 2>/dev/null | wc -l | tr -d ' ')
 [[ -s "$OUT/nyc.html" && -s "$OUT/index.html" && -s "$OUT/llms.txt" ]] || { log "missing pages in $OUT"; exit 1; }
 grep -q "<loc>https://dealsapi.dev/nyc</loc>" "$OUT/sitemap.xml" || { log "sitemap lacks /nyc"; exit 1; }
-(( n >= MIN )) || { log "only $n NYC pages (min $MIN); not deploying"; exit 1; }
+(( n >= MIN )) || { log "only $n NYC pages (min $MIN); not deploying"; exit 90; }
 c=$(find "$OUT"/[a-z][a-z] -name "*.html" 2>/dev/null | wc -l | tr -d " ")
-[[ -s "$OUT/cities.html" ]] && (( c >= MIN_CITY )) || { log "only $c city pages (min $MIN_CITY); not deploying"; exit 1; }
+[[ -s "$OUT/cities.html" ]] || { log "missing cities.html in $OUT"; exit 1; }
+(( c >= MIN_CITY )) || { log "only $c city pages (min $MIN_CITY); not deploying"; exit 90; }
 # the /nyc map: its data (rebuilt with the pages) must parse and hold venues; its script and library must be there
 for f in nyc/deals.json nyc/areas.json nyc/landmarks.json assets/map.js assets/maplibre-gl-worker.mjs us.json assets/near.js style.css; do
   [[ -s "$OUT/$f" ]] || { log "missing $f in $OUT"; exit 1; }
 done
 mv=$(.venv/bin/python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["counts"]["venues"])' "$OUT/nyc/deals.json") \
   || { log "nyc/deals.json does not parse"; exit 1; }
-(( mv >= 100 )) || { log "nyc/deals.json holds only $mv venues; not deploying"; exit 1; }
+(( mv >= 100 )) || { log "nyc/deals.json holds only $mv venues; not deploying"; exit 90; }
 big=$(find "$OUT" -type f -size +24M | head -1)
 [[ -z "$big" ]] || { log "$big is over the Workers static-asset cap (25 MiB a file); not deploying"; exit 1; }
 files=$(find "$OUT" -type f | wc -l | tr -d ' ')

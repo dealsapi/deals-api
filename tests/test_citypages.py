@@ -174,7 +174,7 @@ def test_dropping_one_row_drops_the_page():
 def test_floor_refuses_a_thin_store():
     try:
         C.inputs(_model())                                 # one city against FLOOR_CITIES = 5
-    except RuntimeError as ex:
+    except C.D.ThinStore as ex:
         assert "floor" in str(ex)
     else:
         raise AssertionError("too few cities must stop the build")

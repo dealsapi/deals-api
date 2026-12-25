@@ -451,8 +451,8 @@ def links_html(m: dict) -> str:
 def inputs(m: dict) -> dict:
     """What geopages.geo_inputs merges in: the pages, a line for the home and coverage pages, the llms.txt section."""
     if len(m["pages"]) < FLOOR_CITIES:
-        raise RuntimeError(f"only {len(m['pages'])} cities clear the bar (floor {FLOOR_CITIES}): the store looks "
-                           "wrong; not building")
+        raise D.ThinStore(f"only {len(m['pages'])} cities clear the bar (floor {FLOOR_CITIES}): the store looks "
+                          "wrong; not building")
     files = {c["path"].lstrip("/") + "/deals.json": G.dump(map_data(c)) for c in m["pages"] if c["path"] in MAPS}
     return {"extra_pages": pages(m), "extra_files": files, "geo_links": links_html(m), "llms_extra": llms_section(m),
             "geo_places": [(c["path"], c["name"]) for p in BIG for c in m["pages"] if c["path"] == p]}

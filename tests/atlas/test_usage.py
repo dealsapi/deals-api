@@ -234,6 +234,19 @@ def test_k_is_the_smallest_span_bound_and_needs_enough_cost():
         assert usage.k_estimate(rows) == (0.07, "ATLAS_USAGE_PCT_PER_USD")
 
 
+def test_an_early_reset_starts_a_new_week_for_the_split():
+    """(2026-12-22) The counter fell from 97 to 0 with the same reset time. Cost before it is not in the new reading,
+    and no span runs across it. A span of the pipeline alone sets K, however much chats used later."""
+    h = lambda n: T0 - timedelta(hours=n)                                   # noqa: E731
+    rows = [row(h(60), 900.0, util=50.0), row(h(50), 1000.0, util=97.0), row(h(40), 0, util=0.0),
+            row(h(30), 100.0, util=4.0), row(h(20), 0, util=40.0)]          # 4 points over $100, then 36 of chats
+    with env():
+        assert usage.k_estimate(rows)[0] == 0.04
+        m = usage.meter(now=T0, do_probe=False, rows=rows)
+    assert m["pipeline_usd"] == 100.0 and m["pipeline_pct"] == 4.0 and m["interactive_other_pct"] == 36.0, m
+    assert m["window_start"] == usage._z(h(40))
+
+
 def test_no_reading_and_a_stale_window():
     with env():
         m = usage.meter(now=T0, do_probe=False, rows=[row(T0 - timedelta(hours=2), 5.0)])

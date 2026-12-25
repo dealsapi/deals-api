@@ -507,7 +507,7 @@ function drawAnswer() {                          // V in the shape of a city's d
     const p = by.get(key), on = (d.when || {}).status === "on_now";
     if (on) p.st = 3;
     p.ids.push(String(d.id || "").slice(0, 8));
-    p.hits.push([{ t: d.title || "", h: (d.when || {}).text || "", u: /^https?:/.test(src) ? src : "", ck: String(d.last_checked || "").slice(0, 10) }, on ? 3 : 2]);
+    p.hits.push([{ t: d.title || "", h: [(d.when || {}).text, d.not_said].filter(Boolean).join(" · "), u: /^https?:/.test(src) ? src : "", ck: String(d.last_checked || "").slice(0, 10) }, on ? 3 : 2]);
   }
   V = [...by.values()];
   closeCard(); setHoverPin(null);

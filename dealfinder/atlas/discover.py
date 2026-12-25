@@ -3661,6 +3661,7 @@ _LINK_SKIP = re.compile(r"cater|private|part(?:y|ies)|reserv|gift|career|jobs|or
 _DEALISH_SLUG = re.compile(r"happy|special|deal|lunch|brunch|menu|dinner|drink|food|event|breakfast|dessert|wine|"
                            r"cocktail|kids|late|offer|promo|weekly|bar|beer|oyster|taco|tuesday", re.I)
 _write_lock = __import__("threading").Lock()
+_warm_lock = __import__("threading").Lock()
 _sweep_lock = __import__("threading").Lock()
 
 # A page "clearly lists a deal" when an offer word sits within a few lines of a price or discount AND of a day or time.
@@ -6854,6 +6855,24 @@ def _branch_conflict(d: dict, venue: dict, names: list[str], multi: bool = True)
     return not any(w in mine or any(w in t or t in w for t in mine) for w in words)
 
 
+def _read_surroundings(con, checked: list[tuple]) -> None:
+    """(2026-12-24) What the write phase asks of each venue's surroundings (streets, towns, neighbours, its site's other
+    branches) is read into its keepers (other_location._context_memo, tiers._branch_ctx_memo) before the write lock is
+    taken: reading it held the store for up to 20 s. One thread at a time, as under the lock. Reads only."""
+    from . import other_location, tiers
+    want = {(venue["venue_id"], tiers.site_key(e["url"])): e["url"] for d, venue, ev, _t, _w in checked
+            if venue and not d.get("_reject") for e in ev if e.get("kind") == "venue_site" and e.get("url")}
+    for (vid, site), url in want.items():
+        try:
+            with _warm_lock:
+                v = other_location.venue_of(con, vid)
+                other_location._context_memo(con, v, url)
+                if site:
+                    tiers._branch_ctx_memo(con, v, site)
+        except Exception:  # noqa: BLE001 - the write phase reads it again and answers for a failure row by row
+            continue
+
+
 def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[float, float] | None = None,
            brand_key: str | None = None, prior: list[dict] | None = None, ended_refs: list[str] | None = None,
            expire: bool = True, also_found: set[str] | None = None, capture: bool = True) -> dict:
@@ -7218,6 +7237,8 @@ def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[f
     existing_cache: dict[str, list[dict]] = {}
     this_run: dict[str, list[dict]] = {}       # owner -> rows stored by this run (with deal_id), for same-offer folding
     to_capture: dict[str, dict] = {}
+    if scope == "venue":
+        _read_surroundings(con, checked)
     _write_lock.acquire()
     try:
         for d, venue, ev, trust, want_prices in checked:

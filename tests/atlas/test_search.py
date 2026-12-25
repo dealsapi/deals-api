@@ -999,6 +999,7 @@ def test_two_offers_from_one_sentence_are_one_row():
     S.same_sentence([a, b, dup, other_window])
     assert [s["deal_id"] for s in a["_sibs"]] == ["b"], a.get("_sibs")
     assert "_sibs" not in other_window and [s["deal_id"] for s in dup.get("_sibs", [])] == ["a"]
+    assert json.dumps(a) and a["_sibs"][0]["deal"] == {k: v for k, v in b.items() if k != "_sibs"}     # no circle
     t = S.join_offers(S.tidy_title(a["title"]), [S.tidy_title(b["title"])])
     assert t == "25% off appetizers and $6 pints of beer during Thursday pint night", t
     assert S.join_offers("$2 off tots", ["$5 off pitchers of beer"]) == "$2 off tots; also $5 off pitchers of beer"

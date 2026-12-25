@@ -27,7 +27,7 @@ Layer, outermost first:
   rotating IPs can't take the whole process.
 - request limits: body <= 64 KB (MCP_MAX_BODY) and read within BODY_TIMEOUT_S (default 10 s, else 408); URL query
   <= 8 KB; only GET/HEAD on web routes, POST/DELETE on /mcp (GET /mcp is 405: stateless JSON mode has no SSE stream
-  to resume), POST only on /v2/tools/{name} (one tool call, the same body limit).
+  to resume), POST on /v2/tools/{name} (one tool call, the same body limit; a GET is a 405 with a working link).
 - slow headers: GuardedH11Protocol closes a connection whose request headers aren't complete HEADER_TIMEOUT_S
   (default 10 s) after it opened or after the previous response; uvicorn has no header-read timeout of its own.
 - security headers on every response (CSP, no framing by other sites, nosniff, Referrer-Policy);
@@ -369,7 +369,8 @@ class Harden:
             # closes (Fable r9 must-fix 4: held streams pin uvicorn's concurrency slots), so only POST/DELETE
             # POST /v2/tools/{name}: one tool call with a JSON body (the one registry, dealfinder/tools.py)
             is_call = path.startswith("/v2/tools/")
-            allowed = ("POST", "DELETE") if is_mcp else ("POST",) if is_call else ("GET", "HEAD")
+            # (2026-12-24) a GET on a tool reaches web.api_tool_get, which answers 405 with a link that works
+            allowed = ("POST", "DELETE") if is_mcp else ("POST", "GET", "HEAD") if is_call else ("GET", "HEAD")
             if method not in allowed and not (method == "OPTIONS" and self.public and path.startswith(CORS_PATHS)):
                 accept = headers.get("accept", "").lower()
                 if is_mcp and self.public and method in ("GET", "HEAD") and "text/html" in accept and "text/event-stream" not in accept:

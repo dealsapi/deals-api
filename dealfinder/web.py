@@ -90,8 +90,12 @@ def _reject_unknown(p, which: str, path: str, tip: str = "") -> None:
 
 
 # (2026-12-21) spellings other map APIs use, read as ours on GET /v2/deals. Only exact synonyms: `radius` has no unit, so it
-# stays a 400 whose tip names radius_m
+# stays a 400 whose tip names radius_m. (2026-12-24) near (the MCP tool's name for the location) and the other words for it
+# are place (only alone: sent once and with no lat or lon), and "lat,lon" written there is the point
 SYNONYMS = {"lng": "lon", "long": "lon", "longitude": "lon", "latitude": "lat"}
+PLACE_WORDS = ("near", "location", "city", "zip", "address")
+LOCATION_WORDS = frozenset(SYNONYMS) | frozenset(PLACE_WORDS) | {"state", "zipcode", "zip_code", "postal_code", "postcode", "coordinates"}
+_POINT = re.compile(r"\s*(-?\d{1,3}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)\s*")
 
 
 def _friendly(params) -> dict:
@@ -102,11 +106,35 @@ def _friendly(params) -> dict:
     for theirs, ours in SYNONYMS.items():
         if theirs in p and ours not in p:
             p[ours] = p.pop(theirs)
+    sent = getattr(params, "getlist", lambda k: [params[k]])
+    for word in PLACE_WORDS:
+        if word in p and not {"place", "lat", "lon"} & set(p) and len(sent(word)) == 1:
+            p["place"] = p.pop(word)
+    point = _POINT.fullmatch(p.get("place") or "")
+    if point and "lat" not in p and "lon" not in p:
+        del p["place"]
+        p["lat"], p["lon"] = point.groups()
     n = str(p.get("limit") or "").strip()
     if n.isascii() and n.isdigit() and len(n) <= 6:
         from .atlas.search import MAX_LIMIT       # the engine's own cap, so the two cannot drift apart
         p["limit"] = str(min(int(n), MAX_LIMIT))
     return p
+
+
+def _example() -> str:
+    """A whole GET /v2/deals link that answers, for an error to show."""
+    from .devsite import EXAMPLE_QS
+    return f"{BASE}/v2/deals?{EXAMPLE_QS}"
+
+
+def _oops(request, message: str, status: int) -> HTMLResponse | None:
+    """The same error as a small page, for a browser that asks for HTML; None for a program."""
+    if "text/html" not in request.headers.get("accept", "").lower():
+        return None
+    r = _page("Deals API", message, f"<h1>Deals API</h1><p>{_e(message)}</p><p>{_a(BASE + '/app', 'Search for deals')}</p>",
+              "/app", noindex=True)
+    r.status_code, r.headers["Cache-Control"] = status, "no-store"
+    return r
 
 
 def _e(v) -> str:
@@ -196,15 +224,24 @@ async def api_v2_deals(request: Request):
     p = _friendly(request.query_params)
     # never silently dropped: the MCP tool rejects them too
     tip = "The radius is radius_m, in metres. " if {"radius", "radius_mi", "radius_km", "distance"} & set(p) else ""
+    if LOCATION_WORDS & set(_ignored(p, "v2")):
+        tip += f"The location is one of place (a city with its state, a neighbourhood or a ZIP) or lat and lon: {_example()} . "
     _reject_unknown(p, "v2", "/v2/deals", tip + "Put a cuisine, an item or a price cap in q, e.g. q=sushi under $15.")
     fmt = V.enum(p.get("format"), "format", {"json", "text"}, "json")
     q, client = V.text(p.get("q"), "q", 300), V.text(p.get("client"), "client", 128)
     about = {k: p.get(k) for k in who.KEYS}
-    res = await asyncio.to_thread(V.deals_near, lat=p.get("lat"), lon=p.get("lon"), place=p.get("place"), q=q,
-                                  when=p.get("when"), radius_m=p.get("radius_m"), limit=p.get("limit"),
-                                  exclude=p.get("exclude"), client=client, wait=p.get("wait"), default_wait=25,
-                                  fields=p.get("fields"), everyday=p.get("everyday"), context=p.get("context"),
-                                  **about)
+    try:
+        res = await asyncio.to_thread(V.deals_near, lat=p.get("lat"), lon=p.get("lon"), place=p.get("place"), q=q,
+                                      when=p.get("when"), radius_m=p.get("radius_m"), limit=p.get("limit"),
+                                      exclude=p.get("exclude"), client=client, wait=p.get("wait"), default_wait=25,
+                                      fields=p.get("fields"), everyday=p.get("everyday"), context=p.get("context"),
+                                      **about)
+    except V.NoLocation as e:
+        message = f"{str(e).rstrip('.')}. Example: {_example()}"
+        page = _oops(request, message, 400)
+        if page:
+            return page
+        raise V.BadInput(message) from None
     if res.get("next"):                 # absent on the last page: nothing more to ask for
         from . import growth        # the tag goes on to the next page: a tagged ask stays one (/privacy)
         res["next"] = _next_url(res["next"], q=q, client=client, ref=growth.carried_ref(request.url.query), **about)
@@ -1065,6 +1102,13 @@ async def tools_json(request: Request):
     return JSONResponse(T.tools_json(_PUBLIC, BASE), headers=HDR)
 
 
+async def api_tool_get(request: Request):
+    """GET /v2/tools/{name}: still a 405 (a tool is called by POST), now saying so with a link that does answer."""
+    message = f"a tool takes a POST with its arguments as a JSON body; to search by link, GET {_example()}"
+    return _oops(request, message, 405) or JSONResponse(
+        {"error": "method_not_allowed", "message": message}, status_code=405, headers={**NO_STORE, "Allow": "POST"})
+
+
 async def api_tool_call(request: Request):
     """POST /v2/tools/{name}: call one tool with its arguments as a JSON object. The same tool the MCP server runs,
     by name, so the answer is the MCP tool's answer (its text parsed as JSON); a tool error is a 400 with its words."""
@@ -1159,6 +1203,7 @@ def register(mcp):
                      ("/.well-known/api-catalog", on_site), ("/.well-known/ai-catalog.json", on_site),
                      ("/v2/ontology", api_v2_ontology),   # public too (owner decision 2026-12-04)
                      ("/v2/object/{type}/{id:path}", api_v2_object),
+                     ("/v2/tools/{name}", api_tool_get),   # before the hood pages, whose three parts would take it
                      *([] if _PUBLIC else [("/v2/query", api_v2_query)]),   # public: the owner's decision, pending
                      ("/{city}/{hood}/{topic}", page_hood)]:
         mcp.custom_route(path, methods=["GET"])(fn)

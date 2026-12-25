@@ -59,6 +59,10 @@ def unsupported_answer(e: BadInput, place_text: str | None = None) -> dict:
     return {"mode": "unsupported_area", "error": "unsupported_area", "say": say, "message": str(e)}
 
 
+class NoLocation(BadInput):
+    """The ask said nowhere to search (none sent, or "near me" without a position): GET /v2/deals adds an example link."""
+
+
 def text(v, name: str, maxlen: int = MAX_STR, required: bool = False) -> str | None:
     if v is None or (isinstance(v, str) and not v.strip()):
         if required:
@@ -139,7 +143,7 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
     if _NOT_A_PLACE.search(t):
         raise BadInput(f"{name} is not a place name: use letters, digits, spaces and , . ' - # & / only")
     if _VAGUE_PLACE.match(t.strip(" .!?")):
-        raise BadInput(f"{name} must name a place. For 'near me', send the device's lat and lon (we cannot know where "
+        raise NoLocation(f"{name} must name a place. For 'near me', send the device's lat and lon (we cannot know where "
                        "the user is).")
     from .atlas import zcta as _zcta
     zip5 = _zcta.zip_ask(t)
@@ -541,11 +545,12 @@ def deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None,
     """_deals_near (below), and (2026-12-14, atlas/ask_read.py) when it is the outer call of an ask in a serving
     process, the reads it queued of venue sites due one: `read_on_ask` (and a sentence in `say` when the ask named
     that venue)."""
-    from .atlas import ask_read as _AR
+    from .atlas import ask_read as _AR, free_from as _FF
     h = _AR.begin()
     try:
-        out = _deals_near(lat, lon, place, q, when, radius_m, limit, exclude, client, wait, default_wait, fields,
-                          everyday, context, _max_radius_m, group, group_size, family)
+        with _FF.asking() as free:
+            out = _FF.told(_deals_near(lat, lon, place, q, when, radius_m, limit, exclude, client, wait, default_wait,
+                                       fields, everyday, context, _max_radius_m, group, group_size, family), free)
     except BaseException:
         if h is not None:
             _AR.SEEN.reset(h[0])
@@ -608,7 +613,7 @@ def _place_in_ask(q: str) -> tuple[str | None, str | None]:
         return _place_in_ask(f"{tail[1]} in {tail[2]}")      # ("happy hour Evanston, Chicago" too)
     if not ptxt:
         if parsed.get("near_me"):
-            raise BadInput("'near me' needs the device's coordinates: send lat and lon, or name a place")
+            raise NoLocation("'near me' needs the device's coordinates: send lat and lon, or name a place")
         return None, q
     city = _pl.read_loose(ptxt)
     if prep == "at" and city and city["place"] and city["head"]:
@@ -679,12 +684,13 @@ def _deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None
     Blocking (a store read, and a place lookup when q or place names one): call it off the event loop. Raises
     BadInput."""
     from .atlas import search as S, places as _places
-    from .atlas import intent as I
+    from .atlas import intent as I, free_from as _FF
     q = text(q, "q", 300)
-    context = text(context, "context", 300)
+    context = _FF.take(text(context, "context", 300))
     lat, lon = number(lat, "lat", -90, 90), number(lon, "lon", -180, 180)
     if (lat is None) != (lon is None):
         raise BadInput("pass both lat and lon, or neither")
+    q = _FF.take(q, lat, lon)
     about = _who_for(group, group_size, family)
     intent, label = None, None
     place_note: dict = {}
@@ -705,7 +711,7 @@ def _deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None
             # a follow-up with no position: the place the previous ask named ("tacos in East Village", then "and drinks?")
             ptxt = I.parse(context, datetime.now(timezone.utc), fuzzy=False).get("place")
         if not ptxt:
-            raise BadInput("pass lat and lon, or place (a neighbourhood, city or ZIP)")
+            raise NoLocation("pass lat and lon, or place (a neighbourhood, city or ZIP)")
         lat, lon, label = resolve_place(ptxt, info=place_note)
     elif text(place, "place", 120):
         # a position AND a place: the place is where to search, and the position says which place of that name is
@@ -818,6 +824,13 @@ def _row_fits(d: dict, q: dict) -> bool:
 
 @_one_market_event
 def query_deals(query, default_wait: float = 0, _now=None, _max_radius_m: float = 8000) -> dict:
+    """_query_deals (below), its rows that do not state an asked diet labelled (atlas/free_from.py)."""
+    from .atlas import free_from as _FF
+    with _FF.asking() as free:
+        return _FF.told(_query_deals(query, default_wait, _now, _max_radius_m), free)
+
+
+def _query_deals(query, default_wait: float = 0, _now=None, _max_radius_m: float = 8000) -> dict:
     """The typed query tool (MCP query_deals, GET /v2/query): a query in ontology ids (atlas/query.py: place or point,
     moment, dish ids with a relation filter, facets, price cap, venues and chains to keep or leave out, tier, trust),
     validated and run by atlas.search, the one engine. Returns only rows that fit, and every row that fits:
@@ -1242,7 +1255,7 @@ def near_filter(f) -> tuple[dict, dict]:
                                "first; when fewer than the page match, rows whose cuisine is not stated follow, "
                                "labelled")
     if out.get("diet"):
-        notes["diet"] = "only rows that say the diet; rows that state no diet are not considered"
+        notes["diet"] = "rows the deal's words or the place's map entry tag with the diet; a row whose own words do not state it says so in its label"
     if out.get("avoid"):
         notes["avoid"] = "rows that state the condition are left out; a row that states none is kept"
     return out, notes
@@ -1452,15 +1465,16 @@ def deals_near_v2(near=None, q=None, filter=None, radius_mi=None, at=None, limit
     from .atlas import search as S
     # (review of 2026-12-09) the trace says which read served the ask: graph.db's, or the store's own when the graph
     # read fell back, and why (search.READ_NOTES, one note per read)
-    from .atlas import ask_read as _AR
+    from .atlas import ask_read as _AR, free_from as _FF
     notes: list = []
     tok = S.READ_NOTES.set(notes)
     tok_rings = S.RINGS.set({})        # (2026-12-22) a wider circle reads only what it adds
     tok_here = S.ALSO_HERE.set(True)   # (2026-12-14) a place's other offers on at the moment ride on its row
     h = _AR.begin()            # (2026-12-14) read on ask: the venues every search of this ask touched, queued at the end
     try:
-        out = _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, default_wait, _now, hint, lat,
-                             lon, place, here, location, when, next_, loose_filter)
+        with _FF.asking() as free:
+            out = _FF.told(_deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, default_wait, _now,
+                                          hint, lat, lon, place, here, location, when, next_, loose_filter), free)
     except BaseException:
         if h is not None:
             _AR.SEEN.reset(h[0])
@@ -1570,7 +1584,9 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
     # the ask: that chain's offers at its nearest branches (the typed `brand` key), the other words read on top
     # ("Chili's happy hour"); never nearby deals of other places in its stead (docs/DECISIONS.md, 2026-12-10: "Brand
     # and venue names in deals_near")
+    from .atlas import free_from as _FF
     q_sent, brand = q, None
+    q = _FF.take(q, loc_in.get("lat"), loc_in.get("lon"))
     if q and not typed.get("brand") and typed.get("chain") != "local":
         from .atlas import brand_ask as _B
         brand = _B.brand_in_words(q)
@@ -1770,9 +1786,11 @@ def _brand_answer(brand: dict, res: dict, out: dict, rad: dict, r_mi, used_mi: f
     """(2026-12-10) The answer to a brand ask: its offers (the typed rows as they are), or, with none in the circle,
     a plain "no current <brand> offer within N miles", the brand's nearest mapped branch when one is, and up to three
     nearby alternatives in `also`, each labelled as not the brand. Returns the radius note, if any."""
-    from .atlas import brand_ask as B, store as A
+    from .atlas import brand_ask as B, free_from as _FF, store as A
     name = brand["name"]
-    what = f"{name} offer" + (f" for '{brand['asks']}'" if brand.get("asks") else "")
+    ruled = [*_FF.ASK.get()["free"], *_FF.ASK.get()["unread"]]
+    what = f"{name} offer" + (f" for '{brand['asks']}'" if brand.get("asks") else "") + \
+        (f" that does not name {' or '.join(ruled)}" if ruled else "")
     loc = out.get("location") or {}
     first_mi = RADIUS_LADDER_MI[0]
     res["match"] = {"brand": name, "said": brand["said"], "offers": n}

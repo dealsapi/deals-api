@@ -8,6 +8,7 @@ area of its own.
 import _nomodel  # noqa: F401  first: no test reaches a model (tests/atlas/_nomodel.py)
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -15,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_search as T  # noqa: E402  (its stubs and helpers; registers the temp DB before atlas is imported)
 
 from dealfinder import public as V  # noqa: E402
-from dealfinder.atlas import intent  # noqa: E402
+from dealfinder.atlas import intent, ontology  # noqa: E402
 
 S = T.S
 HERE = (37.2000, -93.3000)           # an area of this file's own
@@ -53,6 +54,47 @@ for did in (ID_BURG, ID_THAI, ID_NOC, ID_MIN, ID_HH, ID_SOCIAL, ID_LATEPP, ID_LU
     T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
                   (did, T.store.now_iso(), T.store.now_iso()))
 T.con.commit()
+
+
+def test_an_allergy_word_is_answered_never_dropped_in_silence():
+    for run in (lambda q: V.deals_near_v2(near=NEAR, q=q, at=AT), lambda q: V.deals_near(lat=HERE[0], lon=HERE[1], q=q, when=AT)):
+        plain, out = run("dinner"), run("dairy free dinner")
+        assert out["say"].startswith("None of these deals is said to be dairy free; deals that name dairy, or a dish usually made with it, are left out."), out["say"]
+        rows = [d for k in ("deals", "chains", "also") for d in out.get(k) or []]
+        assert rows and all("not said to be dairy free" in d["label"] and d["not_said"] for d in rows)
+        assert ID_BURG[:8] in str(plain["deals"]) and ID_BURG[:8] not in str(rows)          # the cheeseburger
+        assert not out.get("match") and "diet_note" not in plain
+        odd = run("allergic to pad thai dinner"), run("dinner, nickel allergy")
+        assert ID_THAI[:8] not in str(odd[0].get("deals")) and "pad thai free" in odd[0]["say"], odd[0]["say"]
+        assert odd[1]["say"].startswith("We could not check these deals for nickel.") and odd[1]["deals"][0]["not_said"]
+    n = V.deals_near_v2(near=NEAR, q="dairy free dinner", at=AT, limit=1)
+    assert n["next"]["q"] == "dairy free dinner"                                            # page 2 says it too
+    assert "not said to be dairy free" in V.deals_near_v2(next_=n["next"])["deals"][0]["label"]
+
+
+def test_a_diet_tag_copied_from_the_venue_never_makes_a_deal_fit():
+    # the map says the place has gluten free food; its half-price pizza does not. Every way to ask, now and on another day
+    here = (38.4000, -95.3000)
+    v = T.venue(here, 100, 50, "Pizzeria Tag", amenity="restaurant", website="https://tag.example")
+    at = T.on_weekday(here, 1, 17)
+    ids_ = [T.deal(v, "Half-price pizza", cats=("food",), start="11:00", end="22:00"),
+            T.deal(v, "$19 touchdown favorites", cats=("food",), days=[3], start="11:00", end="22:00")]
+    T.con.executemany("INSERT OR IGNORE INTO tags VALUES (?,?,?)", [(i, "diet", x) for i in ids_ for x in ontology.DIETS] + [(i, "onto", "1") for i in ids_])
+    T.con.commit()
+    near_ = {"lat": here[0], "lon": here[1]}
+    for diet in ontology.DIETS:
+        outs = [V.deals_near_v2(near=near_, at=at, filter={"diet": [diet]}), V.deals_near_v2(near=near_, at=at, q="pizza", filter={"diet": [diet]}),
+                V.deals_near_v2(near=near_, at=at, q=f"{diet} lunch"), V.deals_near_v2(near=near_, at=at, q=f"{diet} deals"),
+                V.deals_near(lat=here[0], lon=here[1], q=f"{diet} dinner", when=at), V.query_deals({"near": near_, "diet": [diet], "at": at})]
+        assert any(o.get("deals") for o in outs[:2]), diet
+        for n, o in enumerate(outs):
+            for k in ("deals", "chains", "also", "alternatives"):
+                for d in o.get(k) or []:
+                    assert f"the deal is not said to be {diet}" in d["label"], (diet, n, d)
+            assert diet not in str([g["label"] for g in o.get("groups") or []]).lower(), (diet, n, o["groups"])
+            said = o["say"].lower()
+            assert re.match(rf"no(ne)? .*{diet}", said), (diet, n, said)
+            assert not re.search(rf"(?<!be )(?<!no )(?<!known )\b{diet}\b(?! deals? (known|on))", said.split(". ", 1)[-1]), (diet, n, said)
 
 
 def test_filter_audience_is_the_group_ask():

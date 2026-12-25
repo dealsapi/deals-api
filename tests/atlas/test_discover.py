@@ -6048,6 +6048,57 @@ def test_excerpt_keeps_a_priced_happy_hour_list_without_hours():
     assert "olives" not in D.deal_signal(f"port $12 happy hour olives $5 {dinner} {far} {lunch}")
 
 
+def test_a_venues_surroundings_are_read_before_the_write_lock():
+    """(2026-12-24) Reading the streets, towns and neighbours of a venue took up to 15 s of a 20 s hold of the store's lock."""
+    from dealfinder.atlas import other_location as OL, tiers
+    reset()
+    add_venue("node/90", "Desmonds Tavern", website="https://desmonds.example")
+    PAGES.clear()
+    PAGES["https://desmonds.example/"] = "<p>Taco Tuesday: $3 tacos every Tuesday from 4pm to 9pm at Desmonds Tavern</p>"
+    raw = dict(deal(title="Taco Tuesday: $3 tacos, 4-9pm", days=[1], start_time="16:00", end_time="21:00",
+                    items=[{"name": "tacos", "price": 3, "regular_price": None}],
+                    evidence=[{"url": "https://desmonds.example/", "kind": "venue_site", "quote": "$3 tacos every Tuesday from 4pm to 9pm",
+                               "source_date": None}]),
+               venue_name="Desmonds Tavern", address="", venue_website="https://desmonds.example")
+    under, real = [], (OL.context, tiers.branch_ctx)
+    for memo in (OL._CTX, tiers._BCTX):
+        memo.clear()
+
+    def watched(fn):
+        def call(*a, **k):
+            under.append((fn.__name__, D._write_lock.locked()))
+            return fn(*a, **k)
+        return call
+    OL.context, tiers.branch_ctx = map(watched, real)
+    try:
+        out = D.ingest("cell:x:drinks", [raw], scope="venue", today="2026-11-09", centre=(LAT, LON), expire=False)
+    finally:
+        OL.context, tiers.branch_ctx = real
+    assert out["n_stored"] == 1, out
+    assert sorted(under) == [("branch_ctx", False), ("context", False)], under
+
+    # one venue's lookup fails: its row is stored and held (writer._check_stored), the other venue's goes its usual way
+    add_venue("node/91", "Marlow Taproom", website="https://marlow.example")
+    PAGES["https://marlow.example/"] = "<p>Taco Tuesday: $3 tacos every Tuesday from 4pm to 9pm at Marlow Taproom</p>"
+    other = dict(raw, venue_name="Marlow Taproom", venue_website="https://marlow.example",
+                 evidence=[dict(raw["evidence"][0], url="https://marlow.example/")])
+
+    def broken(con, venue, url):
+        if venue["venue_id"] == "node/90":
+            raise ValueError("a map file cut short")
+        return real[0](con, venue, url)
+    OL._CTX.clear()
+    OL.context = broken
+    try:
+        out = D.ingest("cell:x:drinks", [raw, other], scope="venue", today="2026-11-09", centre=(LAT, LON), expire=False)
+    finally:
+        OL.context = real[0]
+    assert out["n_stored"] == 2, out
+    crashed = [r[0] for r in store.connect().execute("SELECT d.venue_id FROM hold h JOIN deals d ON d.deal_id=h.subject_id "
+                                                     "WHERE h.why LIKE 'write check crashed%'")]
+    assert crashed == ["node/90"], crashed
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

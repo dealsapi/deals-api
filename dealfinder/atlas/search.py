@@ -50,6 +50,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from .. import who as _who
+from . import free_from as _free_from
 from . import answer_fit as _fit
 from . import chain_offers as _chain_offers
 from . import conditions as _conditions
@@ -540,7 +541,7 @@ def _terms(title: str) -> set[str]:
 
 
 def same_sentence(deals: list[dict]) -> None:
-    """Sets `_sibs` ([{deal_id, title}]) on each venue deal that has other offers from the same sentence of the same
+    """Sets `_sibs` ([{deal_id, title, deal}]) on each venue deal that has other offers from the same sentence of the same
     page, same days and hours, same tier (see the notes above). Called once on the read path (_read_graph)."""
     groups: dict = {}
     cand: list = []
@@ -577,7 +578,8 @@ def same_sentence(deals: list[dict]) -> None:
                 if not theirs or theirs & used or (hh and (o.get("deal_type") == "happy_hour" or
                                                           str(o.get("title") or "").lower().startswith("happy hour"))):
                     continue
-                sibs.append({"deal_id": o["deal_id"], "title": o.get("title")})
+                sibs.append({"deal_id": o["deal_id"], "title": o.get("title"),
+                             "deal": {k: v for k, v in o.items() if k != "_sibs"}})      # a copy: two rows never hold each other
                 used |= theirs
             if sibs:
                 d["_sibs"] = sibs
@@ -1085,13 +1087,13 @@ def _read_graph(lat: float, lon: float, radius_m: float, default_state: str | No
     if copies:
         deals = [d for d in deals if d["deal_id"] not in copies]
         own = [d for d in own if d["deal_id"] not in copies]
-    same_sentence(own)
     # the deal's typed time windows, the read path of every "when" decision (rank.window_views)
     _windows.attach(own, {i: c[3] for i, c in part.items() if c[3] is not None} if content is not None
                     else _windows.load(con, dids))
     # the deal's typed dish links, the read path of every dish ask (rank.dish_links, rank.dish_fit)
     _dishes.attach(own, {i: c[4] for i, c in part.items() if c[4] is not None} if content is not None
                    else _dishes.load(con, dids))
+    same_sentence(own)                               # after the dish links: a joined deal is kept with its own
     # (2026-12-06, atlas/conditions.py) the deal's typed conditions (minimum spend, audience, with a purchase, at the
     # bar, dine-in only, meal period): served on the row as `conditions` (_shape: conditions.for_row, which reads a
     # row with no fresh stored rows through the same rules); nothing on the ask path decides by them
@@ -5011,6 +5013,10 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
                 return False                         # exclude.offers: no row that offers the dish at all
             return not tr or _rank.trust_kind(d) in tr
         keep = lambda ds: [d for d in keep_t(ds) if _typed_ok(d)]  # noqa: E731
+        deals_all = keep(deals_all)
+    if (_asked := _free_from.ASK.get()) and (_asked["free"] or _asked["unread"]):     # "dairy free": no row that names cheese
+        keep_f = keep
+        keep = lambda ds: [d for d in keep_f(ds) if not _free_from.names_it(d)]  # noqa: E731
         deals_all = keep(deals_all)
     if parsed.get("group_size"):                     # offers whose own terms exclude that many people
         keep_p = keep

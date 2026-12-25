@@ -292,25 +292,35 @@ def _job_of(r: dict) -> str:
     return r.get("job") or "other"
 
 
+def windows(rows: list[dict]) -> list[list[dict]]:
+    """The ledger cut into weekly windows: a new one begins where the reset time changes or the counter falls back
+    (2026-12-22 18:17Z: from 97 to 0 with the same reset time, four days early). Pure."""
+    out, high, reset = [[]], 0.0, None
+    for r in rows:
+        u, at = r.get("util_pct"), r.get("resets_at")
+        if u is not None and at:
+            if reset is not None and (at != reset or u <= high - K_MIN_PTS):
+                out.append([])
+                high = 0.0
+            high, reset = max(high, u), at
+        out[-1].append(r)
+    return out
+
+
 def k_bounds(rows: list[dict]) -> list[float]:
     """Upper bounds on K from spans between ledger readings: Delta(util) / pipeline cost in the span, for spans with
-    at least K_MIN_USD of cost and K_MIN_PTS points, inside one weekly window (same resets_at). Pure."""
+    at least K_MIN_USD of cost and K_MIN_PTS points, inside one weekly window. The readings are whole points, so only
+    the first call at each new point is an end of a span. (2026-12-24) Every such span counts: the lowest are the ones
+    in which nearly only the pipeline ran. Pure."""
     out = []
-    reads = [(i, r) for i, r in enumerate(rows) if r.get("util_pct") is not None and r.get("resets_at")]
-    cum, c = [], 0.0
-    for r in rows:
-        c += float(r.get("cost_usd") or 0) if r.get("step") != "probe" else 0.0
-        cum.append(c)
-    for a in range(len(reads)):
-        ia, ra = reads[a]
-        for b in range(len(reads) - 1, a, -1):     # the longest span from each start is enough
-            ib, rb = reads[b]
-            if rb["resets_at"] != ra["resets_at"]:
-                continue
-            cost, pts = cum[ib] - cum[ia], float(rb["util_pct"]) - float(ra["util_pct"])
-            if cost >= K_MIN_USD and pts >= K_MIN_PTS:
-                out.append(pts / cost)
-            break
+    for win in windows(rows):
+        ends, c = [], 0.0
+        for r in win:
+            c += float(r.get("cost_usd") or 0) if r.get("step") != "probe" else 0.0
+            if r.get("util_pct") is not None and r.get("resets_at") and (not ends or r["util_pct"] > ends[-1][0]):
+                ends.append((float(r["util_pct"]), c))
+        out += [(ub - ua) / (cb - ca) for i, (ua, ca) in enumerate(ends) for ub, cb in ends[i + 1:]
+                if ub - ua >= K_MIN_PTS and cb - ca >= K_MIN_USD]
     return out
 
 
@@ -348,6 +358,9 @@ def meter(now: datetime | None = None, do_probe: bool = True, rows: list[dict] |
     else:
         reset = next_reset(now)
     start = reset - timedelta(seconds=WEEK_S)
+    cut = windows(all_rows)
+    if reading and len(cut) > 1:
+        start = max(start, cut[-1][0]["_t"])       # (the counter fell back since: what was used before is not in it)
     win = [r for r in all_rows if start <= r["_t"] <= now]
     k, k_src = k_estimate(all_rows)
     by_job: dict[str, dict] = {}

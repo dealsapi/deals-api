@@ -191,6 +191,16 @@ def test_only_served_on_premises_rows_with_the_venues_own_page():
     assert "dn0" in ids                                     # the record with an address wins
 
 
+def test_a_row_with_nothing_to_eat_or_drink_is_not_listed():
+    con, served = _store()
+    G.MIN_VENUES, G.FLOOR = 2, 0
+    con.execute("UPDATE deals SET title = 'Free pool, Mon & Wed', items = '[{\"name\": \"pool\", \"price\": 0.0}]' WHERE deal_id = 'dn1'")
+    con.execute("UPDATE deals SET title = 'Free pool and $5 Modelo, Mon' WHERE deal_id = 'dn2'")
+    m = G.collect(con, NOW, _areas(), serving=served, menu_kind=NOT_A_MENU)
+    ids = {d["deal_id"] for p in m["pages"].values() for d in p["deals"]}
+    assert "dn1" not in ids and "dn2" in ids, ids
+
+
 def test_parts_share_a_page_and_thin_areas_go_to_the_borough():
     m = _model()
     assert set(m["pages"]) == {"testville"}, m["pages"].keys()
@@ -206,12 +216,32 @@ def test_floor_refuses_a_thin_store():
     G.MIN_VENUES, G.FLOOR = 2, 1000
     try:
         G.collect(con, NOW, _areas(), serving=served, menu_kind=NOT_A_MENU)
-    except RuntimeError as ex:
+    except G.D.ThinStore as ex:
         assert "floor" in str(ex)
     else:
         raise AssertionError("a store with too few rows must stop the build")
     finally:
         G.FLOOR = 0
+
+
+def test_only_a_thin_store_has_its_own_exit_code():
+    real = G.build
+    def stop(ex):
+        def build(*a):
+            raise ex
+        return build
+    try:
+        G.build = stop(G.D.ThinStore("only 3"))
+        assert G.main(["build"]) == G.D.THIN_EXIT == 90       # ops/ship.sh and ops/site-deploy.sh name the number
+        G.build = stop(RuntimeError("only 3"))
+        try:
+            G.main(["build"])
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("a crash stays a crash")
+    finally:
+        G.build = real
 
 
 def test_reads_no_request_or_demand_data():

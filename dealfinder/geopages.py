@@ -364,7 +364,10 @@ def listed(rows: list[dict]) -> set[str]:
 
 
 def _served(rows: list[dict], serving, menu_kind) -> list[dict]:
-    """The rows to list. serving, menu_kind: a test's own rules, both or neither."""
+    """The rows to list: never one with nothing to eat or drink (search's own rule: free pool, a massage). serving,
+    menu_kind: a test's own rules, both or neither."""
+    from .atlas import answer_fit
+    rows = [r for r in rows if not (answer_fit.event_rule_on() and answer_fit.not_food(r))]
     if serving is None and menu_kind is None:
         ok = listed(rows)
         return [r for r in rows if r["deal_id"] in ok]
@@ -425,7 +428,7 @@ def collect(con: sqlite3.Connection, now: datetime | None = None, areas: list[di
                  group=(a["borough"], a["base"]), nta=a["name"])
         deals.append(r)
     if len(deals) < FLOOR:
-        raise RuntimeError(f"only {len(deals)} listed NYC deals (floor {FLOOR}): the store looks wrong; not building")
+        raise D.ThinStore(f"only {len(deals)} listed NYC deals (floor {FLOOR}): the store looks wrong; not building")
     return model(deals, now)
 
 
@@ -1497,11 +1500,19 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--api", default=D.API)
     b.add_argument("--reports", default=D.REPORTS)
     sub.add_parser("stats", help="what a build would write (store only, no network, writes nothing)")
+    b.add_argument("--offline", action="store_true", help="a trial build: the API answers come from this checkout, not the live API")
     a = ap.parse_args(argv)
+    if a.cmd == "build" and a.offline:
+        D.answer_ourselves()
+        a.created = a.created or int(datetime.now(timezone.utc).timestamp())
     if a.cmd == "stats":
         print(json.dumps(stats(collect(_connect_ro())), indent=1))
         return 0
-    r = build(a.out, a.created, a.api, a.reports)
+    try:
+        r = build(a.out, a.created, a.api, a.reports)
+    except D.ThinStore as ex:
+        print(ex, file=sys.stderr)
+        return D.THIN_EXIT
     print(f"wrote {r['dir']}: {len(r['files'])} files; NYC pages {r['geo']['pages']} "
           f"({r['geo']['neighbourhoods']} neighbourhoods), {r['geo']['deals']} deals at {r['geo']['venues']} venues; "
           f"city pages {r['cities']['pages']} of {r['cities']['areas']} onboarded cities")

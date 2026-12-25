@@ -194,7 +194,7 @@ def test_pages_are_read_weekly_and_one_price_can_be_taken_down():
     T.con.execute("DELETE FROM price_seen")
     item = {"name": "beef pho", "printed": "Beef Pho", "price": 16.0, "section": None, "diet": [], "before": False, "meal": "dinner"}
     # not watched | read with no offers | grown to months | a deal's page, daily | refused, resting
-    was = (None, ("screened_none", 720), ("unchanged_hash", 720), ("unchanged_hash", 3), ("refused", 720))
+    was = (None, ("screened_none", 720), ("unchanged_hash", 720), ("unchanged_hash", refresh.RUN_H + 1), ("refused", 720))
     for k, w in enumerate(was):
         u = f"https://watch.test/{k}"
         page(v, u, TEXT + f" {k}", 2)
