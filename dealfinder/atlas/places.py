@@ -98,6 +98,47 @@ def _inside(rings: list, lat: float, lon: float) -> bool:
                for r in rings for (x1, y1), (x2, y2) in zip(r, r[1:] + r[:1])) % 2 == 1
 
 
+@lru_cache(maxsize=1)
+def _outlines() -> dict:
+    cities = json.loads((ROOT / "data" / "seed" / "city_bounds.json").read_text())["cities"].values()
+    return {(norm(c["name"]), c["state"]): c["rings"] for c in cities if c.get("rings")}
+
+
+def outline(name: str, state: str) -> list | None:
+    """The rings of a benchmark city's Census outline (data/seed/city_bounds.json), None for a smaller town."""
+    return _outlines().get((norm(name), state))
+
+
+def town_of(addr: str | None, lat: float, lon: float) -> str | None:
+    """"Tempe, AZ" for a venue: the town its address names, else the benchmark city's outline it lies in, else the one small
+    town whose middle it is in. None when none of them says."""
+    for part in reversed((addr or "").split(",")[1:]):
+        name = re.sub(r"\b[A-Z]{2}\b|\b\d{5}(?:-\d{4})?\b", " ", part).strip()
+        got = [t for t in find(name) if km(lat, lon, t["lat"], t["lon"]) <= 2 * t["r_km"] + 5] if name else []
+        if got:
+            return f"{got[0]['name']}, {got[0]['state']}"
+    around = [(t, outline(t["name"], t["state"])) for t in _near(lat, lon)]
+    got = [t for t, rings in around if rings and _inside(rings, lat, lon)] or \
+        [t for t, rings in around if not rings and km(lat, lon, t["lat"], t["lon"]) <= .6 * t["r_km"]]
+    return f"{got[0]['name']}, {got[0]['state']}" if len(got) == 1 else None
+
+
+def _near(lat: float, lon: float) -> list[dict]:
+    """The places that could hold the point, by their centre and size."""
+    return [t for ts in _table()["by_name"].values() for t in ts
+            if t["kind"] != "a" and abs(t["lat"] - lat) < .5 and km(lat, lon, t["lat"], t["lon"]) <= 2 * t["r_km"] + 1]
+
+
+@lru_cache(maxsize=512)
+def named_metro(name: str, state: str) -> list:
+    """The rings of the metro a city gives its name to ("Mesa, AZ": Phoenix-Mesa-Chandler, AZ), else []."""
+    for m in json.loads((ROOT / "data" / "seed" / "metros.json").read_text())["metros"]:
+        towns, _, states = m["name"].rpartition(", ")
+        if state in states.split("-") and norm(name) in map(norm, re.split(r"-+|/", towns)):
+            return m["rings"]
+    return []
+
+
 @lru_cache(maxsize=512)
 def _metro(lat: float, lon: float) -> list:
     return next((m for m in _metros() if _inside(m, lat, lon)), [])

@@ -117,8 +117,8 @@ class Screen:
                                              f"({','.join('?' * len(venue_ids))})", venue_ids)]
         by_site: dict = {}
         for v in rows:
-            by_site.setdefault(v["website"], []).append(v["venue_id"])
-        for url, vids in by_site.items():
+            by_site.setdefault(discover._site_key(v["website"]), (v["website"], []))[1].append(v["venue_id"])     # (as the reader)
+        for url, vids in by_site.values():
             host = url.split("://")[1].split("/")[0]
             primed = url in discover._HOME_KEPT
             self.calls.append({"url": url, "venue_ids": vids, "key": key, "label": label, "primed": primed,
@@ -1025,7 +1025,7 @@ def test_reread_of_a_named_list_keeps_its_order_and_takes_the_first_n():
 def test_reread_of_a_watched_site_only_adds_rows_and_pages():
     con = _watched_db()
     con.execute("INSERT INTO venues (venue_id, name, norm_name, amenity, lat, lon, cell, website, source) VALUES "
-                "('node/9', 'Off - Uptown', 'off', 'bar', 40.71, -73.95, ?, 'https://off.test/', 'osm')",
+                "('node/9', 'Off - Uptown', 'off', 'bar', 40.71, -73.95, ?, 'http://www.off.test', 'osm')",
                 (store.cell_of(40.71, -73.95),))
     con.commit()
     home0, hh0 = row(con, "https://off.test/"), row(con, "https://off.test/happy-hour")

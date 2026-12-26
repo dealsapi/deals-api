@@ -1251,6 +1251,19 @@ def group_fit(prof: dict, deal: dict, intent: dict) -> float:
     return GROUP_SINGLE if prof.get("single") else 1
 
 
+_TWO = re.compile(r"\bfor (?:two|2|a couple)\b(?! (?:hours?|days?|adults|large|pieces)\b)|\bcouples?\b(?! of\b)|\bdate[ -]nights?\b", re.I)
+
+
+def wrong_for_two(d: dict) -> bool:
+    """A row plainly wrong for a couple's night out: a kids' or family offer, or a fast-food or cafe chain's. Never one whose
+    title says it is for two."""
+    from . import chain_offers
+    v, title = d.get("venue") or {}, str(d.get("title") or "")
+    return not _TWO.search(title) and (
+        "kids" in profile(d)["made"] or bool(re.search(r"(?i)\bfamil(?:y|ies)\b(?![ -]style)", title)) or _who.party_range(d)[0] > 2 or
+        any(chain_offers.is_counter(k) for k in (d.get("brand_key"), v.get("brand_key"), v.get("branch_of"))))
+
+
 def _drinks_only(prof: dict) -> bool:
     food = "food" in prof["cats"] or prof["kinds"] & {"food", "coffee", "dessert"}
     return not food and bool(prof["alcohol"] or prof["kinds"] == {"drink"})
@@ -2150,29 +2163,59 @@ CHECK = "check before you go"
 
 _EXCEPT_HOLIDAYS = re.compile(r"\b(?:except(?:ing)?|excluding|excludes?|excl\.?|not|no|does not apply)\b[^.;]{0,40}?\bholidays?\b",
                               re.I)
+# (THATDAY: the asked holiday as the words name it; OTHERDAY: another one.) A day is left out only where a leaving-out
+# word reaches it through a plain list of days; anything less clear is unsure, and the warning stays
+_LEAVES = r"(?<!not )(?<!never )(?:except(?:ing|s|ed)?|exclud(?:es?|ing|ed)|excl\.?|closed|unavailable|no happy hours?|" \
+    r"(?:not|n't)(?: be)? (?:available|valid|offered|served|honou?red|applicable|apply|on))"
+_DAY_LIST = r"(?:[\s,:&/()]|(?<=\bp)\.|(?<=\bst)\.|\.{3}|\b(?:on|for|the|or|and|following|listed|select|certain|major|other|all|p|st|such as|like|includ\w+|" \
+    r"holidays?|OTHERDAY|easter|halloween|mlk|valentines?|day|eve|\w+'s)\b)*"
+_LEFT_OUT = re.compile(rf"\b{_LEAVES}(?:[^.;$%]{{0,80}}?\bholidays?\b)?{_DAY_LIST}\bTHATDAY\b"
+                       r"(?=\s*(?:$|[.;,()/&]|(?:and|or|with|through|at)\b))|"
+                       r"\bTHATDAY\W{0,3}(?:is |are |we are |we're )?(?:closed|excluded)\b(?=\s*(?:$|[.;,)!]))", re.I)
+_LEAVING_WORD = re.compile(r"\b(?:not|no|never|except\w*|exclud\w*|excl|closed|unavailable|blackout)\b|n't\b", re.I)
+
+
+def holiday_said(words: str, day: date) -> bool | None:
+    """What a page's own words say of the holiday `day`: True it runs ("half price on New Year's Eve"), False it does not
+    ("not available on Easter or New Year's Eve", "closed New Year's Day"), None they do not name it or are not clear."""
+    from .ontology import NAMED_DAYS, fold, named_day
+    said = NAMED_DAYS.sub(lambda m: "THATDAY" if (named_day(m[0], day) or (None,))[0] == day else "OTHERDAY",
+                          fold(words).replace("\u2019", "'"))
+    if "THATDAY" not in said:
+        return None
+    return False if _LEFT_OUT.search(said) else None if _LEAVING_WORD.search(said) else True
+
+
+def runs_on_holiday(deal: dict, day: date) -> bool | None:
+    """holiday_said of a deal: left out by its title or summary, else named by either. A title that names the day against
+    a summary that seems to leave it out is unsure."""
+    title = holiday_said(str(deal.get("title") or ""), day)
+    both = holiday_said(_said(deal), day)
+    return (None if title else False) if both is False else title or both
+
+
+def _said(deal: dict) -> str:
+    return f"{deal.get('title') or ''}. {deal.get('summary') or ''}"
 
 
 def holiday_doubt(deal: dict, day: date) -> str | None:
     """The holiday (ontology.json calendar: US federal holidays and the eves restaurants keep) that puts this deal in
-    doubt on `day`: a Monday-to-Friday deal, or one whose words except holidays. None otherwise, and outside the US."""
-    from .ontology import holiday_on, named_day
+    doubt on `day`: any deal, local or a chain's, not made for the day (2026-12-25). None outside the US."""
+    from .ontology import holiday_on
     name = holiday_on(day)
     if not name:
         return None
     country = [str(c).lower() for c in _jlist(_tags(deal).get("country"))]
     if country and "us" not in country:
         return None
-    days = _days(deal)
-    words = f"{deal.get('title') or ''}. {deal.get('summary') or ''}"
+    said = runs_on_holiday(deal, day)
     vf, vt = _date(deal.get("valid_from")), _date(deal.get("valid_to"))
     # (2026-12-21, atlas/one_day.py) a date taken from the page's list of coming days is no sign of either: the list
     # prints its Friday fish fry under December 25 too, and the place may be shut
     listed = "listed_date" in _basis(deal)
-    if (named_day(words, day) or (None,))[0] == day or (vf and vt and (vt - vf).days <= 7 and not listed):
+    if said or (said is None and vf and vt and (vt - vf).days <= 7 and not listed):
         return None      # made for the day ("half price on Thanksgiving dinner") or dated for this week: it runs
-    if listed:
-        return name
-    return name if (days and set(days) <= {0, 1, 2, 3, 4}) or _EXCEPT_HOLIDAYS.search(words) else None
+    return name
 
 
 def open_days_only(deal: dict, venue: dict | None) -> dict:
@@ -2316,10 +2359,15 @@ def time_status(deal: dict, venue: dict | None, now: datetime, ref: datetime | N
         out["fit"], out["minutes"] = min(out["fit"], FIT_ASSUMED_ON), None
     elif conflict and differs and out["status"] == "starts_soon":
         out["text"] += "; the listed opening hours differ"
-    # a weekday deal (or one that says "except holidays") on a holiday or holiday eve (ontology.json calendar): it may
-    # not run, so it is hedged the same way as a deal whose days are not listed, and says why
+    # (2026-12-25) on a holiday or holiday eve (ontology.json calendar) every deal not made for the day may not run: each
+    # carries the same warning (search._shape words it) and keeps its place. Only one whose words leave holidays out is
+    # hedged like a deal whose days are not listed
     hol = holiday_doubt(deal, s.date()) if out["status"] in ("on_now", "starts_soon", "later_today") else None
-    if nodays or hol:   # the source names no days (or the day is a holiday): nothing is "on now" or "today"
+    if hol:
+        if runs_on_holiday(deal, s.date()) is False:
+            return None                      # its own words say it does not run that day, or that the place is closed
+        out["holiday"] = hol
+    if nodays or (hol and _EXCEPT_HOLIDAYS.search(_said(deal))):    # nothing is "on now" or "today"
         st = out["status"]
         smin, emin = s.hour * 60 + s.minute, e.hour * 60 + e.minute
         span = "all day" if (e - s) >= timedelta(hours=23, minutes=59) else span_text(smin, emin)
@@ -2330,7 +2378,7 @@ def time_status(deal: dict, venue: dict | None, now: datetime, ref: datetime | N
             text = (f"{hours}; may not run on {hol}" if hours else
                     f"{run_days(deal, days, 'today')}, {unlisted_hours(deal)}; may not run on {hol}") if plain else \
                 f"{hours or 'hours not listed'}, {hol}: may not run on the holiday"
-            out["holiday"], out["certainty"] = hol, "unconfirmed"
+            out["certainty"] = "unconfirmed"
         text += "" if plain else f"; {CHECK}"
         window = "now" if st in ("on_now", "starts_soon") else "later" if st == "later_today" else "other"
         fit = {"now": FIT_UNCONFIRMED, "later": FIT_UNCONFIRMED * 0.6, "other": FIT_UNCONFIRMED * 0.4}[window]
@@ -2339,7 +2387,7 @@ def time_status(deal: dict, venue: dict | None, now: datetime, ref: datetime | N
         # (review of #79) `_standing`: where the window stood before the hedge (search._shape reads it for a listed
         # window on a holiday and drops it; never served)
         out = {**out, "status": "unconfirmed", "minutes": None, "text": text, "fit": round(fit, 3), "window": window,
-               "_standing": st}
+               **({} if nodays else {"_standing": st})}
         if ref is not None:
             out["shown"] = {"status": "unconfirmed", "minutes": None, "text": text}
         return out
@@ -3961,6 +4009,23 @@ def off_label(x: dict, now: datetime) -> str:
     return "not on for the rest of today"
 
 
+FAR_M = 16093         # ten miles
+
+
+def near_first(rows: list[dict]) -> list[dict]:
+    """(2026-12-25) No row over ten miles away stands above a nearer one usable that day: a family pizza offer 17 miles
+    out stood over a pizza place at 7. Such rows move to just after the last nearer usable row; the rest keep their
+    order. The callers leave it out where the ask names a place, a chain or a distance."""
+    dist = lambda x: x.get("_dist") or (x.get("venue") or {}).get("distance_m") or 0  # noqa: E731
+    usable = lambda x: x.get("at_status") != "conditional" and not off_day(x) and x.get("rank_tier") not in (  # noqa: E731
+        TIER_SIGNUP, TIER_REPEAT) and x.get("group") not in ("another_day", "gated", "menu_price")
+    far = [dist(x) > FAR_M for x in rows]
+    end = max((i + 1 for i, x in enumerate(rows) if not far[i] and usable(x)), default=0)
+    if not any(far[:end]):
+        return rows
+    return [x for x, f in zip(rows[:end], far) if not f] + [x for x, f in zip(rows[:end], far) if f] + rows[end:]
+
+
 def rank_all(deals: list[dict], ctx: dict | None = None) -> dict:
     """Score, filter, order and diversify ONCE. Nothing here depends on `limit`: callers take a prefix.
 
@@ -4516,6 +4581,14 @@ GATED_GATES = {"app", "loyalty", "membership", "card", "delivery_only", "new_cus
 # (owner, 2026-11-19) open to anyone with the chain's app or free rewards account: served as answers, labelled (`needs`);
 # a paid membership, a payment card, new members only, delivery and kids stay `gated`
 OPEN_GATES = {"app", "loyalty"}
+
+
+def limited(deal: dict) -> bool:
+    """Not everyone who walks in gets it: members, a named group, new customers, card holders, hotel guests, or on a condition."""
+    prof = profile(deal)
+    return bool(prof["signup"] or prof["cond"] or set(prof["gates"]) & (GATED_GATES - OPEN_GATES))
+
+
 # (2026-12-04, owner via the orchestrator, board #72) `menu_price` is last: a plain menu price ("$18 chargrilled burger":
 # what it costs, no offer) follows every advertised offer on the asked thing, the far ring's, another day's and the
 # conditional ones included. Until then it sat fourth, above real offers that were farther or on another day
@@ -4927,9 +5000,10 @@ def find_item_reject(deal: dict, prof: dict, intent: dict) -> str | None:
     if len(vname) >= 4:
         title = re.sub(re.escape(vname), " ", title, flags=re.I)
     # round 9: an add-on or upsell whose only price is the extra ("with a drink & chip for $3 more"), or a free
-    # staple with a purchase, answers nothing (a $12.95 lunch that also lists "+$2 steak" still does)
-    if (_UPSELL.search(title) and not _CONCRETE.search(_UPSELL.sub(" ", title))) or \
-            (prof["entries"] and all(e[4] for e in prof["entries"])):
+    # staple with a purchase, answers nothing (a $12.95 lunch that also lists "+$2 steak" still does). (2026-12-24) Not when
+    # the ask names the chain: Bareburger's "$1 side and drink with any burger, weekday lunch" is its lunch combo
+    if not intent.get("named_chain") and ((_UPSELL.search(title) and not _CONCRETE.search(_UPSELL.sub(" ", title))) or \
+            (prof["entries"] and all(e[4] for e in prof["entries"]))):
         return "add_on"
     if "free" in (intent.get("deal_types") or ()) and any(
             (pattern_for(a) or re.compile(rf"\b{re.escape(a)}s?\b", re.I)).search(m.group(1))
@@ -5621,6 +5695,8 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                     places = sorted(rows[i]["_slot"] for i in idx)      # (the chain's slot priority stays its own)
                     for i, x, sl in zip(idx, sorted((rows[i] for i in idx), key=pick), places):
                         rows[i], x["_slot"] = x, sl
+        if not ctx.get("far_ok"):
+            rows[:] = near_first(rows)
         # one business, one offer: a venue at most FIND_PER_VENUE times (once per group), a brand once per group and
         # twice in all; map entries that are one business count as one venue; the same offer twice is one row
         full: list[dict] = []

@@ -275,9 +275,11 @@ def test_midnight_all_day_until_close_wrapping_days_and_dates():
     assert R.time_status(dr, BAR, datetime(2026, 12, 25, 18)) is None
     nye = _deal("NYE $5 champagne 10pm-2am", None, "22:00", "02:00", valid_from="2026-12-31", valid_to="2026-12-31")
     assert _st(nye, datetime(2027, 1, 1, 1)) == "on_now" and R.time_status(nye, BAR, datetime(2027, 1, 1, 3)) is None
-    # holidays: a weekday deal on Thanksgiving is hedged, never asserted on
+    # holidays (the warning itself: search._shape)
     wk = _deal("Happy hour Mon-Fri 4-7pm", [0, 1, 2, 3, 4], "16:00", "19:00")
-    assert _st(wk, datetime(2026, 11, 26, 17)) == "unconfirmed" and _st(wk, datetime(2026, 11, 25, 17)) == "on_now"
+    # (2026-12-25) a weekday deal on Thanksgiving keeps its standing; one that leaves holidays out does not
+    assert _st(wk, datetime(2026, 11, 26, 17)) == _st(wk, datetime(2026, 11, 25, 17)) == "on_now"
+    assert _st({**wk, "title": "$5 wells, except holidays"}, datetime(2026, 11, 26, 17)) == "unconfirmed"
     # the second window crosses midnight too
     two = _deal("Late night: Thu 9pm-midnight, Fri-Sat 10pm-2am", [3], "21:00", "00:00")
     assert [(w["days"], w["crosses_midnight"]) for w in two["windows"]] == [([3], 0), ([4, 5], 1)], two["windows"]

@@ -4,8 +4,8 @@
 </h1>
 
 <p align="center">
-  <b>Restaurant and bar deals near you, for AI agents.</b><br>
-  A free MCP server and HTTP API. No key, no account.
+  <b>Food and drink deals, built for AI assistants and agents.</b><br>
+  A free restaurant deals API and MCP server. No key, no account.
 </p>
 
 <p align="center">
@@ -120,7 +120,8 @@ Every tool is `POST https://api.dealsapi.dev/v2/tools/{name}` with its arguments
 [tools.json](https://api.dealsapi.dev/tools.json) has the function definitions to hand to any model, and there's an
 [openapi.json](https://api.dealsapi.dev/openapi.json).
 
-Guides with code: [function calling](https://dealsapi.dev/guides/function-calling),
+Guides with code: [show deals beside a restaurant in your app](https://dealsapi.dev/guides/apps),
+[function calling](https://dealsapi.dev/guides/function-calling),
 [OpenAI Agents SDK](https://dealsapi.dev/guides/openai-agents), [LangChain](https://dealsapi.dev/guides/langchain).
 
 </details>
@@ -270,7 +271,7 @@ Disallow: /
 ## Say hi
 
 I'm Austin, and I build this. Building something with this? Tell me what you're making and what's missing: hello@dealsapi.dev.
-If it got a bar near you wrong, send the link and I'll fix it.
+If it got a restaurant near you wrong, send the link and I'll fix it.
 
 Bugs and ideas: open an issue. I can't take pull requests yet ([why](CONTRIBUTING.md)). Security problems go to
 support@dealsapi.dev, not in an issue ([policy](SECURITY.md)).

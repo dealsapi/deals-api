@@ -659,6 +659,14 @@ def test_one_lock_one_area_named_twice_and_the_cli():
     assert out["areas"][SPECS[3]]["status"] == "complete", out
     again = onboard.run_parallel([SPECS[3]], 2, stop_at="none", report_dir=str(TMP / "r4"))
     assert again["areas"][SPECS[3]] == {"skipped": "complete"}, again
+    # (2026-12-25) `jobs unreached` found sites to read in it: run again, once
+    from dealfinder.atlas import national
+    key = con.execute("SELECT area_key FROM onboarded_area WHERE status='complete'").fetchone()[0]
+    con.execute("UPDATE onboarded_area SET last_run_at='2026-12-01T00:00:00+00:00' WHERE area_key=?", (key,))
+    con.execute("INSERT INTO meta VALUES (?,?)", (f"reopen:{key}", store.now_iso()))
+    con.commit()
+    again = onboard.run_parallel([SPECS[3]], 2, stop_at="none", report_dir=str(TMP / "r4"))
+    assert again["areas"][SPECS[3]].get("status") == "complete" and not national.reopened(con), again
     # the command line: --areas "A; B" --parallel 2
     import argparse
     import contextlib

@@ -231,7 +231,8 @@ def test_a_dish_the_menus_print_is_no_venues_name():
         runs = S.dish_runs(None)
     finally:
         M._load = was
-    name = lambda q, d=runs: (S.venue_focus(q, vs, [], None, d) or {}).get("name")  # noqa: E731
+    # named=True: the dish rule alone, without everyday.describes
+    name = lambda q, d=runs: (S.venue_focus(q, vs, [], None, d, named=True) or {}).get("name")  # noqa: E731
     for q in ("chicken parm", "chicken parm deals", "fried calamari", "burrata"):
         assert name(q, frozenset()) and name(q) is None, q
     for q, n in (("Parm", "Parm"), ("parm happy hour", "Parm"), ("chicken at Parm", "Parm"), ("Fried Dumpling", "Fried Dumpling"),

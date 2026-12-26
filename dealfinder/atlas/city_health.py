@@ -90,7 +90,7 @@ def cause(stage: str, why: Counter) -> tuple[str, str | None]:
     return {
         "on the map": ("map tiles missing, or loaded before all venue sources were added", "relay-tiles"),
         "website known": ("no website found for these venues", "find-sites"),
-        "reachable": ("sites gave no answer when tried", "unreached"),
+        "reachable": ("sites gave no answer when tried", "unreached --backlog"),
         "readable": ("sites answer but cannot be used: " + ", ".join(f"{k} {n}" for k, n in why.most_common()
                                                                      if k not in UNREACHED)[:90],
                      None if theirs else "find-sites --stale"),

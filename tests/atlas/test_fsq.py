@@ -237,17 +237,15 @@ def test_backfill_over_loaded_tiles_and_dry_run():
     assert con.execute("SELECT COUNT(*) FROM venues WHERE source='fsq'").fetchone()[0] == 0     # rolled back
     r = fsq.backfill(con, release=REL, log=lambda *_: None)
     assert r["added"] == 1
-    # a second run replaces the first (undo, then apply): still one
     r = fsq.backfill(con, release=REL, log=lambda *_: None)
-    assert r["added"] == 1 and r["venues_removed"] == 1, r
+    assert r["added"] == 0, r
     assert con.execute("SELECT COUNT(*) FROM venues WHERE source='fsq'").fetchone()[0] == 1
 
 
 
 def test_site_finder_pins_survive_a_tile_rerun():
     """(2026-12-14, review of #256) A venue the layer added (no deal on it) whose stale site the site finder replaced
-    and renamed: the next replace_tile takes it back and re-adds it with the stale site and old name, and the finder's
-    pins are put back in the same transaction (apply_tile and backfill both run replace_tile)."""
+    and renamed: a rerun leaves both as they are."""
     from dealfinder.atlas import site_finder as F
     _fixture_extract()
     con = fresh_db(loaded=(V.tile_of(32.72, -117.16), V.tile_of(32.74, -117.15)))
@@ -298,8 +296,8 @@ def test_layers_apply_tile_runs_the_layer_when_on():
         layers.FSQ_AUTO = True
         r = layers.apply_tile(con, t)
         assert r["fsq"]["added"] == 1, r
-        r = layers.apply_tile(con, t)                     # a refresh of the tile replaces, never duplicates
-        assert r["fsq"]["added"] == 1 and r["fsq"]["venues_removed"] == 1, r
+        r = layers.apply_tile(con, t)                     # a refresh of the tile never duplicates
+        assert r["fsq"]["added"] == 0, r
         assert con.execute("SELECT COUNT(*) FROM venues WHERE source='fsq'").fetchone()[0] == 1
         layers.FSQ_AUTO = False
         assert "fsq" not in layers.apply_tile(con, t)
@@ -336,18 +334,14 @@ def test_undo_restores_lent_websites_cleans_orphans_and_recounts_brands():
         assert (con.execute("SELECT n_venues FROM brands WHERE brand_key=?", (bk,)).fetchone() or [0])[0] == 0
 
 
-def test_rerun_replaces_tile_by_tile_and_keeps_a_venue_a_deal_hangs_on():
+def test_rerun_never_writes_over_a_venue_on_file():
     _fixture_extract()
     t1, t2 = V.tile_of(32.72, -117.16), V.tile_of(32.74, -117.15)
     con = fresh_db(loaded=(t1, t2))
     fsq.backfill(con, release=REL, log=lambda *_: None)
-    con.execute("INSERT INTO deals (deal_id, scope, venue_id, title, trust, status) VALUES "
-                "('d1','venue','fsq/a','t','stated','active')")
     con.execute("UPDATE venues SET name='Bar A (renamed by hand)' WHERE venue_id='fsq/a'")
     con.commit()
-    r = fsq.replace_tile(con, t1, REL)
-    # the venue a deal hangs on is not deleted and not overwritten by the re-insert
-    assert r["venues_removed"] == 0 and r["added"] == 0, r
+    assert fsq.apply_tile(con, t1, REL)["added"] == 0
     assert con.execute("SELECT name FROM venues WHERE venue_id='fsq/a'").fetchone()[0] == "Bar A (renamed by hand)"
     assert con.execute("SELECT COUNT(*) FROM venue_facts WHERE venue_id='fsq/a' AND field='added'").fetchone()[0] == 1
 

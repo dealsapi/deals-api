@@ -3,11 +3,14 @@ guess"): a current own website for the independent venues of an onboarded area t
 website on file is dead, parked or another business's (venue_state 'no_website_on_file', or 'unreadable' for dead /
 parked / not_own_site). No LLM, no search API, no account.
 
-Two free candidate sources, measured on 300 seeded venues (150 no website, 100 dead, 50 wrong site) on 2026-12-04:
+Three free candidate sources, the first and last measured on 300 seeded venues (150 no website, 100 dead, 50 wrong site) on 2026-12-04:
   * overture  every Overture place in the cached food file of the venue's block (layers.CACHE, the same files the
               venue layer reads) within OVERTURE_R_M whose name resembles the venue's (layers._resembles), its own
               websites (layers._own_site). The layer itself lends a website only to its one confident match within
               80 m whose host carries the name (layers.apply_overture), so most of these were never tried.
+  * fsq       (2026-12-25) the website of the Foursquare record of the venue's name within layers.OVERTURE_M (the extract the
+              venue layer reads, atlas/fsq.py). The layer never replaces a website that failed its check. Kept only
+              with the street or phone on the site, as a guess is.
   * guess     up to MAX_GUESSES domains from the name ("casayari.com", "lacaletany.com", "eatasiabuffet.com"), only
               those whose name resolves in DNS are fetched.
 A one-search-per-venue web search found 4% (directories crowd the results) and the search APIs' terms forbid storing
@@ -235,6 +238,25 @@ def overture_candidates(v: dict) -> tuple[list[dict], bool]:
     return out, bool(near) and near[0][1]["status"] == "permanently_closed"
 
 
+def fsq_candidates(v: dict) -> list[dict]:
+    """[{url, method, ref, place}] the own websites of the Foursquare records near v under v's name, nearest first.
+    place: the record's street and phone, which the site may show where the map gives v none."""
+    from . import fsq
+    release = fsq.latest_local()
+    if not release:
+        return []
+    d, out = layers.OVERTURE_M / 80_000, []
+    tiles = {V.tile_of(v["lat"] + i * d, v["lon"] + j * d) for i in (-1, 1) for j in (-1, 1)}
+    for r in (r for t in tiles for r in fsq.places(release, t)):
+        m = store.haversine_m(v["lat"], v["lon"], r["lat"], r["lon"])
+        url = r["website"] or ""
+        url = url if not url or "//" in url else "http://" + url
+        if m <= layers.OVERTURE_M and layers._own_site(url) and V.name_score(v["name"], r["name"]) >= V.MATCH_MIN:
+            out.append((m, {"url": url, "method": f"fsq:{release}", "ref": f"{r['id']} {round(m)}m",
+                            "place": {"addr": r["addr"], "phone": r["phone"]}}))
+    return [c for _m, c in sorted(out, key=lambda x: x[0])]
+
+
 # ---------------------------------------------------------------------------------------------------- rebrands
 # (2026-12-14, docs/DECISIONS.md "Stale websites: the site finder follows a rebrand") a venue whose website on file is
 # stale often changed its name too: OSM's "Crust Pizzeria" (4653 Carmel Mountain Rd, San Diego) is Overture's
@@ -339,27 +361,34 @@ def _title(raw: str) -> str:
     return " ".join([m.group(1) if m else ""] + og)
 
 
+def _whole(name: str) -> set[str]:
+    """The whole name without "the", squashed, as a site may write it: "&" as "and" or dropped ("Sports Bar & Grill")."""
+    from .. import brands as B
+    n = _base_name(name)
+    return {x for x in (_sq(re.sub(r"^the\s+", "", y, flags=re.I)) for y in (B.norm_name(n), n)) if len(x) >= 4}
+
+
 def name_agrees(v: dict, url: str, final: str, raw: str) -> bool:
     """The venue's core name (4+ letters) is in the site's host (asked or landed on), or in its title / og:site_name
     on a page at most one path segment deep: a guide's venue page (thrillist.com/venue/drink/boston/bar/sullivans-tap,
-    an Overture 'website') carries the name in its title too."""
+    an Overture 'website') carries the name in its title too. (2026-12-25) A core that only says what kind of place it
+    is ("sushi" of Sushi House) is in any such place's title, China A Go Go's at the same address: the whole name then."""
     from urllib.parse import urlparse
-    c = core(v["name"])
-    if len(c) < 4:
-        return False
-    if c in _sq(host_of(final)) or c in _sq(host_of(url)):
+    from .. import brands as B
+    names = {c for c in (core(v["name"]),) if len(c) >= 4}
+    if all(w in V._DESCRIPTIVE or V._stem(w) in V._DESCRIPTIVE for w in B.core_name(_base_name(v["name"])).split()):
+        names = _whole(v["name"])
+    if any(c in _sq(host_of(u)) for c in names for u in (final, url)):
         return True
     depth = len([s for s in urlparse(final if re.match(r"^https?://", final or "", re.I) else url).path.split("/") if s])
-    return depth <= 1 and c in _sq(_title(raw))
+    return depth <= 1 and any(c in _sq(_title(raw)) for c in names)
 
 
 def full_name_on(name: str, url: str, final: str, raw: str) -> bool:
     """(2026-12-14) The WHOLE name (not its core: "Crust Pizzeria"'s core "crust" is in crustandbrew.com) in the
     site's host or its title / og:site_name: a site under a new name that still carries the old one is the old
     business's too, so the venue is not renamed. Pure."""
-    from .. import brands as B
-    full = _sq(re.sub(r"^the\s+", "", B.norm_name(_base_name(name))))
-    return len(full) >= 4 and (full in _sq(host_of(final)) or full in _sq(host_of(url)) or full in _sq(_title(raw)))
+    return any(c in _sq(x) for c in _whole(name) for x in (host_of(final), host_of(url), _title(raw)))
 
 
 async def _verify_all(cands: list[tuple[dict, dict]], deadline: float) -> dict:
@@ -442,8 +471,8 @@ def guess_ok(c: dict) -> bool:
     domain counts only with the venue's street or phone on its pages ('street'). A blind two-reader read of 100
     'placed' guesses (a town, neighbourhood, ZIP or area code only) found 23-24 the venue's own site, 35-39 another
     business or town (coyotecafe.com, Santa Fe NM, for Vista's Coyote Cafe on "Santa Fe"), the rest showing no
-    location at all; of 40 'street' guesses, every judged one was the venue's own."""
-    return not str(c.get("method") or "").startswith("guess") or c.get("evidence") == "street"
+    location at all; of 40 'street' guesses, every judged one was the venue's own. (2026-12-25) A Foursquare site too."""
+    return not str(c.get("method") or "").startswith(("guess", "fsq")) or c.get("evidence") == "street"
 
 
 def choose(v: dict, checked: list[dict]) -> tuple[dict | None, str]:
@@ -487,6 +516,8 @@ def find(con, rows: list[dict], city: str | None, wall_s: float = 1800.0, use_ov
             cs, cl = overture_candidates(v)
             if cl:
                 closed.add(v["venue_id"])
+            have = {layers.refused_key(c["url"]) for c in cs}
+            cs += [c for c in fsq_candidates(v) if layers.refused_key(c["url"]) not in have]
         old = host_of(v.get("website") or "") if (v.get("website") or "").strip() else ""
         cs = [c for c in cs if host_of(c["url"]) != old]
         per[v["venue_id"]] = cs
@@ -547,7 +578,8 @@ def find(con, rows: list[dict], city: str | None, wall_s: float = 1800.0, use_ov
         per = {vid: [c for c in cs if (vid, layers.refused_key(c["url"])) not in refused] for vid, cs in per.items()}
     # each candidate is judged with its own far_twin: the site is another venue's, far away (layers.far_twin); a
     # candidate under the venue's new name (alt_name) is judged under that name (page_verdict, name_agrees)
-    pairs = [({**by_id[vid], **({"name": c["alt_name"], "old_name": by_id[vid]["name"]} if c.get("alt_name") else {}),
+    pairs = [({**by_id[vid], **{k: x for k, x in (c.get("place") or {}).items() if x and not by_id[vid].get(k)},
+               **({"name": c["alt_name"], "old_name": by_id[vid]["name"]} if c.get("alt_name") else {}),
                "far_twin": layers.far_twin(con, vid, by_id[vid]["lat"], by_id[vid]["lon"], c["url"])}, c)
              for vid, cs in per.items() for c in cs]
     from .. import livefetch as lf
@@ -730,36 +762,6 @@ def keep_pins(con, rows: list[dict]) -> int:
         nm = pinned_name(p, r.get("name"))
         if nm != r.get("name"):
             r["name"], r["norm_name"], r["brand_key"] = nm, B.norm_name(nm), V.brand_key_for(nm)
-            n += 1
-    return n
-
-
-def reapply_pins(con, box=None) -> int:
-    """(2026-12-14) After an Overture layer run (layers.run / apply_tile: its undo drops and re-adds the venues it
-    added, with the record's stale website): each venue whose stored website is again the one the finder replaced
-    gets the finder's back, and a renamed venue its new name while the stored name is the old one. Only venues in
-    box (s, w, n, e) when given. Caller commits; returns how many were put back."""
-    from .. import brands as B
-    ids = None
-    if box:
-        ids = [r[0] for r in con.execute("SELECT venue_id FROM venue_facts WHERE layer=? AND field IN ('website','name') "
-                                         "AND venue_id IN (SELECT venue_id FROM venues WHERE lat BETWEEN ? AND ? AND "
-                                         "lon BETWEEN ? AND ?)", (LAYER, box[0], box[2], box[1], box[3]))]
-        if not ids:
-            return 0
-    n = 0
-    for vid, p in pinned(con, ids).items():
-        cur = con.execute("SELECT website, name FROM venues WHERE venue_id=?", (vid,)).fetchone()
-        if cur is None:
-            continue
-        w, prev = p.get("website", (None, None))[0], p.get("website_prev", (None, None))[0]
-        if w and prev and _same_site(cur[0], prev) and not _same_site(cur[0], w):
-            con.execute("UPDATE venues SET website=? WHERE venue_id=?", (w, vid))
-            n += 1
-        nm = p.get("name")
-        if nm and nm[0] and cur[1] == nm[1] and cur[1] != nm[0]:
-            con.execute("UPDATE venues SET name=?, norm_name=?, brand_key=? WHERE venue_id=?",
-                        (nm[0], B.norm_name(nm[0]), V.brand_key_for(nm[0]), vid))
             n += 1
     return n
 

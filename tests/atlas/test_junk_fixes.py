@@ -196,7 +196,7 @@ def test_a_repaired_swap_is_not_lent_again_by_the_next_relay():
     J.apply_swaps(con, p["rows"], log)
     assert con.execute("SELECT website FROM venues WHERE venue_id='node/3'").fetchone()[0] == \
         "https://www.facebook.com/theos/"
-    L.undo(con, "overture", V.tile_bounds(t))           # what apply_tile does before re-lending
+    L.undo(con, "overture", V.tile_bounds(t))           # the layer taken back, then laid again
     con.commit()
     out = L.apply_overture(con, [_place(3, "Theo's", ["http://www.theossandiego.com/"], LAT - 0.008),
                                  _place(1, "Taco Time", [CANADA])], "2026-11-18.0", V.tile_bounds(t), [])

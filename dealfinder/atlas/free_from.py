@@ -31,8 +31,8 @@ ALLERGENS = {
     "seafood": (r"sea[ -]?food", rf"seafood|{_FISH}|{_SHELL}", ()),
     "shellfish": (r"shell?[ -]?fish", rf"seafood|{_SHELL}", ("seafood",)),
     "fish": (r"fish", rf"seafood|{_FISH}", ("seafood",)),
-    "sesame": (r"ses[ae]m[ei]", r"sesame|tahini|hummus", ()),
-    "wheat": (r"wheat", r"wheat", ()),
+    "sesame": (r"ses[ae]m[ei]|tahini", r"sesame|tahini|hummus", ()),
+    "wheat": (r"wheat|flour(?! tort)", r"wheat", ()),
     "gluten": (r"glut[eio]n|glueten|c(?:o)?eliac", None, ()),        # a diet the engine knows: asked as "gluten free"
 }
 # the family a named member belongs to ("allergic to almonds"): its "free" covers the member
@@ -47,7 +47,8 @@ _NAMED = {"cheese": _CHEESE, "shrimp": r"shrimp|prawn|scampi|seafood", "prawn": 
                   r"carne asada|barbacoa|birria|short rib|pastrami|filet mignon", "chicken": r"chicken|wing",
           "pork": r"pork|bacon|ham|carnitas|al pastor|chorizo|prosciutto|pepperoni|sausage|ribs|hot ?dog|"
                   r"salami|pancetta|carbonara|blt|cubano?|brat(?:wurst)?|ramen"}
-_NAMED |= {"whey": _MILK, "casein": _MILK}
+_PORK = r"bacon|ham|sausage|pepperoni"
+_NAMED |= {"whey": _MILK, "casein": _MILK, **{p: _NAMED["pork"] for p in _PORK.split("|")}}
 _NAMED["red meat"] = rf"red meat|lamb|{_NAMED['beef']}|{_NAMED['pork']}"
 _NAMED["meat"] = rf"\w*meat\w*|turkey|duck|{_NAMED['chicken']}|{_NAMED['red meat']}"
 ALLERGENS |= {a: (rx, _NAMED[a], ()) for a, rx in (("pork", "pork"), ("beef", "beef"), ("red meat", "red meat"))}
@@ -57,7 +58,8 @@ _MADE_WITH = {
     "dairy": rf"pizza|calzone|stromboli|shake|nacho|lasagna|ravioli|burrata|cannoli|pesto|caesar|carbonara|ranch|gordita|chalupa|\w*mcmuffin|"
              rf"crunchwrap|{_BAKED}",
     "beef": r"luxe box|crunchwrap|gordita|chalupa|taco supreme|cravings box", "egg": rf"{_BAKED}|\w*mcmuffin|aioli|caesar|carbonara|benedict|meringue|pad thai|fried rice|ramen|grand slam",
-    "nut": r"pesto|baklava|nutella|marzipan|pad thai|satay|mole", "tree nut": r"pesto|baklava|nutella|marzipan",
+    "nut": r"pesto|baklava|nutella|marzipan|macaron|carrot cake|romesco|pad thai|satay|mole",
+    "tree nut": r"pesto|baklava|nutella|marzipan|macaron|carrot cake|romesco",
     "peanut": r"pad thai|satay|reese'?s|mole", "soy": r"ramen|sushi|hibachi|lo mein|pad thai|fried rice|stir[ -]?fry|kung pao|general tso'?s",
     "shellfish": r"paella|gumbo|jambalaya|cioppino|ceviche|california roll|pad thai", "fish": r"caesar|pad thai|cioppino|paella",
     "wheat": rf"\w*bread\w*|pizza|calzone|pasta|spaghetti|lasagna|ravioli|bagel|pretzel|pita|sandwich|\w*burger|ramen|udon|{_BAKED}"}
@@ -69,25 +71,42 @@ _WAYS = re.compile(r"\b(?:pescatarian|pescetarian|keto|paleo|low[ -]carb|whole ?
 # other foods people rule out: read where the wording is about eating, never in a bare "no onions"
 _OTHER = (r"corn|garlic|onion|mustard|strawberr(?:y|ie)|berr(?:y|ie)|kiwi|banana|avocado|tomato(?:e)?|potato(?:e)?|mushroom|bell pepper|"
           r"pepper|coconut|celery|lupin|cilantro|citrus|pineapple|mango|peach(?:e)?|apple|chocolate|cinnamon|garbanzo|chickpea|lentil|"
-          r"legume|bean|yeast|oat|rye|barley|msg|sulfite|pork|beef|red meat|meat|chicken|turkey|lamb|rice|honey|alliums?|nightshade")
+          r"legume|bean|yeast|oat|rye|barley|msg|sulfite|pork|beef|red meat|meat|chicken|turkey|lamb|rice|honey|alliums?|nightshade|" + _PORK)
 _CORE = "(?:" + "|".join([a[0] for a in ALLERGENS.values()] + list(_MEMBERS.values())) + ")"
 _FOOD = rf"(?:{_CORE}|{_OTHER})"
-_ANYWHERE = re.compile(rf"(?!sushi|sashimi|nigiri|poke|ceviche|lox)\b{_CORE}(?:e?s)?\b", re.I)      # (a dish is a wish)
+_WISH = r"(?!sushi|sashimi|nigiri|poke|ceviche|lox|(?<=ice )cream)"          # a dish is a wish
+_ANYWHERE = re.compile(rf"{_WISH}\b{_CORE}(?:e?s)?\b", re.I)
 _OTHERS = re.compile(rf"\b(?:{_OTHER})(?:e?s)?\b", re.I)
 _DISH = "(?:" + "|".join(re.escape(d) for d in sorted(ontology.DISH, key=len, reverse=True)
                          if d not in ("food", "drinks", "dessert", "alcohol", "appetizer", "breakfast item", "family meal", "kids meal")) + ")"
-_ALLERGY = r"\b(?:al+[eiu]r+[gj]\w*|al+eg(?:i[ceks]|y)\w*|al+er?ger[gi]\w*|algergi\w*|al{1,2}eric|intol+[ea]r\w*|ana?phyla\w*|epi[ -]?pens?)"
+_ALLERGY = r"\b(?:al+[eiu]r+[gj](?!i?olog|ists?\b)\w*|al+eg(?:i[ceks]|y)\w*|al+er?ger[gi]\w*|algergi\w*|al{1,2}eric|intol+[ea]r\w*|ana?phyla\w*|epi[ -]?pens?)"
 _PERSON = (r"(?:son|daughter|kids?|child(?:ren)?|wife|husband|partner|friends?|mom|dad|baby|toddler|boyfriend|girlfriend|brother|sister|roommate|"
            r"group|family|guests?|date|boss)")
 _ONE = rf"(?:me|us|him|her|them|someone|(?:my|our|his|her|the) (?:\w+ )?{_PERSON})"
-# An ask that carries one of these rules out every allergen it names, wherever it stands and however the foods are joined
-SIGNAL = re.compile(rf"{_ALLERGY}|\bceliac\b|\b(?:hives|rash)\b|\b(?:throat|mouth|lips?|tongue|face|skin)\b[^,.;]*\b(?:clos|swell|swoll|itch|tight|shut|tingl|puff)\w*|\bswelling\b|\bswells? (?:(?:me|us|him|her) )?(?:up|from|after|when|if)\b|"
-                    rf"\b(?:went|goes|go|ends?|ended|sent|sends|rushed|puts?|lands?|landed)\b[^,.;]*\b(?:er|e\.r\.|emergency room|hospital)\b", re.I)
-# ... and these do when they share their clause with a food ("can't eat after 9, oysters" is no such ask)
-MILD = re.compile(rf"\b(?:can'?t|cannot|can not|could ?n'?t|not able to|unable to) (?:eat|tolerate|digest|stomach|consume|have|do)\b(?! enough| just)|"
-                  rf"\b(?:do ?n'?t|does ?n'?t|do not|does not|must not|should ?n'?t|never|not) (?:eat|do|have|contain|include|use)(?:s|ing)?\b|\breact\w*(?: badly)? to\b|"
-                  rf"\bsensitiv\w+|\bavoid(?:s|ing)?\b|\b(?:stay|keep|steer)(?:s|ing)? (?:away from|clear of)\b|\b(?:sick|ill) (?:from|after|when|if)\b|"
-                  rf"\bmakes? {_ONE} (?:\w+ )?(?:sick|ill)\b|\bkills? {_ONE}|\b(?:upsets?|hurts?|bothers?) {_ONE}|\ba reaction\b", re.I)
+# Sure: an ask that carries one of these rules out every allergen it names, wherever it stands and however the foods are joined
+SIGNAL = re.compile(rf"{_ALLERGY}|\bceliacs?\b", re.I)
+# Harm: what a food did to a person's body. It counts with a person in its clause, and a food there or before it
+_SOMEONE = re.compile(rf"\b(?:i|i'\w+|im|me|my|we|us|our|he|him|his|she|her|them|they|someone|ended up|landed|{_PERSON})\b", re.I)
+_WARD = r"(?:er|e\.r\.|emergency room|hospital)\b"
+HARM = re.compile(rf"\bhives\b(?! of)|\brash(?:es)?\b(?! (?:guard|decision|of))|\bswell(?:s|ed|ing|(?= (?:up|when|from|if|with)))\b|\bswoll\w+|\b(?:itch|tingl|vomit|puk(?:e|ing)|barf|wheez|chok|bloat|diarrh|asthma|inhaler|anaph|faint|collaps|poison)\w*|"
+                  rf"\b(?:my|his|her|our|their|{_PERSON}(?:'?s)?) (?:\w+ )?(?:throat|airways?|mouth|lips?|tongue|face|skin|hands?|stomach|tummy|gut|belly|body|bowels?|chest|eczema)\b(?![^,.;]*\b(?:water|growl|rumbl|happ|full|empty|crav|want|need|hungr))|"
+                  rf"\bthr(?:ow|ows|ew|owing) (?:\w+ )?up\b|\bkeep (?:\w+ )?down\b|\bright through {_ONE}|\bdoubled over\b|\bbr(?:eak|eaks|oke|eaking) (?:{_ONE} )?out\b(?! (?:of|the|laugh))|\brun\w* to the (?:bathroom|toilet)\b|"
+                  rf"\b(?<!close )(?<!next )(?:to|in|at) (?:the )?{_WARD}|\b(?:can'?t|cannot|could ?n'?t|stop\w*|trouble|hard to|struggl\w+ to) breath\w*|\b(?:die[sd]?|dying)\b(?! (?:for|to|of hunger))|\bkill(?:s|ed)?\b(?! (?:for|an?|some|time|it|my \w*(?:crav|hung))\w*\b)|"
+                  rf"\b(?:ma[dk]es?|making|g[ei]ves?|gave|gets?|got|causes?|triggers?|from|after|when|if)\b[^,.;]*\b(?:sick|ill|nause\w+|queasy|migraines?|headaches?|heartburn|reflux|cramp\w*|gas|gassy|pains?|pass out)\b(?! of)|\b(?:sick|ill) (?:from|off|after|when|if)\b|"
+                  rf"\b(?:upset|hurt|bother|wreck|destroy|mess|ruin|trigger|poison)(?:s|es|ed)?\b(?: up)? {_ONE}\b|n[o']?t (?:agree|sit (?:well|right)) with\b", re.I)
+# Leave out: these count when they share their clause with a food ("can't eat after 9, oysters" is no such ask)
+_WANTS = r"(?! (?:enough|just|too m|any(?:thing|where) (?:but|except|other)))"      # "can't have enough", "won't eat anything but"
+MILD = re.compile(rf"\b(?:(?<!\byou )can'?t|(?<!\byou )cannot|can not|could ?n'?t|not able to|unable to|wo ?n'?t|will not) (?:eat|tolerate|digest|stomach|consume|have|do|handle|process|be (?=made|cooked))\b{_WANTS.replace("|too m", "")}|"
+                  rf"\b(?:(?:do|does|is|are|was|should|must) ?n'?t|never|not|cannot|can'?t) (?:be )?(?:(?:eat|do|have|contain|include|use)(?:s|ing)?\b{_WANTS}|(?:made|cooked|fried|comes?) (?:with|of|from|in)\b|want(?= (?:any |the )?{_FOOD}))|"
+                  rf"\bsensitiv\w+|\breact(?:s|ed|ing|ions?)?(?: (?:badly|poorly))? (?:to|from)\b|\ba (?:bad )?reaction\b|\bavoid(?:s|ing)?\b(?! (?:dry|soggy|stale|greasy|bland|bad|burnt|overcooked|overpriced)\b)|\b(?:stay|keep|steer)(?:s|ing)? (?:away from|clear of|off)\b|\b(?:gave up|giving up|quit|stopped|(?:'m|'re|been) off|neither|none of (?:that|the))(?= (?:eating |all |any )?{_FOOD})|(?<!n't )(?<!not )\b(?:leave|keep)\b(?= (?:\w+ ){{1,3}}(?:off|out)\b)", re.I)
+# A food the ask cannot do without: no reader sees these words, and the answer is the usual one
+WISHED = re.compile(rf"\b(?:not|complete|what(?:'s| is) \w+) without (?:my |the |some )?{_FOOD}|"
+                    rf"\b(?:can'?t|cannot|never|could ?n'?t) (?:live|have|do|go|eat|imagine|survive|start|enjoy|be)\b(?:(?!\b{_FOOD})[^,.;])*?\bwithout (?:(?:the|some|my|a|good|extra) )*{_FOOD}(?:e?s)?\b(?![\s-]*free)", re.I)
+# In an ask that names an allergy, a clause of nothing but foods and these words is no wish but one more allergy: "me to mushrooms"
+_LINK = re.compile(rf"\b(?:{_ONE}|{_PERSON}(?:'s)?|mine|(?:i|he|she|we|they|it|that)(?:'\w+)?|one|ones|another|other|a|an|the|my|his|her|our|is|are|am|was|do|does|has|have|"
+                   rf"got|to|of|for|now|just|only|still|actually|instead|but|except|and|or|also|too|all|both)\b|[^\w\s]", re.I)
+# "allergic to both", "to the two of them": the foods named before it
+_THOSE = re.compile(rf"({_ALLERGY}) (?:to|of) (?:(?:the|all|both|each|either|two|three|pair|lot|one|of|them|those|these|it)\b ?)+(?=[,.;]|$)", re.I)
 # The one table of the other wording: (the words, where the food stands, what is read there). "any": every food, and one we do
 # not know is said back as not checked. "food": foods we know. "core": allergens and their families only.
 WORDING = [(re.compile(rx, re.I), where, reads) for rx, where, reads in (
@@ -97,7 +116,8 @@ WORDING = [(re.compile(rx, re.I), where, reads) for rx, where, reads in (
     (r"less\b", "before", "core"),
     (r"free\b", "before", "food"),
     (r"\bsafe\b", "before", "core"),
-    (r"\b(?:no|non|without|with ?out|w/o|sans|minus|zero|(?<!n't )(?<!not )skip(?: the)?|hold the|nothing with|leave out|cut(?:s|ting)? out)\b|\bnon(?=dairy|milk|gluten)", "after", "core"),
+    (r"(?:'s|\b(?:is|are)) (?:both |all )?(?:a (?:hard |big )?no(?:[ -]?go)?\b(?![ -]?brainer)|off[ -]limits|off the table)", "before", "core"),
+    (r"\b(?:no|non|without|with ?out|w/o|sans|minus|zero|nothing (?:with|containing|made with|that (?:has|contains))|(?<!n't )(?<!not )(?<!dont )(?:skip(?: the)?|hold the|leave (?:out|off)(?: the)?|cut(?:s|ting)? out))\b|\bnon(?=dairy|milk|gluten)", "after", "core"),
 )]
 # what goes with the allergy in its clause, not with the wish
 _NOISE = re.compile(rf"\b(?:(?:my|our|his|her|their|the|one|two|a|an|another|other)\s+)*(?:other\s+)?(?:{_PERSON}|people|person|one of us)(?:'s)?\b(?! (?:meal|menu|night|eat|deal|style))|"
@@ -106,7 +126,7 @@ _NOISE = re.compile(rf"\b(?:(?:my|our|his|her|their|the|one|two|a|an|another|oth
                     r"neither|nor|either|another|other|one|too|but|and|or|if|when|whenever|after|eat|eats|eating|ate|touch\w*|to|of|from|by|severe\w*|serious\w*|mild\w*|contain\w*|"
                     r"bad(?:ly)?|deathly|deadly|very|really|super|highly|extremely|life[- ]threatening|known|suitable|safe|friendly|aware|makes?|gives?|causes?|throat|lips?|"
                     r"tongue|face|a|an|the|breaks? out in|literally|products?|stomach|tummy|(?<!fast )(?<!thai )foods?(?=\s*\0))\b", re.I)
-_SKIP = re.compile(r"[\s:-]*(?:(?:any|all|the|some|most|certain|eating|raw|cooked|fresh|traces? of|both|it|my)\s+)*", re.I)
+_SKIP = re.compile(r"[\s:-]*(?:(?:any|all|the|some|most|certain|eating|raw|cooked|fresh|traces? of|both|it|my|(?:any|every)thing with)\s+)*", re.I)
 _SEP = re.compile(r"\s*(?:(?P<and>(?:,\s*)?(?:\band\b|\bor\b|&|\bplus\b|\bnor\b))|[,/+])\s*(?:(?:any|to|no|the)\s+)*", re.I)
 # not a food we failed to read: the rest of the ask, or a joke ("allergic to crowds")
 _NOT_FOOD = re.compile(
@@ -117,7 +137,7 @@ _NOT_FOOD = re.compile(
     r"severe\w*|mild\w*|bad\w*|serious\w*|food|seasonal|kids?|son|daughter|child|has|have|had|having|free|friendly|safe|very|really|"
     r"crowd\w*|nois\w*|loud\w*|price\w*|pay\w*|wait\w*|lines?|cats?|dogs?|pets?|pollen|dust\w*|smok\w*|perfume|latex|people|cook\w*|work\w*|"
     r"mondays?|expensive\w*|high|tourist\w*|boring|fun|full|long|both|lots?|multiple|many|several|bunch|carry|syndrome|bees?|grass|mold|morning\w*|adult\w*|spending|overpriced|chains?|"
-    r"parking|traffic|walking|driving|small|fancy|life|money|budget\w*|deathly|and/or|if|im|ive|me|us|him|her|them|have|not|no|to|of|from)$", re.I)
+    r"parking|traffic|walking|driving|small|fancy|life|money|budget\w*|deathly|and/or|if|im|ive|me|us|him|her|them|have|not|no|to|of|from|also|he|she|h[ei]'?s|she'?s|his|into|because|tick|bites?|nothing|drama|stress|nonsense|\w+(?:dom|ness|tion|ism|(?<!condi)ment)s?|(?!color|season|dress|short|stuff|pudd)\w+ing|exercise)(?:'s)?$", re.I)
 _BOUGHT = r"(?<!\bone )(?<!\bget )(?<!\bget a )(?<!\bsecond )(?<!\b2nd )(?<!\d )"      # "buy one, get one fish free", "2 eggs free"
 # "fish free fries", "mac and cheese free with a burger": a free thing beside a food, unless written "egg-free"
 _GIVEN = re.compile(r"\s*(?:delivery|refills?|shipping|parking|wi-?fi|fries|with|when|soda|sides?|samples?|birthday|on|if|coffee|drinks?)\b", re.I)
@@ -157,14 +177,14 @@ def _read_after(text: str, i: int, reads: str) -> tuple[list, list, int]:
     """(foods, words not known as food, where they end) from i on."""
     foods, odd, end = [], [], i
     i = _SKIP.match(text, i).end()
-    pat = _CORE if reads == "core" else _FOOD if reads == "food" else rf"(?:{_FOOD}|{_DISH})"
+    pat = rf"(?:{_CORE}|{_PORK})" if reads == "core" else _FOOD if reads == "food" else rf"(?:{_FOOD}|{_DISH})"
     while True:
         m = re.compile(rf"{pat}(?:e?s)?\b", re.I).match(text, i)
         if m:
             foods.append(m[0])
         elif reads == "any":
             m = re.compile(r"[a-z][\w'-]*", re.I).match(text, i)
-            if not m or _NOT_FOOD.match(m[0]):
+            if not m or _NOT_FOOD.match(m[0]) or _LINK.fullmatch(m[0]):
                 break
             two = re.compile(r"[a-z][\w'-]*\s+([a-z][\w'-]*)", re.I).match(text, i)
             if two and not _NOT_FOOD.match(two[1]) and not re.fullmatch(rf"(?:{_FOOD}|{_DISH})(?:e?s)?", two[1], re.I):
@@ -178,7 +198,7 @@ def _read_after(text: str, i: int, reads: str) -> tuple[list, list, int]:
             break
         i = sep.end()
         if not sep["and"]:                       # "allergic to nuts, pizza": what follows a comma is a wish, unless an allergen
-            pat = _CORE if reads == "core" else _FOOD
+            pat = _WISH + (_CORE if reads == "core" else _FOOD)
             if not re.compile(rf"{pat}(?:e?s)?\b", re.I).match(text, i):
                 break
     return foods, odd, end
@@ -192,7 +212,7 @@ def _read_before(text: str, j: int, reads: str) -> tuple[list, list, int]:
     if m:
         return [f for f in re.split(r"\s*(?:,|/|&|\band\b|\bor\b)\s*", m[0].strip(" -")) if f], [], m.start()
     m = re.search(r"\b([a-z][\w']*)[\s-]*$", text[:j], re.I) if reads == "any" else None
-    return ([], [m[1]], m.start()) if m and not _NOT_FOOD.match(m[1]) else ([], [], j)
+    return ([], [m[1]], m.start()) if m and not _NOT_FOOD.match(m[1]) and not _LINK.fullmatch(m[1]) else ([], [], j)
 
 
 _CLAUSE = re.compile(r"([,.;:!?]+(?=\s|$))")
@@ -210,19 +230,38 @@ def words(q: str | None) -> tuple[list[str], list[str], str | None]:
     given = " ".join(str(q or "").replace("\u2019", "'").split())
     text = _FILLER.sub(lambda m: m[1] or m[2], re.sub(r"(?i)\bco?eliacs?(?: disease)?\b", "celiac", given))
     text = re.sub(r"(?i)\balpha[ -]?gal\b(?: syndrome| allergy)?", "allergic to red meat", text)
-    signal = (m := SIGNAL.search(text)) and not _joke(text, m) or any(MILD.search(c) and re.search(rf"\b{_FOOD}(?:e?s)?\b", c, re.I) for c in _CLAUSE.split(text))
-    held: list = []                                  # "Dairy Queen" is no food
+    held: list = []                                  # words no reader sees: a food wished for, "Dairy Queen"
+    hold = lambda m: held.append(m[0]) or f"\1{len(held) - 1}\1"  # noqa: E731
+    text = _THOSE.sub(r"\1", text if SIGNAL.search(text) else WISHED.sub(hold, text))       # beside an allergy no food is a wish
+    food = re.compile(rf"\b{_FOOD}(?:e?s)?\b", re.I)
+    clauses = _CLAUSE.split(text)
+    sure = [i for i, c in enumerate(clauses) if any(not _joke(c, m) for m in SIGNAL.finditer(c))]
+    back = max((i for i in sure if not food.search(clauses[i])), default=0)
+    for i, c in enumerate(clauses if sure else ()):
+        if i > 1 and clauses[i - 1] == ":" and i - 2 in sure:
+            continue                                 # "allergies: dairy only" is read below
+        rest = food.sub("", c)
+        if rest != c and not _LINK.sub("", rest).strip() and (i < back or _LINK.search(rest)):
+            clauses[i] = f" allergic to {' and '.join(food.findall(c))}"
+    text = "".join(clauses)
+    hurt = [i for i, c in enumerate(clauses) if (m := HARM.search(c)) and _SOMEONE.search(c) and not re.search(r"(?:n't|\bnot|\bnever) (?:\w+ )?$", c[:m.start()])]
+    signal = any(not _joke(text, m) for m in SIGNAL.finditer(text)) or any(food.search("".join(clauses[:i + 1])) for i in hurt) or \
+        any(MILD.search(c) and food.search(c) for c in clauses)
     if signal:                                       # "cow's milk protein"
-        text = re.sub(rf"(?i)\b(?:cow|goat|sheep)'?s?'?\s+(?=milk|chees)|(?<=\w)\s+(?:protein|white|yolk|oil|dust)s?\b", "", re.sub(r"(?i)\bmammal(?:ian)?\b", "red", text))
-        text = _names_with_food().sub(lambda m: held.append(m[0]) or f"\1{len(held) - 1}\1", text)
+        text = re.sub(rf"(?i)\b(?:cow|goat|sheep|hen)'?s?'?\s+(?=milk|chees|egg)|(?<=\w)\s+(?:protein|white|yolk|oil|dust)s?\b", "", re.sub(r"(?i)\bmammal(?:ian)?\b", "red", text))
+        text = _names_with_food().sub(hold, text)
     free: list = []
-    unread: list = []
+    ate = [] if signal else [i for i in hurt if re.search(r"\b(?:eat|eats|eating|ate)\b", clauses[i])]      # "my throat closes when I eat okra"
+    unread: list = ["allergies"] if ate else []
+    text = "".join(c for i, c in enumerate(clauses) if i not in ate) if ate else text
     for cue, where, reads in WORDING:
         pos = 0
         while m := cue.search(text, pos):
             start, end = m.span()
             if where == "after":
                 foods, odd, end = _read_after(text, end, reads)
+                if odd and not foods and _joke(text, SIGNAL.search(text, start) or m):
+                    odd = []                         # "allergic to my ex"
                 if reads == "core" and (foods and re.match(_THING, text[end:], re.I)):
                     foods = []                       # "no egg rolls", "without fish tacos": a dish, not the allergen
             else:
@@ -247,14 +286,14 @@ def words(q: str | None) -> tuple[list[str], list[str], str | None]:
     if signal:
         parts = _CLAUSE.split(text)
         for i, c in enumerate(parts):
-            own = SIGNAL.search(c) or MILD.search(c) or re.search(r"\0\s*(?:is|are|to|and|or|also|plus)\b", c, re.I) or re.match(r"\s*(?:and|or|also|plus|nor|another|(?:the|my) other)\b", c, re.I)
+            own = SIGNAL.search(c) or HARM.search(c) or MILD.search(c) or re.search(r"\0\s*(?:is|are|to|and|or|also|plus|along|together|combined|in addition|as well)\b", c, re.I) or re.match(r"\s*(?:and|or|also|plus|nor|another|(?:the|my) other)\b", c, re.I)
             for rx in (_ANYWHERE, _OTHERS) if own else (_ANYWHERE,):
                 free += map(_food_id, rx.findall(c))
                 c = rx.sub("\0", c)
-            c = SIGNAL.sub("\0", MILD.sub("\0", c))
+            c = SIGNAL.sub("\0", HARM.sub("\0", MILD.sub("\0", c)))
             parts[i] = _NOISE.sub(" ", c).replace("\0", " ") if "\0" in c else c
         text = re.sub(r"(?:\s*[,.;:+/&]+)+(?=\s|$)", ",", " ".join("".join(parts).split()))
-        text = re.sub("\1(\\d+)\1", lambda m: held[int(m[1])], text)
+    text = re.sub("\1(\\d+)\1", lambda m: held[int(m[1])], text)
     free, unread = list(dict.fromkeys(free)), list(dict.fromkeys(unread))
     if len(unread) > 1 and "allergies" in unread or free and unread == ["allergies"]:
         unread.remove("allergies")
@@ -263,7 +302,7 @@ def words(q: str | None) -> tuple[list[str], list[str], str | None]:
         free.remove("gluten")
     text = " ".join(text.split())
     if text == given:
-        return [], [], q
+        return [], unread, q
     text = re.sub(r"\s+(?=[,.;])|\(\s*\)", "", text)
     return free, unread, re.sub(r"^(?:(?:(?:and|or|but|so|to)\b|[,.;:])\s*)+|\s*(?:[,;:]|\b(?:and|or|but|with|for|to))$", "", text.strip(" ,.;")).strip() or None
 
@@ -273,10 +312,10 @@ def _joke(text: str, m: re.Match) -> bool:
     if re.match(r"\s*(?:(?:is|are)\s+)?(?:season|medicine|meds|clinic|shots?|doctor|killing|acting|terrible|awful)\b", text[m.end():], re.I) or \
             re.search(r"\b(?:bees?|pollen|cat|dog|pet|dust|mite|grass|tree|ragweed|mold|latex|perfume|seasonal|spring|summer|fall|winter)\s+(?:has\s+)?$", text[:m.start()], re.I):
         return True
-    if re.search(r"\bno (?:food |known )?$", text[:m.start()], re.I) or re.match(r"\s+to anything\b", text[m.end():], re.I):
+    if re.search(r"\bno (?:food |known )?$", text[:m.start()], re.I) and not re.match(rf"[^,.;]*\b{_FOOD}", text[m.end():], re.I) or re.match(r"\s+to anything\b", text[m.end():], re.I) or re.match(r"[^,.;]*\b(?:lol|haha\w*|lmao|jk|kidding)\b", text[m.end():], re.I) and not _ANYWHERE.search(text):
         return True
     to = re.match(r"\s*(?:to|of)\s+([\w'/]+)", text[m.end():], re.I)
-    return bool(to and _NOT_FOOD.match(to[1]) and not re.match(r"foods?|certain|some|a$|lots?|many|multiple|several", to[1], re.I))
+    return bool(to and _NOT_FOOD.match(to[1]) and not re.match(r"foods?|certain|some|a$|lots?|many|multiple|several|(?:both|them|it|these|those)$", to[1], re.I))
 
 
 @contextmanager
@@ -307,6 +346,30 @@ def take(q: str | None, lat=None, lon=None) -> str | None:
     ask["free"] += [a for a in free if a not in ask["free"]]
     ask["unread"] += [a for a in unread if a not in ask["unread"]]
     return rest
+
+
+def leave_out(said: list) -> list[str]:
+    """Foods sent as ids (filter.avoid) instead of in words: kept for this ask's answer, read by the same rules, so the
+    family, the labels and the note are the same. A food we do not know is said back as not checked. -> diets,
+    to be asked in words ("gluten free")."""
+    ask, diets = ASK.get(), []
+    for x in said:
+        x = re.sub(r"(?i)[\s-]*(?:\bfree|\ballerg(?:y|ies|ic))$|^(?:no|allergic to)\s+", "", str(x).replace("_", " ").strip())
+        free, unread, rest = words(f"allergic to {x}")
+        if "gluten free" in (rest or ""):
+            diets.append("gluten free")
+        elif not free and not unread:
+            unread = [x.lower() or "allergies"]
+        if ask is not None:
+            ask["free"] += [a for a in free if a not in ask["free"]]
+            ask["unread"] += [a[:40] for a in unread if a[:40] not in ask["unread"]]
+    return diets
+
+
+def split_diets(words: str) -> tuple[str, str]:
+    """The names of diets in the words, and the other words: "gluten free happy hour" -> ("gluten free", "happy hour")."""
+    names = re.compile(r"(?i)\b(?:" + "|".join(w.replace(" ", "[ -]") for e in ontology.DIETS.values() for w in e["words"]) + r")\b")
+    return " ".join(names.findall(words or "")).lower(), " ".join(names.sub(" ", words or "").split())
 
 
 def _is_name(q: str, lat, lon) -> bool:

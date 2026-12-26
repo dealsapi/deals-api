@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 from .atlas import ontology as _ontology
+from .atlas.query import AVOID as _AVOID
 from .feedback import KINDS as FEEDBACK_KINDS
 from .policy import CONTACT_EMAIL
 from .who import KEYS as WHO_KEYS, SAY as WHO_SAY
@@ -75,6 +76,10 @@ class Tool:
                 "idempotentHint": self.idempotent, "openWorldHint": self.open_world}
 
 
+# (docs/DECISIONS.md, 2026-12-24) no `enum`: a client that enforces one would never send "peanut". The one text: the
+# agent guide (web.py) prints it too
+AVOID_SAY = ("only what the user said: a food to leave out (peanut, dairy, gluten ...) for an allergy, a bad reaction or "
+             f"a food they never eat, or a condition ({', '.join(_AVOID)}). Results never mean a deal is safe for an allergy")
 FILTER = {
     "type": "object", "additionalProperties": False,
     "description": "Optional keys; ids, not sentences",
@@ -101,10 +106,7 @@ FILTER = {
                        "description": "kinds of place"},
         "channel": {"type": "array", "items": {"type": STR, "enum": ["delivery", "pickup", "online"]},
                     "description": "default any"},
-        "avoid": {"type": "array", "items": {"type": STR, "enum": ["min_spend", "membership", "app", "code",
-                                                                    "purchase_required", "dine_in_only", "takeout_only",
-                                                                    "new_customer", "restricted_audience"]},
-                  "description": "leave out offers stating this"},
+        "avoid": {"type": "array", "items": {"type": STR}, "description": AVOID_SAY},
         "chain": {"type": STR, "enum": ["chain", "local", "any"],
                   "description": "local = independent; default any"},
         "trust": {"type": STR, "enum": ["confirmed", "any"],
@@ -122,25 +124,24 @@ REGISTRY: tuple[Tool, ...] = (
         title="Food and drink deals near the user",
         open_world=True,
         description=(
-            "Stored food and drink deals (specials, chain offers, happy hours) around a US location: top 10, "
-            "best first, each with price, when, conditions, source URL and quote; also_here: other offers there.\n"
-            "near is required: {\"lat\": 32.75, \"lon\": -117.16}, {\"place\": \"North Park, San Diego\"} (area, "
-            "city, ZIP) or {\"here\": handle returned by locate}. Without near the call returns an error.\n"
-            "q: the request in plain words (\"family deal\", \"Taco Bell\"); without q, what is on near the location. "
-            "filter: optional ids; rows that miss them are removed (group and family only reorder). Offers on at `at` "
-            "come first. at: local time, \"thu 5pm\" or \"2026-12-10T17:00\"; default now. radius_mi: "
-            "default 3, widened to 5, 10, 25 while fewer than 10 options fit; a sent radius is kept.\n"
-            "Result: say (a complete plain answer, ready to show), deals, "
-            "also (alternatives when q names a chain or venue), "
-            "coverage (fresh, stale or partial: not every place there is read), menu_prices and "
-            "places (not deals), next (arguments for the next page), guidance (how the fields read), trace."),
+            "Finds food and drink deals near a US location: specials, chain offers, kids-eat-free, happy hours. Use it "
+            "when someone wants a cheap or discounted meal or drink, asks what is on offer nearby, or asks about deals "
+            "at a named restaurant or chain.\n"
+            "near is required: {\"lat\": 32.75, \"lon\": -117.16}, {\"place\": \"North Park, San Diego\"} or "
+            "{\"here\": handle from locate}.\n"
+            "Rows that miss filter are removed (group and family only reorder). Offers on at `at` come first. "
+            "radius_mi: default 3, widened to 5, 10, 25 while fewer than 10 options fit; a sent radius is kept.\n"
+            "Returns the top 10 stored deals, best first, with price, when, conditions, source and quote; say (a "
+            "plain answer, ready to show), also (alternatives when q names a chain or venue), coverage (some "
+            "places are unread), menu_prices and places (not deals) and next (next page's arguments)."),
         params={"near": {"type": "object", "additionalProperties": False,
                          "description": "{lat, lon}, {place} or {here}",
                          "properties": {"lat": LAT, "lon": LON, "place": PLACE, "here": HERE}},
-                "q": {"type": STR, "description": "The request in plain words; optional"},
+                "q": {"type": STR, "description": "The request in plain words (\"family deal\", \"Taco Bell\"); optional. "
+                                                  "Allergies: filter.avoid"},
                 "filter": FILTER,
                 "radius_mi": {"type": NUM, "description": "Miles, 0.1 to 25"},
-                "at": {"type": STR, "description": "Local time"},
+                "at": {"type": STR, "description": "Local time (\"thu 5pm\", ISO); default now"},
                 "limit": {"type": INT, "description": "Rows, 1 to 25; default 10"},
                 "exclude": {"type": ["array", "string"], "items": {"type": STR},
                             "description": "Ids of deals already shown (`next` has them)"}},
@@ -154,10 +155,10 @@ REGISTRY: tuple[Tool, ...] = (
         title="Where a place is, and what deals are around it",
         open_world=True,
         description=(
-            "Resolves a place name (neighbourhood, city or ZIP), or a lat/lon point, to a `here` handle that "
-            "deals_near accepts as near ({\"here\": ...}; valid 30 minutes). Also returns other readings when the "
-            "words are ambiguous, and a summary of what is within 3 miles: number of offers, top dishes, cuisines, "
-            "deal kinds and dayparts, and coverage. A call with neither a place nor a point returns an error."),
+            "Turns a US place name (neighbourhood, city or ZIP) or a lat/lon point into a `here` handle for deals_near's "
+            "near (valid 30 minutes), with other readings of an ambiguous name and what is within 3 miles: number of "
+            "offers, top dishes, cuisines, deal kinds, meal times, coverage. Use it when a place name could mean several "
+            "places, or for an overview before choosing. deals_near takes a clear place name directly."),
         params={"place": {**PLACE, "description": PLACE["description"] + "; or lat/lon"},
                 "lat": LAT, "lon": LON},
     ),
@@ -219,9 +220,9 @@ REGISTRY: tuple[Tool, ...] = (
         title="Report whether a deal helped or was wrong",
         read_only=False, idempotent=False, dated="FEEDBACK_EFFECTIVE",
         description=(
-            "Reports that a deal helped or was wrong, or what is missing, when the user has agreed to send it. Fixed\n"
-            "fields only: no words or place. Kept: day, kind, deal id, MCP or HTTP. No deal is changed by it. Words or\n"
-            f"a link go to {CONTACT_EMAIL}."),
+            "Reports that a deal helped or was wrong, or what is missing. Use it only when the user has agreed to send "
+            "it. Fixed fields: no words or place. Kept: day, kind, deal id, MCP or HTTP. It changes no deal. Words or a "
+            f"link go to {CONTACT_EMAIL}."),
         params={"kind": {"type": STR, "enum": list(FEEDBACK_KINDS),
                          "description": "Required. What happened"},
                 "deal_id": {"type": STR, "description": "The deal's `id` in a deals_near answer; optional"}},
@@ -231,10 +232,8 @@ REGISTRY: tuple[Tool, ...] = (
         name="describe_ontology",
         title="The typed schema behind the deal search",
         description=(
-            "The schema of the stored graph deals_near answers from, as JSON: object types (Venue, Deal, ChainOffer,\n"
-            "Dish, TimeWindow, Evidence ...) with properties, keys and provenance (as_of, confidence, attribution), link\n"
-            "types, actions, functions and the facet ids q is read into. section: \"dishes\" is the dish list alone (the ids\n"
-            "filter.food and filter.drinks take)."),
+            "Lists the cuisine ids deals_near's filter takes (section \"dishes\": the dish and drink ids), and the kinds of "
+            "stored records with their fields and links, as JSON. Use it when a cuisine, dish or drink id is not known."),
         params={"section": {"type": STR,
                             "description": "\"schema\" (default) or \"dishes\""}},
     ),
@@ -262,11 +261,10 @@ REGISTRY: tuple[Tool, ...] = (
         name="get_object",
         title="One typed object and its links",
         description=(
-            "Returns one stored object by the `ref` {type, id} that deals, venues and dishes in deals_near results carry:\n"
-            "its properties, provenance (as_of, confidence, attribution = source) and links, the objects one hop away as\n"
-            "refs with labels (a venue's deals; a deal's venue, items, hours, dishes, pages; a dish's broader / narrower).\n"
-            "link (with direction, offset, limit) pages one link. served=false marks an offer no longer served; its words\n"
-            "are withheld."),
+            "Returns more about one deal, venue or dish by the `ref` {type, id} it carries in a deals_near result: its "
+            "fields, source and date, and links to related records (a venue's deals; a deal's venue, items, hours, "
+            "pages). Use it when the user wants more detail on one result. link (with direction, offset, limit) pages "
+            "one link. served=false: the offer is no longer served and its words are withheld."),
         params={"type": {"type": STR, "description": "Type from a `ref` (e.g. \"Venue\", \"Deal\")"},
                 "id": {"type": STR, "description": "Id from the same `ref`"},
                 "link": {"type": STR, "description": "Page this one link (ids in `links`)"},

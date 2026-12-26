@@ -346,9 +346,11 @@ def test_a_variant_name_says_which_venue_it_was_read_as():
     m = r.get("match") or {}
     assert m.get("venue") == "Crust Pizzeria" and m.get("asked") == "Crust and Brew", (m, r.get("say"))
     assert r["say"].startswith("'Crust and Brew' read as Crust Pizzeria (9 Main St), the closest name we hold."), r["say"]
-    for q in ("Crust", "Crust Pizzeria", "crust and brew"):   # the name, part of it, or not capitalised: nothing to say
+    for q in ("Crust Pizzeria", "deals at Crust", "Crust", "crust and brew"):   # the name, part of it, or not capitalised: nothing to say
         r = V.deals_near_v2(near={"lat": AREA2[0], "lon": AREA2[1]}, at=AT2, q=q)
-        assert (r.get("match") or {}).get("venue") == "Crust Pizzeria" and "read as" not in r["say"], (q, r["say"])
+        named = (r.get("match") or {}).get("venue") == "Crust Pizzeria"           # (2026-12-24: "crust" alone is an everyday word)
+        assert named == (q in ("Crust Pizzeria", "deals at Crust")) and "read as" not in r["say"], (q, r["say"])
+        assert "Crust Pizzeria" in {d["venue"]["name"] for d in r.get("deals", []) + r.get("also", [])}, q
 
 
 # ------------------------------------------------------------------ the ranking metric

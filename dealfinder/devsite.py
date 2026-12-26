@@ -45,7 +45,7 @@ SUPPORT = "support@dealsapi.dev"
 HELLO = policy.CONTACT_EMAIL
 # (2026-12-21, owner) the invitation to write in: quickstart, guides and llms.txt. web.py's llms.txt and the public
 # README (ops/public-export/templates/README.md) carry the same words
-INVITE = ("Building something with this? Tell me what you're making and what's missing: {email}. If it got a bar near "
+INVITE = ("Building something with this? Tell me what you're making and what's missing: {email}. If it got a restaurant near "
           "you wrong, send the link and I'll fix it.")
 REPORTS = os.environ.get("ATLAS_REPORTS_DIR") or os.path.join(webbotauth.REPO, "data", "reports")
 ASSETS = os.path.join(webbotauth.REPO, "site", "assets")  # fonts, MapLibre GL JS, the /nyc map's script and css
@@ -368,14 +368,24 @@ def hungry_html(places: list | None, topics: list | None = None) -> str:
             + (f"\n<ul>{rows}</ul>" if rows else ""))
 
 
+LINE = "Food and drink deals, built for AI assistants and agents."      # owner, 2026-12-25; the public README, docs/LISTINGS.md
+# and web.py's llms.txt carry the same words
+
+
+def dev_nav() -> str:
+    """The developer links again, under the home page's Deals near me button: on a phone the header shows the first two only
+    and this shows the rest (site/style.css .devnav); wider, this is off. The Markdown copy leaves every <nav> out."""
+    return "<nav class=devnav aria-label=\"More pages\">" + " ".join(f'<a href="{p}">{e(t)}</a>' for p, t in NAV[2:]) + "</nav>\n"
+
+
 def page_home(inp: dict) -> tuple:
     cov, ex = inp.get("coverage"), inp.get("example")
     mapped = near.DATA.lstrip("/") in (inp.get("extra_files") or {})        # the morning build made the map's counts
     curl = (f"curl -s {API}/v2/tools/deals_near \\\n  -H 'content-type: application/json' \\\n"
             f"  -d '{json.dumps(EXAMPLE_ASK)}'")
-    body = f"""<div class=paper><h1>Deals API: restaurant and bar deals for AI agents</h1>
-{near.JUMP if mapped else ""}{hungry_html(inp.get("geo_places"), inp.get("home_topics"))}
-<p class=lead>A free, location-first API and MCP server for current food and drink deals in the United States:
+    body = f"""<div class=paper><h1>Deals API: {LINE[0].lower() + LINE[1:-1]}</h1>
+{near.JUMP + dev_nav() if mapped else ""}{hungry_html(inp.get("geo_places"), inp.get("home_topics"))}
+<p class=lead>A free restaurant deals API and MCP server for the United States, location first:
 lunch specials, daily food specials, chain offers and happy hours. Ask with a place and a time; get ranked deals nearby, each
 with its price, when it is on, its conditions and a link to the venue's own page. No key, no account.</p>
 <ul class=facts>
@@ -385,6 +395,7 @@ with its price, when it is on, its conditions and a link to the venue's own page
  · for LLMs: <a href="/llms.txt">/llms.txt</a></li>
 </ul>
 <p><a class=button href="/quickstart">Quickstart</a> <a class=button href="/reference">Tool reference</a></p>
+<p>Building an app? <a href="/guides/apps">Show deals beside a restaurant in your app</a>, with code.</p>
 
 <h2>Try it</h2>
 {code(curl, "sh")}
@@ -442,7 +453,7 @@ def page_quickstart(inp: dict) -> tuple:
 Client set-up screens change often; each section links to the client's own instructions (read <time>{e(inp.get('built_day', ''))}</time>).</p>
 <p>Server URL: <code>{MCP_URL}</code> (MCP streamable HTTP, stateless, JSON responses; no sign-in).</p>
 <p>Longer <a href="/guides">integration guides</a> cover each client, the OpenAI Agents SDK, LangChain and function
-calling.</p>
+calling. Your own app with restaurants in it? <a href="/guides/apps">Show deals beside a restaurant in your app</a>.</p>
 
 <h2 id=claude-code>Claude Code</h2>
 {code(f"claude mcp add --transport http deals {MCP_URL}", "sh")}
@@ -554,6 +565,7 @@ try a wider <code>radius_mi</code> or another time before saying there is nothin
 time taken.</li>
 <li>Errors are JSON with <code>error</code> and a plain <code>message</code>; relay the message.</li>
 </ul>
+<p>To look up one restaurant by name, see <a href="/guides/apps">Show deals beside a restaurant in your app</a>.</p>
 """
     title = "Tool reference: deals_near, locate, get_object — Deals API"
     desc = ("Reference for the Deals API MCP tools and HTTP operations (deals_near, locate, describe_ontology, "
@@ -794,6 +806,7 @@ licence of our published source code.</p>
 <li>You may cache an answer for up to 24 hours to serve the same question again. Deals change; do not show older
 copies as current.</li>
 </ul>
+<p>Credit to us isn't required, but credit with a link to <a href="/">dealsapi.dev</a> is appreciated.</p>
 
 <h2 id=use>4. What you may not do</h2>
 <ul>
@@ -1387,6 +1400,8 @@ class _Text(HTMLParser):
         a = dict(attrs)
         if tag in ("script", "style", "header", "footer", "nav"):
             self.skip += 1
+        elif self.skip:                        # nothing in there is the page's text, its links included
+            return
         elif tag in ("h1", "h2", "h3", "h4"):
             self.out.append("\n\n" + "#" * int(tag[1]) + " ")
         elif tag in ("p", "table", "ul", "ol", "section"):
@@ -1413,6 +1428,8 @@ class _Text(HTMLParser):
     def handle_endtag(self, tag):
         if tag in ("script", "style", "header", "footer", "nav"):
             self.skip -= 1
+        elif self.skip:
+            return
         elif tag == "pre":
             self.pre = False
             self.out.append("\n```\n")
@@ -1477,7 +1494,8 @@ def _terms_notice_md(built: str) -> str:
 def llms_txt(built: str, extra: str = "") -> str:
     return f"""# Deals API
 
-> Free, location-first API and MCP server for current restaurant and bar deals in the United States (lunch specials,
+> {LINE}
+> A free restaurant deals API and MCP server for the United States, location first (lunch specials,
 > daily food specials, chain offers, happy hours). Each deal has its price, when it is on, its conditions, a trust label
 > and a link to the venue's own page. No key, no account. Run by {ORG}.
 
@@ -1567,7 +1585,7 @@ def api_catalog() -> dict:
         return [{"href": url, "type": type_}]
     return {"linkset": [
         {"anchor": f"{API}/v2/deals", "service-desc": link(OPENAPI_URL, "application/json"),
-         "service-doc": link(f"{SITE}/reference", "text/html"), "terms-of-service": link(f"{SITE}/terms", "text/html")},
+         "service-doc": link(f"{SITE}/reference", "text/html") + link(f"{SITE}/guides/apps", "text/html"), "terms-of-service": link(f"{SITE}/terms", "text/html")},
         {"anchor": MCP_URL, "service-desc": link(SITE + AI_CATALOG, "application/ai-catalog+json"),
          "service-doc": link(f"{SITE}/quickstart", "text/html"), "terms-of-service": link(f"{SITE}/terms", "text/html")}]}
 

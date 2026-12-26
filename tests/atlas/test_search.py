@@ -1953,11 +1953,14 @@ def test_venue_names_match_by_token_both_ways_and_unknown_names_say_so():
     con.commit()
     go = lambda q: S.search(*base, when=local(base, 17), intent=q)       # noqa: E731
     for q, want, n in (("Riki", "Riki Sushi", 1), ("riki happy hour", "Riki Sushi", 1), ("Bub's", "Bub's At The Ballpark", 1),
-                       ("Fish Shop", "Pacific Beach Fish Shop", 1), ("Phebe's Tavern", "Phebes", 1), ("Phebe's", "Phebes", 1),
+                       ("deals at Fish Shop", "Pacific Beach Fish Shop", 1), ("Phebe's Tavern", "Phebes", 1), ("Phebe's", "Phebes", 1),
                        ("Coin-Op North Park", "Coin-Op Game Room", 1), ("U31", "U31", 1)):
         r = go(q)
         assert r.get("match") == {"venue": want, "deals": n}, (q, r.get("match"), r["say"])
         assert r["deals"][0]["venue"]["name"] == want and r["deals"][0]["rank_tier"] == R.TIER_FOCUS, (q, titles(r))
+    # (2026-12-24) "fish shop" may as well be any fish shop: that venue's own deal stays on the page, marked
+    assert ["if you meant Pacific Beach Fish Shop"] == [d["label"] for d in go("Fish Shop").get("also", []) if d.get("alt") == "if_you_meant"] or \
+        "Pacific Beach Fish Shop" in [d["venue"]["name"] for d in go("Fish Shop")["deals"]]
     # a name we do not know is said first; no filter is read out of it ("Cafe" is not a coffee ask)
     for q in ("Cafe Sevilla", "Encontro North Park", "OTB"):
         r = go(q)
@@ -1971,7 +1974,7 @@ def test_venue_names_match_by_token_both_ways_and_unknown_names_say_so():
           {"venue_id": "b", "name": "North Park Beer Co", "lat": 1.0, "lon": 1.0, "distance_m": 20}]
     assert f("happy hour in Pacific Beach", vs, []) is None, "after 'in', a place reading comes first"
     assert f("Encontro North Park", vs, []) is None and f("North Park Beer", vs, [])["name"] == "North Park Beer Co"
-    assert f("Fish Shop", vs, [])["name"] == "Pacific Beach Fish Shop" and f("fish tacos", vs, []) is None
+    assert f("Fish Shop", vs, []) is None and f("Fish Shop", vs, [], named=True)["name"] == "Pacific Beach Fish Shop" and f("fish tacos", vs, []) is None
     # (2026-11-18, the Bronx) a dish phrase is the dish, unless the ask names the venue: "fried chicken" read as
     # "Kennedy Fried Chicken" because "fried" was left over once "chicken" was taken
     kfc = vs + [{"venue_id": "k", "name": "Kennedy Fried Chicken", "lat": 1.0, "lon": 1.0, "distance_m": 30}]
@@ -2627,12 +2630,13 @@ def test_round12_labels_and_leads_fit_the_ask():
 def test_round12_holidays_hedge_weekday_deals():
     """5. On Thanksgiving weekday deals were "on then" though venues say "except holidays"."""
     _r12_graph()
-    for v in ("Weekday Tavern", "Daily Tap"):
+    # (2026-12-25) a weekday deal keeps its standing and says the doubt; one that leaves holidays out is unconfirmed
+    for v, st in (("Weekday Tavern", ("on_now", "on_then")), ("Daily Tap", ("unconfirmed",))):
         r = S.search(*USQ, when=THANKSGIVING, intent=v)
         w = r["deals"][0]["when"]
-        assert w["status"] == "unconfirmed" and w["holiday"] == "Thanksgiving" and "may not run on Thanksgiving" in w["text"], w
+        assert w["status"] in st and w["hedged"] and w["holiday"] == "Thanksgiving" and "may not run on Thanksgiving" in w["text"], w
     r = S.search(*USQ, when=THANKSGIVING, intent="happy hour")
-    assert "Thanksgiving: opening hours and deals may differ; weekday deals may not run" in r["say"], r["say"]
+    assert "Thanksgiving: opening hours and deals may differ" in r["say"], r["say"]
     assert r["location"]["holiday"] == "Thanksgiving"
     # (2026-11-19, seed-5 truth check) every answer on the holiday says so, weekday deal in the circle or not
     r = S.search(*USQ, when=THANKSGIVING, intent="sushi")

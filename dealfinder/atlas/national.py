@@ -38,8 +38,10 @@ import os
 import re
 import sqlite3
 import statistics
+import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -232,6 +234,24 @@ def reopened(con) -> set[str]:
     """(2026-12-22) Areas `jobs unreached` found due sites in (meta reopen:<area_key>, when) and no run took since."""
     return {k for k, in con.execute("SELECT area_key FROM onboarded_area a JOIN meta m ON m.k='reopen:' || a.area_key "
                                     "WHERE m.v > COALESCE(a.last_run_at, '')")}
+
+
+def weakest_first(con, q: dict) -> dict[str, int]:
+    """(2026-12-25) {reopened area: its turn}: the metros marked `weak` in FIRST, in the file's order, then the queue's
+    other metros by the share of their sites made due and not read yet, most first. A reopened area in no such metro has
+    no turn. `run` asks once, and reopens again an area with a turn that was cut short: the next run takes it first too."""
+    metro = {c["key"]: c["metro"] for c in q["queue"] if c.get("metro") is not None}
+    of_tile, sites, due = {}, Counter(), Counter()
+    for key, n, tiles in con.execute("SELECT area_key, sites, tiles FROM onboarded_area"):
+        if key in metro:
+            sites[metro[key]] += n or 0
+            of_tile.update(dict.fromkeys(json.loads(tiles or "[]"), metro[key]))
+    for lat, lon in con.execute("SELECT v.lat, v.lon FROM page_watch p JOIN venues v ON v.venue_id=p.owner WHERE "
+                                "p.scope='venue' AND p.outcome='screened_none' AND p.interval_h=0"):
+        due[of_tile.get(V.tile_of(lat, lon))] += 1
+    weak = [metro[a["key"]] for a in first_areas() if a.get("weak") and a["key"] in metro]
+    turn = list(dict.fromkeys(weak + sorted(sites, key=lambda m: -due[m] / max(sites[m], 1))))
+    return {k: turn.index(metro[k]) for k in reopened(con) if k in metro}
 
 
 def done_areas(con, now: datetime | None = None) -> set[str]:
@@ -470,6 +490,15 @@ def morning_wants() -> bool:
         return False
 
 
+def morning_runs() -> bool:
+    """The morning script holds the lock now (it runs on for hours after QUIET). Reads only."""
+    try:
+        pid = int((O.LOCK / "pid").read_text().strip())
+    except (OSError, ValueError):
+        return False
+    return "atlas-morning" in subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+
+
 def _backup_once_a_day(con, log) -> str:
     """jobs.backup_db at most once a UTC day for this loop (a restart does not copy the store again)."""
     from . import jobs
@@ -691,6 +720,7 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         _progress(con, {**out, "areas": {}}, time.monotonic())
         return out
     t0 = time.monotonic()
+    q["turn"] = weakest_first(con, q)
     slots = room.Slots(parallel, O.PARALLEL_MAX)      # one for the run: a new hold goes on where the last was
     tried: set[str] = set()
     locked: set[str] = set()
@@ -754,12 +784,16 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
             break
         for spec, got in (r.get("areas") or {}).items():
             out["areas"][spec] = got
+            key = next((c["key"] for c in take if c["spec"] == spec), None)
+            if key in q["turn"] and ((got or {}).get("stopped") or (got or {}).get("error")):
+                # (2026-12-25) not read to its end: reopened again, so the next run gives it its turn too
+                con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"reopen:{key}", store.now_iso()))
             if (got or {}).get("stopped") in ("wall", "stop time (after mapping)") or \
                     (got or {}).get("not_started") == "wall" or \
                     (store.lock_error((got or {}).get("error")) and spec not in locked):
                 if (got or {}).get("error"):        # (2026-12-21) the store's lock, not the area: once more this run
                     locked.add(spec)
-                tried.discard(next((c["key"] for c in take if c["spec"] == spec), None))   # resumes next batch
+                tried.discard(key)                 # resumes next batch
         out["sites_read"] += int(r.get("sites_read") or 0)
         _progress(con, out, t0)
         why = out.get("stopped") or r.get("stopped")       # (set here only by the share: its pause reads as a usage limit)
@@ -781,10 +815,11 @@ def to_read(con, q: dict, tried: set[str], min_venues: int) -> list[dict]:
     """The areas to take now, in queue order, but one already `onboarded` (only leftovers and re-reads, due again after
     RETRY_D) after every area that is not: each week the largest cities' leftovers went before all new ground. An area
     `reopened` for due sites keeps its place, and so does one in a priority city's metro (`lead`): only an area's own
-    run maps and first reads its new venues."""
+    run maps and first reads its new venues. (2026-12-25) Ahead of all: the areas with a turn (`weakest_first`)."""
     done, again = done_areas(con), onboarded(con) - reopened(con)
     left = [c for c in q["queue"] if c["key"] not in done and c["key"] not in tried and c["venues_est"] >= min_venues]
-    return sorted(left, key=lambda c: c["key"] in again and not c.get("lead"))
+    turn = q.get("turn") or {}
+    return sorted(left, key=lambda c: (turn.get(c["key"], math.inf), c["key"] in again and not c.get("lead")))
 
 
 def open_files() -> str:

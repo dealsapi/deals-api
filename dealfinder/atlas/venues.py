@@ -23,7 +23,7 @@ Data, services and the terms relied on (all read 2026-11-09):
   * Overpass API public instances (https://dev.overpass-api.de/overpass-doc/en/preface/commons.html: the main
     instance asks for fewer than 10,000 queries and 1 GB a day; https://wiki.openstreetmap.org/wiki/Overpass_API
     lists the instances). We send an identifying User-Agent, one query per group of tiles, at most
-    MAX_PER_MIRROR requests at a time per instance, keep every tile for 30 days and back off after failures.
+    MAX_PER_MIRROR requests at a time per instance, keep every tile for 60 days and back off after failures.
     Per-instance policy, from the wiki's instance table (read 2026-11-09): main instance overpass-api.de "under
     10,000 queries per day and 1 GB per day", send a User-Agent, pause 30 s after HTTP 429/406, "nowadays this server
     is overloaded"; maps.mail.ru (VK Maps) "currently no requests limitations"; overpass.private.coffee "no rate
@@ -40,7 +40,7 @@ Data, services and the terms relied on (all read 2026-11-09):
     which is what _fetch_elements does. The slot check via /api/status is not used: it was slower than the query.
   * A tile is read from the local extract (EXTRACT, built by osm_build.py) when wholly inside it: the same
     OSM data, cut from the OpenStreetMap planet on AWS Open Data (osm-pds) with data/seed/us.poly (ODbL 1.0,
-    (c) OpenStreetMap contributors; before 2026-12-15 from Geofabrik's US file), no network. (2026-11-27) The 30-day refresh reads
+    (c) OpenStreetMap contributors; before 2026-12-15 from Geofabrik's US file), no network. (2026-11-27) The 60-day refresh reads
     it too (rebuilt monthly: osm_extract.py, ops/atlas-osm-extract.sh); Overpass is asked only with ATLAS_OVERPASS=1.
   * Nominatim public instance (https://operations.osmfoundation.org/policies/nominatim/, re-read 2026-11-27): an
     absolute maximum of 1 request a second, an identifying User-Agent, results cached; systematic queries, "including
@@ -100,7 +100,7 @@ UA = _tp.APP_UA      # the app identifier; requests send thirdparty.user_agent()
 # old places.py tiles, so the October fetch log maps one-to-one onto tiles (import_snapshot). ----
 from .osm_build import (AMENITIES, CRAFTS, PLACE_KINDS, TILE_DEG, EXTRACT_TAGS as _EXTRACT_TAGS,  # noqa: E402,F401
                         build_extract, read_poly as _read_poly, tile_of, wrap_lon as _wrap_lon, write_extract)  # noqa: F401 - re-exported
-TILE_TTL_S = 30 * 86400          # re-fetch a loaded tile after 30 days
+TILE_TTL_S = 60 * 86400          # map data older than this is reloaded, and never loaded (docs/DECISIONS.md "The map may be 60 days old")
 FAIL_BACKOFF_S = 60              # a tile that failed is not retried sooner than this
 STALE_BACKOFF_S = 6 * 3600       # a loaded tile whose refresh failed keeps serving; next refresh attempt after this
 MAX_TILES_PER_QUERY = 6          # one Overpass query per group of tiles
@@ -404,7 +404,18 @@ def _upsert_brands(con: sqlite3.Connection, names: dict[str, str | None]) -> Non
 def _keep_known_websites(con: sqlite3.Connection, rows: list[dict]) -> None:
     """A refresh must not lose a website we hold for a venue the map has none for: discovery finds venues' own sites
     by name and wrote them to venues.website (the removed discover.find_sites; an agent's claimed site), and INSERT OR
-    REPLACE would blank them every TILE_TTL_S. A website the map does give always wins."""
+    REPLACE would blank them every TILE_TTL_S. A website the map does give wins, but its social or directory page
+    never replaces a venue's own site that Overture or Foursquare gave us (2026-12-25)."""
+    from . import layers as L
+    paged = {r["venue_id"]: r for r in rows if r.get("website") and
+             not L._own_site(r["website"] if "//" in r["website"] else "http://" + r["website"])}
+    ids = list(paged)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        for v in con.execute("SELECT venue_id, website FROM venues v WHERE EXISTS (SELECT 1 FROM venue_facts f WHERE "
+                             "f.venue_id=v.venue_id AND f.field='website' AND f.layer IN ('overture','fsq') AND "
+                             f"f.value=v.website) AND venue_id IN ({','.join('?' * len(chunk))})", chunk).fetchall():
+            paged[v["venue_id"]]["website"] = v["website"]
     bare = {r["venue_id"]: r for r in rows if not r.get("website")}
     ids = list(bare)
     for i in range(0, len(ids), 500):
@@ -615,6 +626,29 @@ def _read_soon(con, vid: str, now: str) -> None:
         pass
 
 
+def _layer_twins(con, rows: list[dict]) -> dict[str, str]:
+    """{map id: our id} of the map's new places that we already hold from Overture or Foursquare (the name and distance
+    by which such a record is matched to a map venue, layers.apply_overture). Each venue of ours is taken once."""
+    from . import layers as L
+    have, out, geo = L.on_file(con, [r["venue_id"] for r in rows]), {}, {}
+    pad = L.OVERTURE_M / 70_000                     # degrees, enough for longitude up to latitude 50
+    for r in rows:
+        if r["venue_id"] in have:
+            continue
+        ours = L.Index(v for v in L._venues_in(con, (r["lat"] - pad, r["lon"] - pad, r["lat"] + pad, r["lon"] + pad))
+                       if v["venue_id"].startswith(("overture/", "fsq/")) and v["venue_id"] not in out.values())
+        v = ours.match(r["name"], r["lat"], r["lon"], L.OVERTURE_M)
+        if not v and ours.grid:
+            t = tile_of(r["lat"], r["lon"])
+            if t not in geo:
+                geo[t] = L.place_words(con, tile_bounds(t))
+            near = [x for _, x in ours.near(r["lat"], r["lon"], L.TWIN_M) if L._twin_name(r["name"], x["name"], geo[t])]
+            v = near[0] if len(near) == 1 else None
+        if v:
+            out[r["venue_id"]] = v["venue_id"]
+    return out
+
+
 def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = None, busy_s: float | None = None,
                  kinds: tuple = OVERPASS_KINDS) -> int:
     """Write one finished map answer (Overpass, or the local extract with kinds=EXTRACT_KINDS): venues, the tiles'
@@ -630,7 +664,10 @@ def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = N
     the venue's deal rows from serving (atlas/doubt.py). (2026-11-29) A gone venue whose business this answer has
     under another id within REMAP_M (redrawn) is listed why='remapped' with that new_id instead, and is not held.
     (2026-12-22) A renamed venue that is then gone keeps its listing's old_name and start, so it is 'renamed' again when
-    it returns; it is never 'remapped', which would serve the old business's deals."""
+    it returns; it is never 'remapped', which would serve the old business's deals.
+    (2026-12-25) A place new on the map that we already hold from Overture or Foursquare (_layer_twins) is not stored a
+    second time: ours stays, and takes the map's opening hours and own website where it has none."""
+    from . import layers as L
     from . import site_finder as _sf
     now = store.now_iso()
     by_tile: dict[str, list[dict]] = {t: [] for t in tiles}
@@ -696,6 +733,7 @@ def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = N
                 f"SELECT venue_id, name, website FROM venues WHERE source='osm' AND venue_id IN "
                 f"({','.join('?' * len(chunk))})", chunk)})
         pins = _sf.pinned(con, ids)
+        twins = _layer_twins(con, list(present.values()))
         with con:
             # held venues the map has again: no longer gone (one renamed before it went, old_name, is judged next)
             back = [x for x in ids if x not in aliased]     # (review of #85) an alias in use is kept
@@ -759,8 +797,17 @@ def _store_tiles(tiles: list[str], elements: list[dict], data_at: str | None = N
                         con.execute("DELETE FROM venues WHERE venue_id=?", (v["venue_id"],))
                         con.execute("DELETE FROM venue_facts WHERE venue_id=?", (v["venue_id"],))
                         con.execute("DELETE FROM meta WHERE k=?", (HOURS_META + v["venue_id"],))
+            refused = _sf._refused(con, twins.values())
+            for r in [r for rs in (*by_tile.values(), extra) for r in rs if r["venue_id"] in twins]:
+                site = r["website"] or ""       # a social page would keep the own site out, a refused one was taken back
+                site = site if not site or "//" in site else "http://" + site
+                lend = L._own_site(site) and (twins[r["venue_id"]], L.refused_key(site)) not in refused
+                for c in [c for c in ("opening_hours", "website") if r[c] and (c != "website" or lend)]:
+                    con.execute(f"UPDATE venues SET {c}=? WHERE venue_id=? AND COALESCE({c}, '')=''",
+                                (r[c], twins[r["venue_id"]]))
+            extra = [r for r in extra if r["venue_id"] not in twins]
             for t in tiles:
-                rows = by_tile[t]
+                rows = by_tile[t] = [r for r in by_tile[t] if r["venue_id"] not in twins]
                 _keep_known_websites(con, rows)
                 _sf.keep_pins(con, rows)        # (2026-12-14) a site / name the finder verified outlives a stale map
                 con.executemany(_INSERT, [[r[c] for c in _COLS] for r in rows])
@@ -950,7 +997,7 @@ def _fetch_elements(tiles: list[str], hard_s: float = FETCH_HARD_S) -> list[dict
 # osm_build.py), in milliseconds instead of 25-78 s. Only for tiles wholly inside the extract's boundary.
 # ATLAS_OSM_EXTRACT=<path> picks the file, 0 turns it off.
 # (2026-11-27, docs/DECISIONS.md "Monthly OSM extract") the refreshes now read the extract too: it is rebuilt monthly
-# (ops/atlas-osm-extract.sh) and a tile due its 30-day refresh reloads from it, no network. Overpass is asked only
+# (ops/atlas-osm-extract.sh) and a tile due its 60-day refresh reloads from it, no network. Overpass is asked only
 # with ATLAS_OVERPASS=1 (the owner's switch; robots.txt is still honoured per thirdparty.ROBOTS), and then only for
 # tiles the extract does not cover. Off, such a tile stays unloaded ('failed') and an ask there says the map is not
 # loaded (search coverage.map).
@@ -1058,9 +1105,9 @@ def _extract_elements(tiles: list[str], path: str | None = None) -> list[dict] |
 def _fetcher(tiles: list[str], events: list[threading.Event], out: dict) -> None:
     try:
         try:
-            # (2026-11-27, docs/DECISIONS.md "Monthly OSM extract") a first load AND a 30-day refresh read the local
+            # (2026-11-27, docs/DECISIONS.md "Monthly OSM extract") a first load AND a 60-day refresh read the local
             # extract (rebuilt monthly, ops/atlas-osm-extract.sh), store-only: a tile from it is dated by its data, so
-            # it falls due when that data turns 30 days old and then reloads from the newer file, dropping venues
+            # it falls due when that data turns 60 days old and then reloads from the newer file, dropping venues
             # closed since (a venue with deal rows is held and reported, _store_tiles). Overpass only with
             # ATLAS_OVERPASS=1, for tiles the extract does not cover
             data_at = _extract_date()
@@ -1250,7 +1297,7 @@ ASK_MAP_BUSY_S = 2.0           # an ask waits at most this long for a write lock
 
 def ensure_local(lat: float, lon: float, radius_m: float, budget_s: float | None = None) -> dict:
     """The map for an ask, from the local extract only. The tiles the circle touches that were never loaded (no
-    venue_tiles row, or a 'failed' one, so holding no venue), or are due their 30-day refresh while the extract holds
+    venue_tiles row, or a 'failed' one, so holding no venue), or are due their 60-day refresh while the extract holds
     newer data (2026-11-27), and lie wholly inside a usable extract are read from it and stored (_store_tiles with the
     extract's date, exactly what ensure_venues does). Never a network call: no Overpass (a tile outside the extract is
     left as it is), no venue
@@ -1268,7 +1315,7 @@ def ensure_local(lat: float, lon: float, radius_m: float, budget_s: float | None
         con = store.connect()
         have = {r["tile"]: r for r in con.execute(
             f"SELECT * FROM venue_tiles WHERE tile IN ({','.join('?' * len(tiles))})", tiles)}
-        # never loaded or failed, and (2026-11-27) a loaded tile due its 30-day refresh (or 'stale' past its backoff)
+        # never loaded or failed, and (2026-11-27) a loaded tile due its 60-day refresh (or 'stale' past its backoff)
         # when the extract's data is newer than the tile's: reloaded from the extract, store-only
         now = _now()
         want = [t for t in tiles if have.get(t) is None or have[t]["status"] == "failed" or
@@ -3670,7 +3717,7 @@ def import_snapshot(snapshot_dir: Path | None = None) -> dict:
 
     A tile is marked loaded ONLY when the snapshot's own crawl_log has a successful fetch of exactly that square
     (places.py logged each 0.03 degree tile as 'overpass:(s, w, n, e)', status 200; our tiles use the same grid), i.e.
-    the whole tile was demonstrably fetched; its fetched_at is that fetch's time, so it refreshes 30 days after
+    the whole tile was demonstrably fetched; its fetched_at is that fetch's time, so it refreshes 60 days after
     October like any other tile. Snapshot venues outside logged squares are imported but their tiles stay unmarked. venues_live (Washington, DC)
     has no fetch log, so its tiles stay unmarked and are fetched lazily; its venues are still imported. Snapshot
     tiles pre-date nightclub / craft=brewery loading; they gain those at their refresh. Rows never overwrite a venue
@@ -3751,7 +3798,7 @@ def main(argv: list[str] | None = None) -> int:
     rl = sub.add_parser("extract-reload", help="reload map tiles from the local extract, store-only: the onboarded "
                                                "areas' tiles (or every loaded tile with --all-tiles)")
     rl.add_argument("--all-tiles", action="store_true")
-    rl.add_argument("--force", action="store_true", help="every tile, not only those due their 30-day refresh")
+    rl.add_argument("--force", action="store_true", help="every tile, not only those due their 60-day refresh")
     sub.add_parser("map-gone", help="venues held because something hangs on them while the map no longer has them, or "
                                          "has them under another business's name (their deal rows are not served)")
     a = ap.parse_args(argv)

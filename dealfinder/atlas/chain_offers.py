@@ -40,6 +40,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .once import read_once
 from . import plain as _plain
 from . import store, verify
 
@@ -1984,6 +1985,11 @@ def seed_chains() -> dict[str, dict]:
     return out
 
 
+def is_counter(brand_key: str | None) -> bool:
+    """A fast-food, cafe or ice cream chain, by the map's `kind` in data/seed/chain_seed.json."""
+    return bool(brand_key) and (seed_chains().get(verify.alias_key(brand_key)) or {}).get("kind") in ("fast_food", "cafe", "ice_cream")
+
+
 def chain_names(brand_key: str) -> list[str]:
     s = seed_chains().get(verify.alias_key(brand_key)) or {}
     return [brand_key, *verify.brand_names(brand_key), *([s["name"]] if s.get("name") else []), *(s.get("aliases") or [])]
@@ -2819,8 +2825,13 @@ def copy_index(con) -> dict:
     held = chain_repair.held(con)
     key = (str(store.DB),) + tuple(con.execute("SELECT COUNT(*), MAX(updated_at), MAX(checked_at) FROM chain_offer").fetchone()) \
         + (tuple(sorted(held)),)
-    if _COPY_INDEX["key"] == key:
-        return _COPY_INDEX["by_brand"]
+    def fill():
+        _COPY_INDEX.update(key=key, by_brand=_copy_index(con, held))
+    read_once(_COPY_INDEX, lambda: _COPY_INDEX["key"] == key, lambda: (_COPY_INDEX["key"] or ("",))[0] == key[0], fill)
+    return _COPY_INDEX["by_brand"]
+
+
+def _copy_index(con, held) -> dict:
     by: dict = {}
     for r in con.execute("SELECT offer_id, brand_key, status, title, terms, items, sources, windows FROM chain_offer"):
         if r["offer_id"] in held:
@@ -2841,7 +2852,6 @@ def copy_index(con) -> dict:
             "words": _copy_words(r["title"] + " " + " ".join(str(i.get("name") or "") for i in items)),
             "days": _copy_days(w.get("days") if isinstance(w, dict) else None),
             "start": (w.get("start_time") if isinstance(w, dict) else None) or None})
-    _COPY_INDEX.update(key=key, by_brand=by)
     return by
 
 
@@ -2946,8 +2956,13 @@ def ghost_branches(con) -> dict[str, dict]:
     another branch's store page (see the note above), and those of _unlisted_fsq and chain_lists.marks (peer None). Rebuilt when the venues table grows (its largest rowid) or the marks change."""
     key = (str(store.DB), con.execute("SELECT MAX(rowid) FROM venues").fetchone()[0],
            *con.execute("SELECT COUNT(*), MAX(at) FROM venue_facts WHERE field='chain_list'").fetchone())
-    if _GHOSTS["key"] == key:
-        return _GHOSTS["ids"]
+    def fill():
+        _GHOSTS.update(key=key, ids=_ghosts(con))
+    read_once(_GHOSTS, lambda: _GHOSTS["key"] == key, lambda: (_GHOSTS["key"] or ("",))[0] == key[0], fill)
+    return _GHOSTS["ids"]
+
+
+def _ghosts(con) -> dict[str, dict]:
     by: dict = {}
     for r in con.execute("SELECT venue_id, brand_key, addr, website, lat, lon FROM venues WHERE brand_key IS NOT NULL "
                          "AND brand_key != '' AND website LIKE '%/%-%'"):
@@ -2971,7 +2986,6 @@ def ghost_branches(con) -> dict[str, dict]:
             m_ = store.haversine_m(v["lat"], v["lon"], p["lat"], p["lon"])
             if m_ > GHOST_M:
                 out[v["venue_id"]] = {"page": k, "peer": p["venue_id"], "peer_addr": p["addr"], "m": round(m_)}
-    _GHOSTS.update(key=key, ids=out)
     return out
 
 

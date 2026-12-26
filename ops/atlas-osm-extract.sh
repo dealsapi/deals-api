@@ -5,7 +5,7 @@
 # run` (--force, --no-switch, --pbf FILE, ...), and `ops/atlas-osm-extract.sh rollback` points the map back at the
 # previous extract.
 #
-# When the current extract's OSM data is 14 days old or older (ATLAS_OSM_MIN_AGE_DAYS), atlas/osm_extract.py:
+# When the current extract's OSM data is 30 days old or older (ATLAS_OSM_MIN_AGE_DAYS), atlas/osm_extract.py:
 #   1. within its persisted limits (one successful download per 6 days, one attempt per 24 h: osm/download-state.json)
 #      picks the newest dated OSM planet on AWS Open Data (osm-pds: 2026/planet-YYMMDD.osm.pbf, ~96 GB; one anonymous
 #      bucket listing, or the .part an earlier attempt left), fetches its .md5 once and downloads it on one connection

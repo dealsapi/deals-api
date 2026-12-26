@@ -153,6 +153,10 @@ _COUPLE = re.compile(r"\b(?:for (?:two|2|us two|the two of us)|couples?|date nig
                      r"(?:me and|with) my (?:wife|husband|girlfriend|boyfriend|partner|fianc[eé]e?|spouse|date|gf|bf)|"
                      r"my (?:wife|husband|girlfriend|boyfriend|partner|fianc[eé]e?|spouse|gf|bf) and (?:i|me))\b", re.I)
 _BIGGER = re.compile(r"\b(?:famil(?:y|ies)|group|party|crowd|team|office|everyone|everybody|kids)\b", re.I)
+# (2026-12-24) the whole ask is one of these: a closed list by design (rank.wrong_for_two rows go last); any other ask is not touched
+_FOR_TWO = re.compile(r"(?:(?:a|the|our|good|best|nice) )*(?:date night(?: dinner)?|romantic (?:dinner(?: for (?:two|2))?|meal)|anniversary dinner|(?:table|dinner) for (?:two|2)|"
+                      r"dinner with my (?:wife|husband|girlfriend|boyfriend|partner))(?: (?:deals?|specials?|tonight|today|near me|nearby))*"
+                      r"(?: (?:in|near) (?!.*\b(?:with|for|and|or|no|not)\b)[^\d$]+)?[\s.!?]*", re.I)
 # items that are bar drinks (every dish under "alcohol" in the taxonomy), or (oysters) a happy-hour staple: an ask
 # about one of these stays a "best deal" ask
 DRINK_ITEMS = {"oyster"} | {d for d in _lex.DISH if "alcohol" in _lex.ancestors(d)}
@@ -684,6 +688,7 @@ def parse(text: str | None, local_now: datetime, fuzzy: bool = True) -> dict:
     out["sit_down"] = bool(_SIT_DOWN.search(low)) and not out["quick"]
     big = bool(_PARTY_N.search(low) or _PARTY_N.search(str(text or "")))
     out["group"] = bool(_GROUP.search(low) or big or _COUPLE.search(low))
+    out["for_two"] = bool(_FOR_TWO.fullmatch(str(text or "").strip())) and not (out["items"] or out["cuisines"])
     out["couple"] = out["group"] and bool(_COUPLE.search(low)) and not big and not _BIGGER.search(low)
     from .. import who
     who.apply(out, **who.read_words(low, _GROUP, _PARTY_N, out["couple"]))
@@ -879,8 +884,8 @@ def leftover(text: str | None, fuzzy: bool = True) -> str:
 
 def strip_phrase(text: str, phrase: str) -> str:
     """`text` without the first occurrence of `phrase` (a venue or place name the caller resolved), matched
-    loosely on letters and digits, so "Coin-Op happy hour" minus "coin op" is "happy hour"."""
-    toks = [re.escape(t) for t in re.findall(r"[A-Za-z0-9]+", phrase or "")]
+    loosely on letters and digits, so "Coin-Op happy hour" minus "coin op" is "happy hour" ("&" is "and", "Joey's" "joeys")."""
+    toks = ["(?:and|n)?" if t == "and" else re.sub("s$", "'?s", t) for t in re.findall(r"[A-Za-z0-9]+", phrase or "")]
     if not toks:
         return text
     rx = re.compile(r"(?<![A-Za-z0-9])" + r"[^A-Za-z0-9]*".join(toks) + r"(?:'s)?(?![A-Za-z0-9])", re.I)

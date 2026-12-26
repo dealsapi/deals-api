@@ -179,7 +179,55 @@ def relocate(con, did: str, page_text: str | None, url: str, at: str) -> bool:
     r = con.execute("SELECT extractor FROM deal_field WHERE deal_id=? LIMIT 1", (did,)).fetchone()
     if not r:
         return False
-    return _evidence_safely(con, did, page_text, url, at, r[0] or extractor_of("refresh", None)) is not None
+    others = _other_item_rows(con, did, {url})
+    h = _evidence_safely(con, did, page_text, url, at, r[0] or extractor_of("refresh", None))
+    if h is not None:
+        _put_item_rows(con, did, others)
+    return h is not None
+
+
+# ---- (2026-12-25) one row, items of several pages: deal_field says which page each item was read from
+def _other_item_rows(con, did: str, but: set[str]) -> list[dict]:
+    """The item records of another page than the row's own and those in `but`. Reads only."""
+    own = con.execute("SELECT url FROM deal_field WHERE deal_id=? AND field!='item' LIMIT 1", (did,)).fetchone()
+    return [dict(r) for r in con.execute("SELECT * FROM deal_field WHERE deal_id=? AND field='item'", (did,))
+            if own and r["url"] not in but | {own[0]}]
+
+
+def _put_item_rows(con, did: str, rows: list[dict]) -> None:
+    """Each row in the place of the record its item had."""
+    con.executemany("DELETE FROM deal_field WHERE deal_id=? AND field='item' AND value=?", [(did, r["value"]) for r in rows])
+    n = con.execute("SELECT COALESCE(MAX(ord), -1) + 1 FROM deal_field WHERE deal_id=? AND field='item'", (did,)).fetchone()[0]
+    con.executemany(f"INSERT INTO deal_field ({','.join(lineage.COLS)}) VALUES ({','.join('?' * len(lineage.COLS))})",
+                    [[{**r, "deal_id": did, "ord": n + k}.get(c) for c in lineage.COLS] for k, r in enumerate(rows)])
+
+
+def record_items(con, did: str, items: list[dict], url: str, text: str | None, at: str | None, extractor: str) -> None:
+    """The page these items of the row were read from, and where on it. A failure costs the record, never the deal (as
+    _evidence_safely). Caller commits."""
+    con.execute("SAVEPOINT item_pages")
+    try:
+        h, now = lineage.put_snapshot(con, lineage.visible(text)) if text else None, store.now_iso()
+        q = con.execute("SELECT quote FROM evidence WHERE deal_id=? AND url=?", (did, url)).fetchone()
+        _put_item_rows(con, did, [
+            {**f, "pos_start": f["start"], "pos_end": f["end"], "url": url, "page_hash": h, "fetched_at": at, "extractor": extractor,
+             "locator_v": lineage.LOCATOR_V, "at": now, "checked_at": at}
+            for i in items for f in lineage.locate({"items": [i]}, q and q[0], text or "") if f["field"] == "item"])
+    except Exception as ex:  # noqa: BLE001
+        con.execute("ROLLBACK TO SAVEPOINT item_pages")
+        LOCATE_ERRORS["n"] += 1
+        LOCATE_ERRORS["last"] = f"{did}: record_items {type(ex).__name__}: {str(ex)[:160]}"
+    con.execute("RELEASE SAVEPOINT item_pages")
+
+
+def same_schedule(a: dict, b: dict) -> bool:
+    """Both are on at the same days, hours and dates. Pure."""
+    def when(t):
+        return [sorted(_json(t.get("days")) or range(7))] + [t.get(k) or None for k in ("start_time", "end_time", "valid_from", "valid_to")]
+    return when(a) == when(b)
+
+
+ITEMS_MAX = 12              # items a row holds
 
 
 # ---- (2026-11-24, op59) the rewrite guard. A blind read of 30 of the 2026-11-24 rewrites that moved days, hours,
@@ -597,40 +645,67 @@ def terms_moved(before: dict, after: dict, tags: dict | None) -> bool:
     return bool(moves) or (before.get("code") or None) != (after.get("code") or None) or saving(before) != saving(after)
 
 
+def _priced(items) -> set[str]:
+    return {i.get("name") for i in items or [] if i.get("price") is not None}
+
+
+def states_other_offer(old: dict, new: dict) -> bool:
+    """The stored row's title or items state a saving of their own, which the new row does not say again. Pure."""
+    from . import discover, still_on_page
+    said = f"{old['title']} " + " ".join(str(i.get("name") or "") for i in _json(old["items"]) or [])
+    return still_on_page.offer_stated(said) and \
+        discover._jacc(discover._title_words(old["title"]), discover._title_words(new["title"])) < 0.5
+
+
+def own_row(old: dict, new: dict) -> bool:
+    """Two rows of one slot that stay two: one states a saving without a price, the other a priced offer, at other days
+    or hours (either may come first). One row has one schedule. Pure."""
+    says = any(new.get(k) for k in ("days", "start_time", "end_time", "valid_from", "valid_to"))
+    bare, priced = sorted((old, new), key=lambda r: bool(_priced(_json(r["items"]))))
+    return bool(says and _priced(_json(priced["items"])) and not _priced(_json(bare["items"])) and
+                not same_schedule(old, new) and states_other_offer(bare, priced))
+
+
 def fold_into(con, did: str, d: dict, ev: list[dict], trust: str, source: str | None = None) -> None:
     """Fold a second row for the same slot into the stored deal: extra items, tags and evidence; trust only rises.
-    When the stored row has no prices and this one does, this one's title, items and prices replace it. (ingest's
-    merge, moved here unchanged; now logged.)"""
-    old = con.execute("SELECT items, trust FROM deals WHERE deal_id=?", (did,)).fetchone()
+    A stored row that states no offer yet ("Happy hour 4-7pm") takes this one's title, items, prices and schedule; one
+    that does ("half-price oysters") keeps them all and gets this one's added (2026-12-25), in the title where both fit. (ingest's merge, moved here
+    unchanged; now logged.)"""
+    old = con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone()
     if not old:
         return
-    from . import windows
+    from . import discover, windows
     before = terms_of(con, did)
     try:
         items = json.loads(old["items"] or "[]")
     except ValueError:
         items = []
     best = trust if store.TRUST.index(trust) < store.TRUST.index(old["trust"]) else old["trust"]
-    priced_old = sum(1 for i in items if i.get("price") is not None)
-    priced_new = sum(1 for i in d["items"] if i.get("price") is not None)
-    if priced_new and not priced_old:
+    first, second = _priced(items), _priced(d["items"])
+    stands = states_other_offer(old, d)
+    if second and not first and not stands:
         # the title that replaces the stored one brings its whole schedule with it (2026-12-22: "4-5-6 every day" kept an
         # early bird's Mon-Fri, a Dec 28 night another offer's days); one that states none keeps the stored one
         when = {k: d.get(k) or None for k in ("days", "start_time", "end_time", "valid_from", "valid_to")}
         nodays = "days_unstated" in d.get("_markers", ["days_unstated"]) and not when["days"]
         says = any(when.values()) or not nodays
         windows.set_row(con, did, {
-            "title": d["title"], "summary": d.get("summary"), "items": d["items"][:12],
+            "title": d["title"], "summary": d.get("summary"), "items": d["items"][:ITEMS_MAX],
             **{k: d.get(k) for k in ("price", "regular_price", "savings_abs", "savings_pct")}, **(when if says else {})},
             basis={"days_unstated": nodays, "hours_unstated": "hours_unstated" in d.get("_markers", ())} if says else None)
+        added = d["items"][:ITEMS_MAX]
     else:
+        if second and not first:
+            items = [i for i in items if i.get("name") not in second]          # the same thing, now with its price
+            both = f"{old['title']}; {d['title']}"
+            windows.set_row(con, did, {"title": both if len(both) <= discover.TITLE_MAX else old["title"],
+                                       "summary": " ".join(filter(None, (old["summary"], d.get("summary")))) or None})
         names = {i.get("name") for i in items}
-        items += [i for i in d["items"] if i["name"] not in names]
-        con.execute("UPDATE deals SET items=? WHERE deal_id=?", (json.dumps(items[:12]), did))
+        added = [i for i in d["items"] if i["name"] not in names][:max(0, ITEMS_MAX - len(items))]
+        con.execute("UPDATE deals SET items=? WHERE deal_id=?", (json.dumps((items + added)[:ITEMS_MAX]), did))
     con.execute("UPDATE deals SET trust=?, last_confirmed=CASE WHEN ?='confirmed' THEN ? ELSE last_confirmed END "
                 "WHERE deal_id=?", (best, best, store.now_iso(), did))
-    from .discover import _tags_of
-    for dim, values in _tags_of(d).items():
+    for dim, values in discover._tags_of(d).items():
         if dim in ("basis", "country", "currency"):
             continue
         for v in values:
@@ -640,6 +715,11 @@ def fold_into(con, did: str, d: dict, ev: list[dict], trust: str, source: str | 
         con.execute("INSERT OR IGNORE INTO evidence VALUES (?,?,?,?,?,?,?,?)",
                     (did, e["url"], e.get("host"), e.get("kind") or "other", (e.get("quote") or "")[:160],
                      e.get("source_date"), int(bool(e.get("page_confirmed"))), e.get("checked_at") or store.now_iso()))
+    from . import tiers
+    page = tiers.cited(ev) or (ev[0] if ev else None)
+    if page:
+        record_items(con, did, added, page["url"], (d.get("_tier_texts") or {}).get(page["url"]), page.get("checked_at"),
+                     extractor_of(source, d.get("_extractor")))
     from . import dishes
     dishes.relink(con, [did])           # title / items / family tags changed: the dish links follow
     after = terms_of(con, did)

@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urlparse
 
+from .once import read_once
 from ..switches import switch
 from . import holds, lineage, menu_prices, places, store
 
@@ -546,7 +547,8 @@ def _load(con) -> dict:
     from .. import safety
     stamp = con.execute("SELECT v FROM meta WHERE k=?", (STAMP,)).fetchone()
     stamp = stamp["v"] if stamp else None
-    if stamp != _CACHE["stamp"]:
+
+    def fill():
         rows, held = {}, holds.every(con, HOLD)
         # never a row whose page has since been read with a text that did not bear it out (recheck: unclear)
         for r in _open(con, "AND NOT EXISTS (SELECT 1 FROM page_read p WHERE p.url=price_seen.url AND "
@@ -556,6 +558,7 @@ def _load(con) -> dict:
             mine = rows.setdefault(r["place_id"], [])
             mine.append(_row(len(mine), r))
         _CACHE.update(stamp=stamp, rows=rows)
+    read_once(_CACHE, lambda: stamp == _CACHE["stamp"], lambda: _CACHE["stamp"], fill)
     return _CACHE["rows"]
 
 

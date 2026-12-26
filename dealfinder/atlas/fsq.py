@@ -23,8 +23,8 @@ Three steps, each resumable:
    * else a new venue `fsq/<fsq_place_id>`, when it is open, recent, not an organisation or company registration,
      inside the US, inside a loaded OSM tile, and resembles no venue within DUP_M by name, phone or website host;
      added only with an own website that carries its name (2026-12-15: phone-only records are counted, not added).
-   Every write is a venue_facts row of layer 'fsq' (release, fsq_place_id). `replace_tile` replaces a tile's previous
-   run in one short write transaction (matching done first, read only, against the store as the undo will leave it);
+   Every write is a venue_facts row of layer 'fsq' (release, fsq_place_id), a tile's in one short write transaction
+   (matching done first, read only). A re-run only adds (docs/DECISIONS.md "A re-lay only adds");
    `undo_all` (`jobs fsq undo`) takes the layer back, recounts brands and clears the removed venues' screening rows.
 
 No model call, no page fetch here: an fsq website is read by the sweep only after layers.check_sites found it live
@@ -287,28 +287,20 @@ def _host_core(h: str) -> str:
 _INSERT_NEW = V._INSERT.replace("INSERT OR REPLACE", "INSERT OR IGNORE")   # never over a surviving fsq/<id> row
 
 
-def apply(con, recs: list[dict], release: str, box, loaded: set[str] | None = None, view: dict | None = None,
+def apply(con, recs: list[dict], release: str, box, loaded: set[str] | None = None, again: bool = False,
           upsert_brands: bool = True) -> dict:
-    """The layer over the box (see the module doc). Caller commits. `view` (replace_tile): the store as it will be once
-    the records' previous run is taken back, so matching never sees this layer's own earlier writes: `gone` venue ids
-    (left out), `site_back` {venue_id: website after the undo}, `phone_drop` venue ids whose fsq phone goes.
+    """The layer over the box (see the module doc). Caller commits. A venue on file is never written over; `again`
+    (the tile was laid before): also its social or directory page stays (layers.apply_overture).
     upsert_brands=False: the brand keys are returned in out["_brands"] for the caller to recount after its writes."""
-    view = view or {}
-    gone, site_back, phone_drop = view.get("gone", set()), view.get("site_back", {}), view.get("phone_drop", set())
     pad = DUP_M / 111_000
-    near = [v for v in L._venues_in(con, (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad))
-            if v["venue_id"] not in gone]
-    for v in near:
-        if v["venue_id"] in site_back:
-            v["website"] = site_back[v["venue_id"]]
+    near = L._venues_in(con, (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad))
     vids = [v["venue_id"] for v in near]
     phone_of: dict[str, str] = {}
     for i in range(0, len(vids), 500):
         part = vids[i:i + 500]
-        for vid, ph, layer in con.execute(f"SELECT venue_id, value, layer FROM venue_facts WHERE field='phone' AND "
-                                          f"venue_id IN ({','.join('?' * len(part))})", part):
-            if not (layer == LAYER and vid in phone_drop):
-                phone_of.setdefault(vid, ph)
+        for vid, ph in con.execute(f"SELECT venue_id, value FROM venue_facts WHERE field='phone' AND venue_id IN "
+                                   f"({','.join('?' * len(part))})", part):
+            phone_of.setdefault(vid, ph)
     addr_of: dict[str, str] = {}
     for i in range(0, len(vids), 500):           # (layers._venues_in reads no address)
         part = vids[i:i + 500]
@@ -321,6 +313,7 @@ def apply(con, recs: list[dict], release: str, box, loaded: set[str] | None = No
     if loaded is None:
         loaded = {r[0] for r in con.execute("SELECT tile FROM venue_tiles WHERE status='ok'")}
     refused = {(r[0], r[1]) for r in con.execute("SELECT venue_id, value FROM venue_facts WHERE field='website_refused'")}
+    on_file = L.on_file(con, ["fsq/" + p["id"] for p in recs])
     geo = L.place_words(con, box)
     new_cut = (date.fromisoformat(release) - timedelta(days=NEW_MAX_AGE_D)).isoformat()
     out = {"places": len(recs), "matched": 0, "matched_twin": 0, "matched_phone": 0, "websites": 0,
@@ -357,7 +350,7 @@ def apply(con, recs: list[dict], release: str, box, loaded: set[str] | None = No
             old = v.get("website")
             old_own = bool(old) and L._own_site(old if "//" in old else "http://" + old)
             out["foreign_refused"] += bool(fit) and site is None and not old_own
-            if site and not old_own:
+            if site and not old_own and not (again and old):
                 if old and L.far_by_pages(con, v, site):
                     site = None
                 else:
@@ -375,6 +368,8 @@ def apply(con, recs: list[dict], release: str, box, loaded: set[str] | None = No
                 out["phones"] += 1
             continue
         # ---- a place the map lacks
+        if "fsq/" + p["id"] in on_file:
+            continue
         if (p.get("refreshed") or "") < new_cut:
             out["stale"] += 1
             continue
@@ -438,7 +433,7 @@ def apply(con, recs: list[dict], release: str, box, loaded: set[str] | None = No
 
 
 class _Staged:
-    """Reads go to the store; writes are kept for the swap (replace_tile), so matching holds no write lock."""
+    """Reads go to the store; writes are kept for one short transaction (apply_tile), so matching holds no write lock."""
 
     def __init__(self, con):
         self.con, self.ops = con, []
@@ -448,45 +443,6 @@ class _Staged:
             self.ops.append((sql, args))
             return None
         return self.con.execute(sql, args)
-
-
-def _pid(ref: str | None) -> str:
-    return (ref or "").split(" ", 1)[0]
-
-
-def _owned_facts(con, pids: set[str], own, release: str) -> list[dict]:
-    """The layer's facts a replace of this tile takes back: those of its records (any venue, also one across the
-    tile's edge), and those on venues inside the tile whose record is no longer in the release (gone or moved)."""
-    s, w, n, e = own
-    inside = [r[0] for r in con.execute("SELECT venue_id FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
-                                        (s, n, w, e))]
-    rows = []
-    for i in range(0, len(inside), 500):
-        part = inside[i:i + 500]
-        rows += [dict(r) for r in con.execute(
-            "SELECT f.venue_id, f.field, f.value, f.ref, v.lat, v.lon, v.website, v.source, v.brand_key FROM "
-            f"venue_facts f JOIN venues v USING(venue_id) WHERE f.layer=? AND f.venue_id IN ({','.join('?' * len(part))})",
-            [LAYER] + part)]
-    out = [r for r in rows if _pid(r["ref"]) in pids or not _in_release(release, _pid(r["ref"]))]
-    if pids:
-        seen = {(r["venue_id"], r["field"]) for r in out}
-        ids = sorted(pids)
-        for i in range(0, len(ids), 400):
-            part = ids[i:i + 400]
-            for r in con.execute(
-                    "SELECT f.venue_id, f.field, f.value, f.ref, v.lat, v.lon, v.website, v.source, v.brand_key FROM "
-                    "venue_facts f LEFT JOIN venues v USING(venue_id) WHERE f.layer=? AND substr(f.ref, 1, "
-                    f"instr(f.ref || ' ', ' ') - 1) IN ({','.join('?' * len(part))})", [LAYER] + part):
-                if (r["venue_id"], r["field"]) not in seen:
-                    out.append(dict(r))
-    return out
-
-
-def _in_release(release: str, pid: str) -> bool:
-    try:
-        return _extract_con(release).execute("SELECT 1 FROM place WHERE id=?", (pid,)).fetchone() is not None
-    except sqlite3.Error:
-        return True                  # no extract to ask: never take a fact back for that
 
 
 def _view_of(con, facts: list[dict]) -> dict:
@@ -501,8 +457,7 @@ def _view_of(con, facts: list[dict]) -> dict:
     prev = {f["venue_id"]: f["value"] for f in facts if f["field"] == "website_prev"}
     site_back = {f["venue_id"]: prev.get(f["venue_id"]) for f in facts
                  if f["field"] == "website" and f["website"] == f["value"]}
-    return {"gone": added - hang, "kept": added & hang, "site_back": site_back,
-            "phone_drop": {f["venue_id"] for f in facts if f["field"] == "phone"}}
+    return {"gone": added - hang, "kept": added & hang, "site_back": site_back}
 
 
 def _take_back(con, facts: list[dict], view: dict) -> dict:
@@ -543,51 +498,30 @@ def _orphans(con, ids) -> int:
     return n
 
 
-def replace_tile(con, tile: str, release: str | None = None, loaded: set[str] | None = None,
-                 dry_run: bool = False) -> dict | None:
-    """The layer over one loaded tile, replacing its previous run there in ONE short write transaction: the matching
-    runs first, read only, against the store as it will be after the undo (`_view_of`); then the undo and the new
-    writes are applied together and committed, so the map never shows the tile without its Foursquare venues.
+def apply_tile(con, tile: str, release: str | None = None, loaded: set[str] | None = None, again: bool = True,
+               dry_run: bool = False) -> dict | None:
+    """The layer over one loaded tile: the matching runs first, read only, then the writes in ONE short transaction. It
+    adds venues and fills blanks, and removes nothing (docs/DECISIONS.md "A re-lay only adds").
     dry_run: nothing written (works on a read-only connection). None when no extract is on disk."""
     release = release or latest_local()
     if not release:
         return None
-    box = V.tile_bounds(tile)
-    own = (box[0], box[1], box[2] - 1e-9, box[3] - 1e-9)
-    recs = places(release, tile)
-    facts = _owned_facts(con, {r["id"] for r in recs}, own, release)
-    view = _view_of(con, facts)
     st = _Staged(con)
-    r = apply(st, recs, release, box, loaded, view=view, upsert_brands=False)
+    r = apply(st, places(release, tile), release, V.tile_bounds(tile), loaded, again, upsert_brands=False)
     brands = r.pop("_brands", {})
-    r.update(websites_removed=len(view["site_back"]), venues_removed=len(view["gone"]))
     if dry_run:
         return {**r, "release": release}
     t0 = time.monotonic()
     try:
-        und = _take_back(con, facts, view)
         for sql, args in st.ops:
             con.execute(sql, args)
-        r["orphan_rows"] = _orphans(con, view["gone"])
-        # (2026-12-14, review of #256) the take-back and re-add of the tile's Foursquare venues brings back a stale
-        # website / name the site finder replaced: its pins are put back in the same transaction (apply_tile and
-        # backfill both come through here)
-        from . import site_finder as _sf
-        r["pins_kept"] = _sf.reapply_pins(con, own)
-        gone_brands = {f["brand_key"] for f in facts if f["field"] == "added" and f["brand_key"]}
-        V._upsert_brands(con, {**{k: None for k in gone_brands}, **brands})
+        V._upsert_brands(con, brands)
         con.commit()
     except BaseException:
         con.rollback()
         raise
-    r.update(und)
     r["lock_s"] = round(time.monotonic() - t0, 3)
     return {**r, "release": release}
-
-
-def apply_tile(con, tile: str, release: str | None = None, loaded: set[str] | None = None) -> dict | None:
-    """(kept for callers) replace_tile."""
-    return replace_tile(con, tile, release, loaded)
 
 
 def undo_all(con) -> dict:
@@ -609,8 +543,8 @@ def undo_all(con) -> dict:
 
 def backfill(con, tiles: list[str] | None = None, release: str | None = None, dry_run: bool = False,
              log=_log) -> dict:
-    """replace_tile over every loaded tile (or `tiles`): one short write transaction per tile, so the server and other
-    jobs are never kept waiting, and a re-run replaces tile by tile (the map never loses the layer mid-run).
+    """apply_tile over every loaded tile (or `tiles`): one short write transaction per tile, so the server and other
+    jobs are never kept waiting.
     dry_run: read only, nothing written (each tile is judged against the store as it is, so counts near tile edges
     can differ slightly from a real run's)."""
     release = release or latest_local()
@@ -621,7 +555,7 @@ def backfill(con, tiles: list[str] | None = None, release: str | None = None, dr
     tot: dict = {"tiles": 0, "release": release, "max_lock_s": 0.0}
     t0 = time.monotonic()
     for i, t in enumerate(todo, 1):
-        r = replace_tile(con, t, release, loaded, dry_run=dry_run) or {}
+        r = apply_tile(con, t, release, loaded, dry_run=dry_run) or {}
         r.pop("release", None)
         tot["max_lock_s"] = max(tot["max_lock_s"], r.pop("lock_s", 0.0))
         for k, n in r.items():

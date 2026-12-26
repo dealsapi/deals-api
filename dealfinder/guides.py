@@ -1,4 +1,4 @@
-"""Integration guides on dealsapi.dev: /guides and one page per client or SDK. devsite.write_pages renders them.
+"""Integration guides on dealsapi.dev: /guides, one page per client or SDK, and one for app developers. devsite.write_pages renders them.
 
 Each client's set-up steps were checked against that product's own documentation on 2026-12-21; the source comment
 above each guide names the page. Re-read it before changing steps. Each guide's URLs carry its own channel tag
@@ -33,7 +33,93 @@ def _json(x) -> str:
 
 _ASK = json.dumps(ASK_ARGS)
 
+# the app guide: one restaurant, asked by name at its own coordinates. A sent radius is kept, so 0.2 miles leaves out a
+# branch or a namesake elsewhere; `match` says whether the name was read as a restaurant's or a chain's.
+APP_ASK = {"near": {"lat": 37.7829, "lon": -122.4628}, "q": "Taqueria Los Mayas", "at": "tue 6pm", "radius_mi": 0.2}
+
 SAMPLES = {
+    "apps-curl": f"""curl -s '{call_url('guide-apps')}' \\
+  -H 'content-type: application/json' \\
+  -d '{json.dumps(APP_ASK)}'""",
+
+    "apps-python": f'''import json
+import time
+import urllib.request
+
+URL = "{call_url('guide-apps')}"
+cache = {{}}  # use Redis or a database table if you run more than one process
+
+
+def deals_for(name, lat, lon, at):
+    """One restaurant's deals at a local time. An empty list: no known deal. None: the call failed."""
+    key = (name, lat, lon, at)
+    if key in cache and time.time() - cache[key][0] < 24 * 3600:
+        return cache[key][1]
+    ask = {{"near": {{"lat": lat, "lon": lon}}, "q": name, "at": at, "radius_mi": 0.2}}
+    req = urllib.request.Request(URL, data=json.dumps(ask).encode(),
+                                 headers={{"content-type": "application/json", "user-agent": "my-app/1.0"}})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            answer = json.load(r)
+    except (OSError, ValueError):  # no connection, a timeout, or a status such as 429 or 503
+        return None
+    match = answer.get("match") or {{}}
+    rows = answer.get("deals", []) if match.get("venue") or match.get("brand") else []
+    deals = [{{
+        "title": d["title"],
+        "when": d["when"]["text"],
+        "conditions": d.get("conditions", []),
+        "checked": d["trust_label"],
+        "source": d["sources"][0],
+        "map_credit": answer["attribution"],
+    }} for d in rows]
+    cache[key] = (time.time(), deals)
+    return deals
+
+
+print(json.dumps(deals_for("Taqueria Los Mayas", 37.7829, -122.4628, "tue 6pm"), indent=2))''',
+
+    "apps-js": f'''const ENDPOINT = "{call_url('guide-apps')}";
+const cache = new Map(); // use Redis or a database table if you run more than one process
+
+// One restaurant's deals at a local time. An empty list: no known deal. null: the call failed.
+async function dealsFor(name, lat, lon, at) {{
+  const key = JSON.stringify([name, lat, lon, at]);
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.time < 24 * 3600 * 1000) return hit.deals;
+  let answer;
+  try {{
+    const res = await fetch(ENDPOINT, {{
+      method: "POST",
+      headers: {{ "content-type": "application/json", "user-agent": "my-app/1.0" }},
+      body: JSON.stringify({{ near: {{ lat, lon }}, q: name, at, radius_mi: 0.2 }}),
+      signal: AbortSignal.timeout(15000),
+    }});
+    if (!res.ok) return null; // such as 429 or 503
+    answer = await res.json();
+  }} catch {{
+    return null; // no connection or a timeout
+  }}
+  const match = answer.match ?? {{}};
+  const rows = match.venue || match.brand ? answer.deals ?? [] : [];
+  const deals = rows.map((d) => ({{
+    title: d.title,
+    when: d.when.text,
+    conditions: d.conditions ?? [],
+    checked: d.trust_label,
+    source: d.sources[0],
+    map_credit: answer.attribution,
+  }}));
+  cache.set(key, {{ time: Date.now(), deals }});
+  return deals;
+}}
+
+console.log(JSON.stringify(await dealsFor("Taqueria Los Mayas", 37.7829, -122.4628, "tue 6pm"), null, 2));''',
+
+    "places-curl": f"""curl -s '{call_url('guide-places')}' \\
+  -H 'content-type: application/json' \\
+  -d '{json.dumps(APP_ASK)}'""",
+
     "claude-code": f"claude mcp add --transport http deals '{mcp_url('guide-claude')}'\nclaude mcp list",
     "cursor": _json({"mcpServers": {"deals": {"url": mcp_url("guide-cursor")}}}),
     "vscode": _json({"mcpServers": {"deals": {"type": "http", "url": mcp_url("guide-vscode"), "tools": ["*"]}}}),
@@ -172,6 +258,12 @@ claude_tools = [{{"name": f["name"], "description": f["description"], "input_sch
 # slug -> (channel tag, short name, title, meta description, what the reader gets)
 
 GUIDES = [
+    ("apps", "guide-apps", "App developers", "Show deals beside a restaurant in your app",
+     "A free restaurant deals API for apps. Send a restaurant's name and location, get its food deals and happy hours. "
+     "curl, Python and JavaScript. No key."),
+    ("google-places", "guide-places", "Google Places", "Deals API and Google Places: what each is for",
+     "Google Places has the place: hours, photos, reviews. Deals API has the food deals and happy hours. What each is for, "
+     "what they cost, and how to use both."),
     ("claude", "guide-claude", "Claude", "Add Deals API to Claude Code, Claude Desktop and claude.ai",
      "Set up the free Deals API MCP server in Claude Code, Claude Desktop or claude.ai to ask about restaurant and "
      "bar deals by location. No key."),
@@ -366,7 +458,221 @@ def _page(slug: str, title: str, desc: str, body: str, D) -> tuple:
     return path, path.lstrip("/") + ".html", title, desc, body, ld
 
 
+# the call in SAMPLES["apps-curl"] as the live API answered it on APP_READ, and what both code samples made of its first row
+APP_READ = "2026-12-24"
+APP_ANSWER = {
+    "say": "3 tacos for $12 or 2 tacos for $9 Tuesdays, dine-in only (excludes seafood) at Taqueria Los Mayas (on then, "
+           "Tue all day, 1 min walk, per the restaurant's site, checked Dec 24).",
+    "match": {"venue": "Taqueria Los Mayas", "deals": 5},
+    "deals": [{
+        "title": "3 tacos for $12 or 2 tacos for $9 Tuesdays, dine-in only (excludes seafood)",
+        "venue": {"name": "Taqueria Los Mayas", "addr": "331 Clement Street"},
+        "when": {"text": "on then, Tue all day", "status": "on_then"},
+        "conditions": [{"kind": "dine_in_only"}],
+        "trust_label": "Per the restaurant's site, checked Dec 24",
+        "sources": ["https://www.taquerialosmayassf.com/"],
+        "last_checked": "2026-12-24"}],
+    "attribution": "Venue data © OpenStreetMap contributors (ODbL), Overture Maps Foundation (notices: /llms.txt)."}
+
+
+def _app_row(answer: dict) -> dict:
+    d = answer["deals"][0]
+    return {"title": d["title"], "when": d["when"]["text"], "conditions": d["conditions"], "checked": d["trust_label"],
+            "source": d["sources"][0], "map_credit": answer["attribution"]}
+
+
+def page_apps(inp: dict) -> tuple:
+    """/guides/apps: for an app with its own screens, where the other guides are for an assistant or an agent."""
+    from . import devsite as D, policy
+    slug, _tag, _name, title, desc = GUIDES[0]
+    show = lambda x: D.code(json.dumps(x, indent=2, ensure_ascii=False), "json")   # noqa: E731
+    body = f"""<p class=crumbs><a href="/guides">Guides</a></p>
+<h1>{D.e(title)}</h1>
+<p class=lead>Deals API takes a US restaurant's name and location and returns the food deals, daily specials and happy
+hours it knows there, each with when it is on and a link to the page it came from. It is free today, needs no key, and paid
+apps can use it: the <a href="/terms#licence">terms</a> ask you to keep each deal's source link and the map data credit.</p>
+
+<h2 id=flow>How it works</h2>
+<p>This is for a date-night, travel or local app that already shows restaurants.</p>
+<ol><li>Your app has a restaurant's name and coordinates.</li>
+<li>Your server makes one call with both, and the time the person plans to go.</li>
+<li>You get that restaurant's deals, with when each one is on and its source.</li>
+<li>You show them beside the restaurant. If there is no known deal, you show nothing.</li></ol>
+<p>Make the call from your server. One cached answer then serves all your users, and their IP addresses stay with you. Send
+the restaurant's coordinates, not the person's.</p>
+
+<h2 id=call>The call</h2>
+{D.code(SAMPLES["apps-curl"], "sh")}
+<ul>
+<li><code>q</code> is the restaurant's name, written the way it writes it. Send only the name.</li>
+<li><code>near</code> is the restaurant's own latitude and longitude.</li>
+<li><code>at</code> is local time at the restaurant. In your app send an exact one, like <code>2026-12-29T18:00</code>. It can
+be up to 14 days ahead.</li>
+<li><code>radius_mi</code> keeps the answer to that spot, so you don't get another branch across town.</li>
+</ul>
+<p>The live API's answer on <time>{APP_READ}</time>, shortened to the first of five deals:</p>
+{show(APP_ANSWER)}
+
+<h2 id=python>Python</h2>
+<p>No packages to install.</p>
+{D.code(SAMPLES["apps-python"], "python")}
+
+<h2 id=javascript>JavaScript on a server</h2>
+<p>Node 18 or newer, no packages. Save it as <code>deals.mjs</code> and run <code>node deals.mjs</code>.</p>
+{D.code(SAMPLES["apps-js"], "js")}
+<p>Both print the same list. The first row:</p>
+{show([_app_row(APP_ANSWER)])}
+
+<h2 id=show>What to show</h2>
+<p>Show each deal's title, its <code>when</code> text, its conditions and its source link. Keep the <code>when</code> text as
+written. It tells people what the page leaves out, like "Mon, hours not listed". The list can hold deals for other days too, and
+the same text names the day. Deal text comes from other people's pages, so escape it like any outside text.</p>
+<p>The <code>match</code> field says what the name was read as:</p>
+<table><thead><tr><th><code>match</code></th><th>Meaning</th><th>Show</th></tr></thead><tbody>
+<tr><td><code>venue</code> or <code>brand</code>, with <code>deals</code></td><td>The restaurant or its chain, and its deals</td><td>The
+deals</td></tr>
+<tr><td><code>venue</code> or <code>brand</code>, no <code>deals</code></td><td>The name is known, no deal is</td><td>Nothing, or "No known
+deal"</td></tr>
+<tr><td><code>unknown</code>, or no <code>match</code></td><td>The name was not found there</td><td>Nothing</td></tr>
+</tbody></table>
+<p>Say "no known deal", not "no deals here". An answer
+can carry a second list, <code>also</code>, with deals at other places nearby. Never show those as this restaurant's. The code
+above leaves them out.</p>
+
+<h2 id=limits>Caching and limits</h2>
+<ul>
+<li><strong>Cache:</strong> up to 24 hours, to serve the same question again. The code above does that, with the time as part
+of the question.</li>
+<li><strong>Names and positions from Google?</strong> Make the cache key Google's place ID and the time, not the name and coordinates
+the code above uses. <a href="{G_RULES}">Google's policies</a>, read on <time>{PLACES_READ}</time>, let you store a place ID for as
+long as you like. They limit cached coordinates to 30 days, and name saving business names as something not to do.</li>
+<li><strong>Rate:</strong> 60 requests in a burst per IP address, refilled at one per second. All your users share your
+server's address, so the cache matters.</li>
+<li><strong>Over it:</strong> HTTP 429, with the seconds to wait in <code>Retry-After</code>. If the whole service is busy, HTTP 503.</li>
+<li><strong>No uptime promise.</strong> Load the deal after the rest of your page, and leave it out if the call fails.</li>
+</ul>
+<p>Need more? Write to <a href="mailto:{D.SUPPORT}">{D.SUPPORT}</a>. All the numbers are on the <a href="/limits">limits page</a>.</p>
+
+<h2 id=terms>What the terms ask</h2>
+<p>The short version. The <a href="/terms">terms</a> themselves are what counts.</p>
+<ul>
+<li>Keep the source link with each deal you show.</li>
+<li>Don't present a deal as confirmed when the answer says it is not. From {policy.TERMS_NEXT_EFFECTIVE} the terms also ask you
+to keep the conditions and doubts the answer states.</li>
+<li>Keep the map data credit with venue data. It is in the answer's <code>attribution</code> field.</li>
+<li>Look a restaurant up when someone needs it. Don't sweep the map to copy the data, build your own deals database from it, or
+sell it as data.</li>
+<li>Don't put a name, an email address or anything else that identifies a person in the question.</li>
+</ul>
+<p>Credit to us isn't required, but a small "Deals from Deals API" credit with a link to <a href="/">dealsapi.dev</a> is
+appreciated.</p>
+<p>What is logged is on the <a href="/privacy">privacy page</a>.</p>
+
+<h2 id=questions>Questions developers ask</h2>
+<h3>Is there a free restaurant deals API?</h3>
+<p>Yes, this one. Deals API is free today, with no key and no account, for restaurants and bars in the United States. The terms
+say paid plans may come later.</p>
+<h3>Can I use it in a paid app?</h3>
+<p>Yes. The terms let you show its answers in your own app, and they don't exclude paid ones. You can't sell the data itself or
+offer a service whose main value is a copy of it.</p>
+<h3>How do I show happy hours for a restaurant?</h3>
+<p>Make the same call. Happy hours come back in <code>deals</code> next to the food deals, with their days and hours in
+<code>when.text</code>.</p>
+<h3>Which restaurants does it know?</h3>
+<p>US restaurants and bars, and the current offers of many chains. The <a href="/coverage">coverage page</a> gives, city by city,
+the share of independent restaurant sites read and how many places have a deal.</p>
+<h3>Can I store the deals in my database?</h3>
+<p>You can cache an answer for up to 24 hours to serve the same question again. After that, ask again.</p>
+<h3>Can my AI assistant use it too?</h3>
+<p>Yes. It is also an MCP server, and one of the tools an AI assistant like Claude can use. The <a href="/guides">other
+guides</a> show how to connect it.</p>
+
+<h2 id=other>When another source fits better</h2>
+<ul>
+<li><strong>Reviews, ratings or photos:</strong> use a places or reviews API. There are none here. See
+<a href="/guides/google-places">Deals API and Google Places</a>.</li>
+<li><strong>Booking a table:</strong> use a reservation service. Deals API can't book anything.</li>
+<li><strong>Coupons for shops, or online promo codes:</strong> use a coupon or affiliate feed. This is food and drink only.</li>
+<li><strong>Restaurants outside the United States:</strong> not covered.</li>
+<li><strong>Vouchers you sell or redeem:</strong> go to the restaurant or a voucher company. Deals API reports what a restaurant's
+page says. It doesn't sell or guarantee the offer.</li>
+</ul>
+{D.invite_html()}"""
+    path, name, _t, desc, body, ld = _page(slug, title, desc, body, D)
+    return path, name, "Free restaurant deals API: show deals beside a restaurant", desc, body, ld
+
+
+# Google's own pages, read on PLACES_READ: change a price or a rule below only after reading them again
+PLACES_READ = "2026-12-25"
+_G = "https://developers.google.com/maps/"
+G_PRICES, G_FIELDS = _G + "billing-and-pricing/pricing", _G + "documentation/places/web-service/data-fields"
+G_RULES, G_REFERENCE = _G + "documentation/places/web-service/policies", _G + "documentation/places/web-service/reference/rest/v1/places"
+
+
+def page_places(inp: dict) -> tuple:
+    """/guides/google-places: the two side by side, for a developer choosing. Google's facts come from Google's pages only."""
+    from . import devsite as D
+    slug, _tag, _name, title, desc = GUIDES[1]
+    body = f"""<p class=crumbs><a href="/guides">Guides</a></p>
+<h1>{D.e(title)}</h1>
+<p class=lead>Google Places tells you about the place: where it is, when it opens, what it looks like and what people think of it.
+Deals API tells you what's on offer there: the food deal, the daily special or the happy hour, when it is on, and a link to the
+page it came from. An app that shows restaurants may well want both.</p>
+
+<h2 id=which>Which one for what</h2>
+<table><thead><tr><th>You need</th><th>Use</th></tr></thead><tbody>
+<tr><td>To find a place, its address and its position</td><td>Google Places</td></tr>
+<tr><td>Opening hours, photos, ratings, reviews</td><td>Google Places</td></tr>
+<tr><td>Places outside the United States</td><td>Google Places</td></tr>
+<tr><td>The food deals and daily specials at a US restaurant</td><td>Deals API</td></tr>
+<tr><td>Which deals are on near here, Tuesday at 6</td><td>Deals API</td></tr>
+</tbody></table>
+<p>Google Places knows far more places than Deals API has deals for. If we have none for a restaurant, the answer says no deal
+is known.</p>
+<p><strong>Happy hours are in both, differently.</strong> Google has a <a href="{G_REFERENCE}">happy hour type</a> among its
+secondary opening hours, so it can tell you the times. Its reference lists no field for the offer itself. Deals API gives you the
+offer, with the price when the restaurant's page states one.</p>
+
+<h2 id=cost>What they cost</h2>
+<p>Deals API is free today, with no key. The <a href="/limits">limits</a> are 60 requests in a burst per IP address, refilled at
+one per second.</p>
+<p>Google charges by request, and the fields you ask for set the price. These are its US dollar list prices for the first paid
+tier, from <a href="{G_PRICES}">Google's price list</a>, read on <time>{PLACES_READ}</time>:</p>
+<table><thead><tr><th>Request</th><th>Free each month</th><th>Then, per 1,000</th></tr></thead><tbody>
+<tr><td>Place Details Essentials (address and position)</td><td>10,000</td><td>$5.00</td></tr>
+<tr><td>Place Details Pro (with the name)</td><td>5,000</td><td>$17.00</td></tr>
+<tr><td>Place Details Enterprise (with opening hours or rating)</td><td>1,000</td><td>$20.00</td></tr>
+<tr><td>Place Details Enterprise + Atmosphere (with reviews)</td><td>1,000</td><td>$25.00</td></tr>
+<tr><td>Text Search Pro</td><td>5,000</td><td>$32.00</td></tr>
+<tr><td>Place Details Photos</td><td>1,000</td><td>$7.00</td></tr>
+</tbody></table>
+<p>Higher volumes cost less, and India has its own list. Which field falls in which row is on <a href="{G_FIELDS}">Google's field list</a>.</p>
+
+<h2 id=both>Using both</h2>
+<ol><li>Your app knows the restaurant's name and position.</li>
+<li>Google Places fills in hours, photos and reviews.</li>
+<li>Deals API fills in the deals, with one call from your server:</li></ol>
+{D.code(SAMPLES["places-curl"], "sh")}
+<p>The full code, and what to show when no deal is known, is in
+<a href="/guides/apps">Show deals beside a restaurant in your app</a>.</p>
+<p>Show the two apart, each with its own credit. <a href="{G_RULES}">Google's policies</a> ask you to keep its content visually
+distinct from other content and credited to Google Maps. Photos and reviews also need their author's credit, and if you show
+the results on a map, it has to be a Google Map.</p>
+<p>Google also limits what you may store. You can keep a place ID for as long as you like. You can cache a latitude and longitude
+for up to 30 days, then you must delete them. Its policies name saving business names, addresses or reviews as something not to do. If your names and positions come from Google, read its terms before you store them
+or send them to another service, ours included.</p>
+<p>Google Places is Google's product. We have no connection with Google.</p>
+{D.invite_html()}"""
+    return _page(slug, title, desc, body, D)
+
+
+OWN = {"apps": page_apps, "google-places": page_places}      # guides with a page of their own; the rest are clients and SDKs
+
+
 def _guide_fn(slug: str, title: str, desc: str):
+    if slug in OWN:
+        return OWN[slug]
+
     def fn(inp: dict) -> tuple:
         from . import devsite as D   # devsite imports this module
         body = (f'<p class=crumbs><a href="/guides">Guides</a></p>\n<h1>{D.e(title)}</h1>\n<p class=lead>{GETS}</p>\n'

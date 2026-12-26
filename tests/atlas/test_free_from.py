@@ -77,9 +77,39 @@ def test_one_signal_rules_out_every_allergen_in_the_ask():
         assert F.words(q) == ([], [], q), (q, F.words(q))
 
 
+def test_harm_and_leaving_out_and_what_takes_them_back():
+    """What a food did to a person, or an ask to leave it out, rules it out; a food wished for does not."""
+    for q, want in (("nuts send me to the hospital, dessert", ["nut"]), ("i can't breathe if i eat cashews, thai dinner", ["cashew"]),
+                    ("eggs make me throw up, breakfast deals", ["egg"]), ("soy is a no, dairy is a no, allergic to both, lunch", ["soy", "dairy"]),
+                    ("anything not made with soy for lunch", ["soy"]), ("no bacon or ham, breakfast", ["bacon", "ham"]),
+                    ("no allergies except shellfish, dinner", ["shellfish"]), ("not allergic to milk, only to eggs, brunch", ["dairy", "egg"]),
+                    ("i'm not allergic to shrimp but my wife is allergic to nuts, thai", ["shrimp", "nut"])):
+        got = F.words(q)[0]
+        assert sorted(got) == sorted(want), (q, got)
+    for q in ("allergic to nothing, seafood dinner", "allergist appointment downtown, lunch near me", "don't hold the cheese, burger deals", "can't live without cheese, mac and cheese",
+              "never have enough shrimp", "my cat gives me hives, need oysters", "hives of activity, lively oyster bar", "half off cheese boards",
+              "my mouth waters for crab legs, dinner"):
+        assert F.words(q) == ([], [], q), (q, F.words(q))
+
+
+def test_every_food_tied_to_an_allergy_counts_and_a_denial_cancels_none():
+    """Foods named before "allergic to both", a second person's, and a denied one: words cannot settle whose allergy is denied."""
+    for q, want in (("crab and soy, allergic to the pair, dinner", ["crab", "soy"]), ("garlic, corn, allergic to all of them, tacos", ["garlic", "corn"]),
+                    ("dad allergic to wheat, mom to mushrooms, lunch", ["wheat", "mushroom"]), ("friend is allergic to soy, me kiwi, brunch", ["soy", "kiwi"]),
+                    ("i outgrew the milk allergy, now it's sesame, bakery deals", ["dairy", "sesame"]), ("not allergic to eggs, she is, brunch", ["egg"]),
+                    ("no allergy to peanuts for me, yes for my kid, dessert", ["peanut"]), ("used to be allergic to shrimp, dinner", ["shrimp"]),
+                    ("no allergies except shellfish, dinner", ["shellfish"]),
+                    ("can't live without cheese, allergic to nuts, pizza", ["cheese", "nut"]), ("never have brunch without eggs hurting me, allergic", ["egg"])):
+        free, unread, _rest = F.words(q)
+        assert sorted(free) == sorted(want) and not unread, (q, free, unread)
+    for q in ("no allergies, crab legs", "no food allergies, seafood dinner", "allergic to mondays, just shrimp and beer"):
+        assert F.words(q) == ([], [], q), (q, F.words(q))
+
+
 def test_a_family_covers_its_members_and_what_a_box_holds():
     for a, t in (("whey", "$3 latte"), ("casein", "Bagel with cream cheese"), ("beef", "Luxe Box $5 Classic, $7 Supreme"), ("shellfish", "$1 oysters"),
-                 ("clam", "$1 oysters"), ("almond", "Pecan pie $4"), ("red meat", "Luxe Box $5 Classic")):
+                 ("clam", "$1 oysters"), ("almond", "Pecan pie $4"), ("nut", "$6 carrot cake sundae"), ("tree nut", "Macaron ice cream $3.50"), ("salmon", "$8 sushi rolls"),
+                 ("tuna", "Poke bowl $12"), ("red meat", "Luxe Box $5 Classic")):
         with F.asking() as ask:
             ask["free"].append(a)
             assert F.names_it({"title": t}), (a, t)

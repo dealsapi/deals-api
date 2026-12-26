@@ -2,9 +2,9 @@
 2026-12-15 weekly from osm-pds; docs/DECISIONS.md "2026-12-15: Crawl compliance: osm-pds, Nominatim, chain terms"; ops/README.md).
 
 The map's only source is the local extract (venues.EXTRACT, `data/cache/osm_extract.sqlite`): Overpass is off
-(docs/DECISIONS.md "Review of #80": overpass-api.de's robots.txt disallows /api/), so a first load AND the 30-day
+(docs/DECISIONS.md "Review of #80": overpass-api.de's robots.txt disallows /api/), so a first load AND the 60-day
 refresh of a tile read the extract (venues._fetcher, venues.ensure_local). The extract is usable while its OSM data is
-under 30 days old (venues._extract_date), so it is rebuilt well before that:
+under 60 days old (venues._extract_date), so it is rebuilt well before that:
 
     run      the extract's data is MIN_AGE_DAYS old or older (or --force), and the persisted limits allow an attempt
              (claim_attempt: at most one successful download per MIN_SUCCESS_DAYS, at most one attempt per
@@ -60,11 +60,12 @@ EXTRACTS = OSM_DIR / "extracts"
 OSM_PY = os.environ.get("ATLAS_OSM_PYTHON") or str(DATA_DIR / "tools" / "osmvenv" / "bin" / "python")
 LINK = str(V.ROOT / "data" / "cache" / "osm_extract.sqlite")
 AREAS_DB = str(V.ROOT / "data" / "atlas.db")
-# (2026-12-15) the planet is dated a Monday and out about three days later, so a fresh extract is 3-10 days old; a
-# weekly check rebuilds at 14-20 days, and a failed week still lands (21-27) before the 30-day limit
-MIN_AGE_DAYS = float(os.environ.get("ATLAS_OSM_MIN_AGE_DAYS") or 14)
+# the planet is dated a Monday and out about three days later; the weekly check rebuilds in the fifth week, and three
+# failed weeks still leave time before the 60-day limit (venues.TILE_TTL_S)
+MIN_AGE_DAYS = float(os.environ.get("ATLAS_OSM_MIN_AGE_DAYS") or 30)
 MAX_DROP_PCT = float(os.environ.get("ATLAS_OSM_MAX_DROP_PCT") or 5.0)
 SPARE_BYTES = 3 * 1024 ** 3       # free space kept beyond the download (the extract, its .part, SQLite temp)
+MIN_FREE_BYTES = 30 * 1024 ** 3   # a download that leaves less than this stops and deletes its .part: the disk is the server's too
 US_SHARE = 0.20                   # the US cut's size as a share of the planet, for the disk check (2026-12-15: 13.7 of 96.3 GB)
 OSMIUM = os.environ.get("ATLAS_OSMIUM") or shutil.which("osmium") or "/opt/homebrew/bin/osmium"
 POLY = str(V.ROOT / "data" / "seed" / f"{REGION}.poly")   # Geofabrik's us.poly (ODbL), copied 2026-11-18; no fetch
@@ -404,6 +405,19 @@ def drop_other_planets(keep: str, osm_dir: Path = OSM_DIR) -> list[str]:
     return gone
 
 
+class _Sink:
+    """The .part being written; `full` once the disk has less than MIN_FREE_BYTES left."""
+
+    def __init__(self, f, folder: Path):
+        self.f, self.folder, self.full = f, folder, False
+
+    def write(self, b: bytes) -> int:
+        if shutil.disk_usage(self.folder).free < MIN_FREE_BYTES:
+            self.full = True
+            raise OSError("disk nearly full")
+        return self.f.write(b)
+
+
 def download(name: str, md5: str, dest_dir: Path = OSM_DIR) -> dict:
     """The dated planet into dest_dir, resumable: bytes already in <name>.part are kept and the rest asked for with a
     Range header (one connection, one request). Checked against size and md5; a mismatch deletes the .part. The disk
@@ -419,15 +433,23 @@ def download(name: str, md5: str, dest_dir: Path = OSM_DIR) -> dict:
     have = part.stat().st_size if part.exists() else 0
     if not ranges or (size and have > size):
         have = 0
-    need = max(0, size - have) + int(size * US_SHARE) + SPARE_BYTES
+    need = max(0, size - have) + max(int(size * US_SHARE) + SPARE_BYTES, MIN_FREE_BYTES)
     free = shutil.disk_usage(dest_dir).free
     if free < need:
         raise RuntimeError(f"not enough disk: {free / 1e9:.1f} GB free, {need / 1e9:.1f} GB needed")
     t0 = time.monotonic()
     r = None
     if not (size and have == size):            # a .part already whole (an earlier attempt stopped at the md5): no GET
-        with open(part, "ab" if have else "wb") as sink:
-            r = _get(url, headers={"Range": f"bytes={have}-"} if have else {}, sink=sink)
+        with open(part, "ab" if have else "wb") as f:
+            sink = _Sink(f, dest_dir)
+            try:
+                r = _get(url, headers={"Range": f"bytes={have}-"} if have else {}, sink=sink)
+            except _tp.Unavailable:
+                if not sink.full:
+                    raise
+        if sink.full:
+            part.unlink()
+            raise RuntimeError(f"{name}: less than {MIN_FREE_BYTES / 1e9:.0f} GB free: stopped, .part deleted")
     wall = round(time.monotonic() - t0, 1)
     got = part.stat().st_size
     if r is not None and have and r.status != 206:
@@ -470,9 +492,15 @@ def us_name(planet_name: str) -> str:
 
 def cut_us(planet: Path, md5: str, poly: str, osm_dir: Path = OSM_DIR, delete_planet: bool = True) -> tuple[str, dict]:
     """Cut the US out of a verified planet into osm_dir, write the cut's own md5 beside it (so a later run can build
-    from it with nothing sent), and delete the planet and its .md5 when delete_planet."""
+    from it with nothing sent), and delete the planet and its .md5 when delete_planet. Without room for the cut it is
+    not started, and a downloaded planet is deleted."""
     name = us_name(planet.name)
     out = osm_dir / name
+    free, need = shutil.disk_usage(osm_dir).free, int(planet.stat().st_size * US_SHARE) + SPARE_BYTES
+    if free < need:
+        if delete_planet:
+            planet.unlink()
+        raise RuntimeError(f"not enough disk for the cut: {free / 1e9:.1f} GB free, {need / 1e9:.1f} GB needed")
     c = cut(str(planet), poly, str(out))
     t1 = time.monotonic()
     sum_ = md5_of(str(out))

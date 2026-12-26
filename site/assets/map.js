@@ -504,7 +504,7 @@ function drawAnswer() {                          // V in the shape of a city's d
     if (typeof v.lat !== "number" || typeof v.lon !== "number") continue;
     const key = `${v.name}|${v.lat}|${v.lon}`;
     if (!by.has(key)) by.set(key, { i: by.size, name: v.name || "", lat: v.lat, lon: v.lon, addr: v.addr || "", area: -1, st: 2, hits: [], ids: [] });
-    const p = by.get(key), on = (d.when || {}).status === "on_now";
+    const p = by.get(key), on = (d.when || {}).status === "on_now" && !d.when.holiday;
     if (on) p.st = 3;
     p.ids.push(String(d.id || "").slice(0, 8));
     p.hits.push([{ t: d.title || "", h: [(d.when || {}).text, d.not_said].filter(Boolean).join(" · "), u: /^https?:/.test(src) ? src : "", ck: String(d.last_checked || "").slice(0, 10) }, on ? 3 : 2]);

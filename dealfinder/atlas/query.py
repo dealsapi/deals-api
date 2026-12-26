@@ -159,6 +159,8 @@ def schema() -> dict:
 
 def _near_ids(word: str, pool: list[str], n: int = 4, cutoff: float = 0.72) -> list[str]:
     w = word.lower().strip()
+    if w.endswith("free"):                           # "nut free" is an allergy, never a slip for "gluten free"
+        pool = [p for p in pool if not p.endswith("free") or p == w]
     # the id itself, or a word of it that is this word but for an ending ("burrito" for "burritos"); then close
     # spellings. Kept tight: "free" is no "Misty Freeze", "chain" no "chai" (review of step 3)
     got = [p for p in pool if w and (w == p or any(x == w or (len(w) >= 5 and x.startswith(w) and len(x) - len(w) <= 2)

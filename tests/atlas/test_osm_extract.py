@@ -95,7 +95,7 @@ def tile_row(con, tile, fetched_at, status="ok", n=4):
 
 
 def seed_old_tile(con):
-    """Tile T loaded 2029-12-01 (51 days before NOW: due) with five venues: one kept, one gone without deals, one gone
+    """Tile T loaded 2029-11-01 (80 days before NOW: due) with five venues: one kept, one gone without deals, one gone
     with an active deal, an October-seed 'geo/' venue and a relation the extract cannot hold."""
     la, lo = IN(0.5)
     venue(con, "node/1", "Harbor Tap", la, lo, website="https://harbortap.example/")
@@ -106,7 +106,7 @@ def seed_old_tile(con):
     deal(con, "dg", "geo/abc123")
     venue(con, "geo/def456", "Seed Diner", la + 0.0035, lo)                  # no deal: still never "gone"
     venue(con, "relation/9", "Food Hall", la + 0.004, lo)
-    tile_row(con, T, "2029-12-01T00:00:00+00:00", n=6)
+    tile_row(con, T, "2029-11-01T00:00:00+00:00", n=6)
     con.commit()
     la, lo = IN(0.5)
     return [("node", 1, la, lo, {"amenity": "bar", "name": "Harbor Tap"}),
@@ -132,6 +132,87 @@ def test_a_due_tile_reloads_from_the_extract_never_overpass_and_holds_venues_wit
     held = V.map_gone(con)
     assert [h["venue_id"] for h in held] == ["node/3"], held
     assert held[0]["deals_active"] == 1 and held[0]["data_at"].startswith("2030-01-15"), held
+
+
+def _reload_then_relay(con, rows, places):
+    """Tile T from the map file, then Overture's `places` over it again."""
+    extract(rows)
+    V.reload_from_extract([T], due_only=False)
+    was = (layers.overture_food, layers.overture_places, layers._in_nyc, layers.FSQ_AUTO)
+    try:
+        layers.overture_food, layers.overture_places = (lambda box: (None, "2030-01-10.0")), (lambda path, box=None: places)
+        layers._in_nyc, layers.FSQ_AUTO = (lambda box: False), False
+        layers.apply_tile(con, T)
+    finally:
+        layers.overture_food, layers.overture_places, layers._in_nyc, layers.FSQ_AUTO = was
+    return {r["venue_id"]: dict(r) for r in con.execute("SELECT * FROM venues")}
+
+
+def test_a_lent_website_outlives_a_reload_that_gives_a_social_page():
+    """(2026-12-25) ours from Overture stays over the map's social page, the one it replaced or a new one; an own site
+    the map gives wins, and so does its page over a site that is not from a layer."""
+    con = fresh_db()
+    la, lo = IN(0.5)
+    fb = "https://www.facebook.com/x/"
+    for i, name in enumerate(("Harbor Tap", "Blue Heron", "Corner Slice", "Old Mill"), 1):
+        venue(con, f"node/{i}", name, la + i * 0.001, lo, website=f"https://own{i}.example/")
+        if i < 4:
+            layers._fact(con, f"node/{i}", "website", f"https://own{i}.example/", "overture", "r", "x")
+    layers._fact(con, "node/1", "website_prev", fb, "overture", "r", "x")
+    tile_row(con, T, "2029-11-01T00:00:00+00:00")
+    con.commit()
+    tag = lambda n, w: {"amenity": "bar", "name": n, "website": w}
+    got = _reload_then_relay(con, [("node", 1, la + 0.001, lo, tag("Harbor Tap", fb)),
+                                   ("node", 2, la + 0.002, lo, tag("Blue Heron", "https://www.instagram.com/heron")),
+                                   ("node", 3, la + 0.003, lo, tag("Corner Slice", "https://cornerslice.example/")),
+                                   ("node", 4, la + 0.004, lo, tag("Old Mill", fb))], [])
+    assert [got[f"node/{i}"]["website"] for i in (1, 2, 3, 4)] == ["https://own1.example/", "https://own2.example/",
+                                                                  "https://cornerslice.example/", fb], got
+
+
+def test_a_place_new_on_the_map_that_a_layer_gave_us_stays_one_venue():
+    """(2026-12-25) the map's element of a venue we hold from a layer is not a second venue: ours keeps its row and takes
+    the hours and website it lacks; a namesake further off, and a second one beside it, are places of their own. Stable on a
+    second reload."""
+    con = fresh_db()
+    la, lo = IN(0.5)
+    venue(con, "fsq/a", "Jardin Corona", la, lo, source="fsq", website="https://jardincorona.example/")
+    venue(con, "overture/b", "Taqueria Coyutla", la - 0.004, lo, source="overture")
+    deal(con, "da", "fsq/a")
+    tile_row(con, T, "2029-11-01T00:00:00+00:00", n=1)
+    con.commit()
+    before = dict(con.execute("SELECT * FROM venues WHERE venue_id='fsq/a'").fetchone())
+    tag = {"amenity": "restaurant", "name": "Jardin Corona"}
+    rows = [("node", 1, la + 0.0001, lo, {**tag, "opening_hours": "Mo-Su 11:00-21:00",
+                                                  "website": "https://other.example/"}),
+            ("node", 2, la + 0.0002, lo, tag), ("node", 3, la + 0.004, lo, tag),
+            ("node", 4, la - 0.0041, lo, {"amenity": "restaurant", "name": "Coyutla",
+                                                  "website": "https://coyutla.example/"})]
+    for _ in range(2):
+        got = _reload_then_relay(con, rows, [])
+        assert set(got) == {"fsq/a", "overture/b", "node/2", "node/3"}, sorted(got)
+        assert got["fsq/a"] == {**before, "opening_hours": "Mo-Su 11:00-21:00"}, got["fsq/a"]
+        assert got["overture/b"]["website"] == "https://coyutla.example/", got["overture/b"]
+        assert not con.execute("SELECT 1 FROM venue_map_gone").fetchone()
+
+
+def test_a_blank_website_takes_no_social_page_and_no_refused_site_from_the_map():
+    """(2026-12-25, review of #562) a social page would keep Overture's own site out later; a refused site was taken
+    back from this venue (undo_venue)."""
+    con = fresh_db()
+    la, lo = IN(0.5)
+    names = {"overture/a": ("Harbor Tap", "https://www.facebook.com/harbor"), "overture/b": ("Blue Heron", "https://gone.example/x"),
+             "overture/c": ("Corner Slice", "https://slice.example/")}
+    for i, (vid, (name, _)) in enumerate(names.items()):
+        venue(con, vid, name, la + i * 0.002, lo, source="overture")
+    con.execute("INSERT INTO venue_facts VALUES ('overture/b','website_refused',?,'repair','r','x','t')",
+                (layers.refused_key("https://gone.example/x"),))
+    tile_row(con, T, "2029-11-01T00:00:00+00:00", n=1)
+    con.commit()
+    got = _reload_then_relay(con, [("node", i + 1, la + i * 0.002, lo, {"amenity": "bar", "name": n, "website": w})
+                                   for i, (n, w) in enumerate(names.values())], [])
+    assert {k: v["website"] for k, v in got.items()} == {"overture/a": None, "overture/b": None,
+                                                         "overture/c": "https://slice.example/"}, got
 
 
 def test_a_held_venue_back_on_the_map_is_no_longer_reported():
@@ -170,7 +251,7 @@ def test_a_tile_not_due_or_with_data_as_new_as_the_extract_is_left_alone():
     assert V.reload_from_extract([T])["skipped_not_due"] == 1
     tile_row(con, T, "2030-01-15T21:00:00+00:00")
     con.commit()
-    V._now = lambda: NOW + 40 * 86400                                       # due, but the extract is no newer (and stale)
+    V._now = lambda: NOW + 70 * 86400                                       # due, but the extract is no newer (and stale)
     try:
         assert not V.reload_due(con.execute("SELECT * FROM venue_tiles WHERE tile=?", (T,)).fetchone(),
                                 "2030-01-15T21:00:00+00:00")
@@ -207,7 +288,7 @@ def test_a_tile_outside_the_extract_stays_unloaded_with_overpass_off():
 
 def test_an_out_of_date_extract_reloads_nothing_and_the_old_tile_keeps_serving():
     con = fresh_db()
-    extract(seed_old_tile(con), osm_date="2029-12-01T00:00:00Z")            # 50 days old at NOW: unusable
+    extract(seed_old_tile(con), osm_date="2029-11-01T00:00:00Z")            # 80 days old at NOW: unusable
     assert V.extract_status().startswith("stale")
     r = V.ensure_venues(*IN(0.5), 100, timeout_s=10)
     assert not OVERPASS_CALLS
@@ -530,7 +611,8 @@ def test_the_disk_check_counts_the_planet_and_the_cut():
     geo_fresh(srv, "pds_disk")
     d = TMP / "pds_disk_dl"
     d.mkdir()
-    real = OX.shutil.disk_usage
+    real, floor = OX.shutil.disk_usage, OX.MIN_FREE_BYTES
+    OX.MIN_FREE_BYTES = 0
     OX.shutil.disk_usage = lambda p: type("U", (), {"free": len(BODY) + OX.SPARE_BYTES})()   # enough for the planet only
     try:
         OX.download(NAME, BODY_MD5, d)
@@ -538,7 +620,30 @@ def test_the_disk_check_counts_the_planet_and_the_cut():
     except RuntimeError as e:
         assert "not enough disk" in str(e)
     finally:
-        OX.shutil.disk_usage = real
+        OX.shutil.disk_usage, OX.MIN_FREE_BYTES = real, floor
+
+
+def test_a_download_stops_and_deletes_its_part_when_the_disk_runs_low():
+    srv = Bucket()
+    geo_fresh(srv, "pds_low")
+    d = TMP / "pds_low_dl"
+    d.mkdir()
+    real, free = OX.shutil.disk_usage, [OX.MIN_FREE_BYTES * 9, OX.MIN_FREE_BYTES - 1]      # before the download, during it
+    OX.shutil.disk_usage = lambda p: type("U", (), {"free": free.pop(0) if len(free) > 1 else free[0]})()
+    try:
+        OX.download(NAME, BODY_MD5, d)
+        raise AssertionError("must stop")
+    except RuntimeError as e:
+        assert "GB free: stopped" in str(e) and not list(d.iterdir()), (e, list(d.iterdir()))
+    free[:] = [OX.SPARE_BYTES - 1]                                           # no room for the cut
+    for mine in (True, False):
+        (d / NAME).write_bytes(BODY)
+        try:
+            OX.cut_us(d / NAME, BODY_MD5, "x.poly", d, delete_planet=mine)
+            raise AssertionError("must not start")
+        except RuntimeError as e:
+            assert "for the cut" in str(e) and (d / NAME).exists() != mine, "a person's own file stays"
+    OX.shutil.disk_usage = real
 
 
 def test_review85_two_processes_claiming_at_once_make_one_attempt():

@@ -547,6 +547,67 @@ def test_an_unread_area_comes_before_one_already_read():
     assert [c["key"][7:] for c in N.to_read(con, q, set(), 0)] == ["r1", "r2", "r3", "new", "small"]
 
 
+def test_reopened_areas_are_read_weakest_metro_first():
+    con = fresh_db()
+    tile = lambda i: V.tile_of(30 + i, -90)
+    long_ago = "2026-12-01T00:00:00+00:00"
+    # metro 0 has the largest share waiting, 1 is marked weak, 2 has a small share; "out" is in no top metro
+    for i, (k, waiting) in enumerate((("a0", 8), ("b0", 0), ("c1", 1), ("d2", 2), ("out", 9))):
+        con.execute("INSERT INTO onboarded_area (area_key, name, status, sites, screened, tiles, last_run_at) "
+                    "VALUES (?,?,'partial',10,10,?,?)", (f"census:{k}", k, json.dumps([tile(i)]), long_ago))
+        if k != "b0":
+            con.execute("INSERT INTO meta VALUES (?,?)", (f"reopen:census:{k}", store.now_iso()))
+        for n in range(waiting):
+            con.execute("INSERT INTO venues (venue_id, name, lat, lon, cell) VALUES (?,?,?,?,'x')", (f"{k}/{n}", k, 30 + i, -90))
+            con.execute("INSERT INTO page_watch (url, scope, owner, outcome, interval_h) VALUES (?,'venue',?,'screened_none',0)",
+                        (f"https://{k}{n}.com", f"{k}/{n}"))
+    con.commit()
+    q = {"queue": [{"key": f"census:{k}", "venues_est": 9, "metro": m, "lead": m == 3} for k, m in
+                   (("new3", 3), ("d2", 2), ("c1", 1), ("b0", 0), ("a0", 0), ("out", None))]}
+    path = Path(os.environ["ATLAS_NATIONAL_FIRST"])
+    try:
+        path.write_text(json.dumps({"areas": [{"key": "census:c1", "weak": True}]}))
+        q["turn"] = N.weakest_first(con, q)
+    finally:
+        path.unlink(missing_ok=True)
+    got = lambda: [c["key"][7:] for c in N.to_read(con, q, set(), 0)]
+    assert got() == ["c1", "a0", "d2", "new3", "out", "b0"], got()
+    # cut short by the end of a hold: no longer reopened, but it keeps its turn for the rest of the run
+    con.execute("UPDATE onboarded_area SET last_run_at=?, screened=5 WHERE area_key='census:c1'", (store.now_iso(),))
+    con.commit()
+    assert "census:c1" not in N.reopened(con) and got()[0] == "c1"
+
+
+def test_a_reopened_area_cut_short_keeps_its_turn_at_the_next_run():
+    from dealfinder.atlas import jobs
+    con = fresh_db()
+    _queue(3)
+    first, cut, never = (f"census:07000{i}0" for i in range(3))
+    ago = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
+    for k in (first, cut):
+        con.execute("INSERT INTO onboarded_area (area_key, name, status, last_run_at) VALUES (?,?,'partial','2026-12-01T00:00:00+00:00')", (k, k))
+        con.execute("INSERT INTO meta VALUES (?,?)", (f"reopen:{k}", ago))
+    con.commit()
+    real = (O.run_parallel, O.morning_busy, jobs.backup_db, N.weakest_first)
+
+    def fake_rp(specs, **kw):                   # each run began after the mark; the share stops all but the first area
+        got = {s: {"status": "complete" if s == first else "partial", "sites_read": 1,
+                   "stopped": None if s == first else "weekly_share"} for s in specs}
+        for s, g in got.items():
+            con.execute("INSERT OR REPLACE INTO onboarded_area (area_key, name, status, last_run_at) VALUES (?,?,?,?)",
+                        (s, s, g["status"], (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="seconds")))
+        con.commit()
+        return {"areas": got, "sites_read": len(specs), "stopped": "weekly_share"}
+    try:
+        O.run_parallel, O.morning_busy, jobs.backup_db = fake_rp, (lambda con=None: None), (lambda *a, **k: "b.db")
+        N.weakest_first = lambda con, q: {first: 0, cut: 1}
+        r = N.run(parallel=3, log=lambda *_: None, report=False, now=lambda: datetime(2026, 12, 15, 12, 0))
+        assert r["stopped"] == "weekly_share", r
+        assert N.reopened(con) == {cut}          # not the finished one, nor one that had no turn
+    finally:
+        O.run_parallel, O.morning_busy, jobs.backup_db, N.weakest_first = real
+
+
 def test_the_committed_metros_hold_their_cities():
     ms = N.metros(ROOT / "data" / "seed" / "metros.json")
     pops = [m["pop2024"] for m in json.loads((ROOT / "data" / "seed" / "metros.json").read_text())["metros"]]

@@ -2282,6 +2282,9 @@ def _money(x) -> float | None:
     return round(v, 2) if 0 <= v < 1000 else None
 
 
+TITLE_MAX = 110             # characters of a deal's title, as the prompts ask
+
+
 def _trim(s: str | None, cap: int) -> str:
     s = re.sub(r"\s+", " ", str(s or "")).strip()
     if len(s) <= cap:
@@ -2391,7 +2394,7 @@ def normalize(raw: dict, today: str, split: bool = False) -> dict | None:
     so the days are the window's, not whatever weekdays the shared title names."""
     if not isinstance(raw, dict):
         return None
-    title = clean_title(_trim(raw.get("title"), 110))
+    title = clean_title(_trim(raw.get("title"), TITLE_MAX))
     summary = _trim(raw.get("summary"), 240)
     note = _trim(raw.get("price_note"), 120)
     if note and note.lower().rstrip(".") not in summary.lower():
@@ -3639,6 +3642,17 @@ _FIND_LOC = re.compile(r"^\W*(?:(?:hours|info)\W+(?:and\W+|&\W*)?locations?|loca
                        r"visit(?:\W+us)?|find\W+us)\W*$", re.I)
 
 
+# (2026-12-24, deal_links) one location's own page by its path ("/location/marina/"), whatever its link says: read only on
+# a site that links at most GROUP_MAX of them (a small group, not a chain's store locator)
+_LOC_PAGE = re.compile(r"/(?:our-)?locations?/[^/]+/?$", re.I)
+GROUP_MAX = 10
+
+
+def _pageless(branch: dict) -> bool:
+    """One of our branches on this site (find_tokens' "addr") has no page of its own yet."""
+    return not {x[2] for x in branch["addr"]} <= set(branch["owner"].values())
+
+
 def link_tier(words: str, find: bool = False) -> int:
     """3 = a page named for offers (happy hour, specials, deals, a price in the link's text), 2 = where weekly offers
     often sit (events, kids, brunch, lunch, taproom), 1 = menus and drinks, 0 = not worth reading for deals.
@@ -3656,8 +3670,66 @@ def link_tier(words: str, find: bool = False) -> int:
     return max(1, tier - 1) if tier and re.search(r"/(?:tag|category|author|page)/", words or "", re.I) else tier
 
 
-_LINK_SKIP = re.compile(r"cater|private|part(?:y|ies)|reserv|gift|career|jobs|order|book|wedding|\?|mailto:|tel:|"
-                        r"shop|store|merch|press|blog|news|contact|about|login|account|cart", re.I)
+_LINK_NEVER = (r"cater|private|part(?:y|ies)|reserv|gift|career|jobs|book|wedding|mailto:|tel:|"
+               r"shop|store|merch|press|blog|news|contact|about|login|account|cart")
+_LINK_SKIP = re.compile(_LINK_NEVER + r"|order|\?", re.I)
+# (2026-12-25, SF recall) an "order" or "?" address is still read when it opens a deal menu (deal_menu_link): never a
+# cart, a calendar, one dish of an ordering menu ("/order/main/lunch-special/l9-chicken"), nor any query key we do not know
+_ORDER_NEVER = re.compile(_LINK_NEVER + r"|checkout|basket|\bbag\b|calendar|\bical\b|/events?\b|/order/[^/]+/[^/]+/[^/]", re.I)
+_DEAL_MENU = re.compile(r"happy hour|(?<!chef )(?<!chefs )(?<!chef s )(?<!chef's )\bspecials\b|\bdeals\b|"
+                        r"\b(?:lunch|brunch)(?: menu)?$|kids eat", re.I)
+_MENU_PARAM = re.compile(r"^(?:menus?|category|tab|section|v)$", re.I)
+_PLACE_PARAM = re.compile(r"^(?:location|loc|store|branch|city)(?:_?id)?$", re.I)
+
+
+def _query(url: str) -> list[tuple[str, str]]:
+    from urllib.parse import parse_qsl, urlparse
+    return [(k, " ".join(re.sub(r"[-_+]+", " ", v).lower().split())) for k, v in
+            parse_qsl(urlparse(url).query, keep_blank_values=True)] if "?" in url else []
+
+
+def deal_menu_link(url: str, label: str) -> bool:
+    """A link that names a deal menu in its last path part, its menu value ("?menu=happy-hour") or a label of at most
+    four words that is no order button, and is no cart, dish or calendar."""
+    path, q = urlparse_path(url), _query(url)
+    label = " ".join(verify._html.unescape(label).split())
+    if _ORDER_NEVER.search(f"{path} {' '.join(v for _, v in q)} {label}") or \
+            any(not (_MENU_PARAM.match(k) or _PLACE_PARAM.match(k) or re.match(r"utm_|ref$", k, re.I)) for k, _ in q):
+        return False
+    last = re.sub(r"[-_+.]+|%20", " ", path.rstrip("/").rsplit("/", 1)[-1]).strip()
+    return bool(re.search(r"\b(?:lunch|daily|weekly|weekday|early bird) special\b", last, re.I)) or \
+        any(_DEAL_MENU.search(x) for x in [last] + [v for k, v in q if _MENU_PARAM.match(k)] +
+            [label] * (len(label.split()) <= 4 and "order" not in label.lower()))
+
+
+def _page_key(url: str) -> str:
+    """_site_key, with the deal menu and the place a query names: "/menu?menu=happy-hour" is another page than "/menu"
+    (Fior d'Italia), "/happy-hour?location=suwanee" than "?location=buckhead"."""
+    part = [v for k, v in _query(url) if v and (_PLACE_PARAM.match(k) or _MENU_PARAM.match(k) and _DEAL_MENU.search(v))]
+    return _site_key(url) + (f"?{'&'.join(part)}" if part else "")
+
+
+def _link_place(url: str, branch: dict | None) -> str | None:
+    """Whose page a deal_menu_link is by the place its query or path names: "" when it names none ("Location 1"), a
+    venue_id when all its words are one venue's address words, None when we cannot say (another branch, a number)."""
+    at = [v for k, v in _query(url) if _PLACE_PARAM.match(k)]
+    for seg in urlparse_path(url).lower().split("/"):
+        seg = " ".join(x for x in re.split(r"[-_+.]+|%20", seg) if x)
+        if not re.fullmatch(r"\w*\d\w*", seg) and not link_tier(seg):      # (not a shop's id, not "lunch-specials")
+            at.append(re.sub(r"\b(?:order|online|pickup|to|and|pages?|html?|php)\b", " ", seg))
+    own, whose = (branch or {}).get("called", set()) | {"location"}, ""
+    for v in at:
+        ws = set(re.findall(r"[a-z]{3,}", v)) - own
+        if not ws and not re.search(r"\d\d", v):
+            continue
+        ws -= _BRANCH_STOP | {"parkway", "lane", "court", "square", "plaza", "highway"}
+        who = [vid for vid, mine in (branch or {}).get("words", {}).items() if ws and ws <= mine]
+        if len(who) != 1 or whose not in ("", who[0]):
+            return None
+        whose = who[0]
+    return whose
+
+
 _DEALISH_SLUG = re.compile(r"happy|special|deal|lunch|brunch|menu|dinner|drink|food|event|breakfast|dessert|wine|"
                            r"cocktail|kids|late|offer|promo|weekly|bar|beer|oyster|taco|tuesday", re.I)
 _write_lock = __import__("threading").Lock()
@@ -4114,7 +4186,7 @@ def addr_key(v: dict) -> tuple[str, str] | None:
 
 def _addr_rx(num: str, street: str) -> re.Pattern:
     gap = r"(?:\s|&nbsp;|<br\s*/?>)+"
-    return re.compile(rf"(?<![\w$.#-]){re.escape(num)}{gap}(?:(?:n|s|e|w|north|south|east|west)\.?{gap})?"
+    return re.compile(rf"(?<![\w$.#-]){re.escape(num)}{gap}(?:(?:n|s|e|w|north|south|east|west)(?:\.|{gap}|\.{gap}))?"
                       rf"{re.escape(street)}(?![a-z0-9])", re.I)
 
 
@@ -4373,6 +4445,8 @@ def find_tokens(v: dict, site_url: str, city_words=(), mates=()) -> dict:
         if ws:
             named[str(v.get("venue_id") or "")] = ws
     return {"place": {w for w in place if w}, "name": name, "named": named, "addr": addr, "owner": {},
+            "called": set.intersection(*[set(re.findall(r"[a-z]{3,}", str(x.get("name") or "").lower())) for x in group or [v]]),
+            "words": {str(x.get("venue_id") or ""): set(re.findall(r"[a-z]{3,}", str(x.get("addr") or "").lower())) for x in group},
             "reach": reach_on()}
 
 
@@ -4430,9 +4504,10 @@ def deal_links(raw: str, base: str, tokens: set[str] | None = None, scored: bool
     place = set((branch or {}).get("place") or ())
     named = (branch or {}).get("named") or {}       # (2026-12-06) {venue_id: its name's branch words}
     by_addr = addr_links(raw, base, branch["addr"]) if branch and branch.get("addr") else {}
-    by_addr = {_site_key(u): v for u, v in by_addr.items()}
+    by_addr = {_page_key(u): v for u, v in by_addr.items()}
     own_pages: set[str] = set()                     # this branch's own pages: first within their tier
     label_of: dict[str, str] = {}
+    locs: dict[str, str] = {}                       # {page key: url} location pages no word gives to a branch
     for href, label in _LINK_RX_ENT.findall((raw or "")[:1_600_000]):
         label = re.sub(r"<[^>]+>", " ", label)
         href = verify._html.unescape(href.strip()).split("#")[0]       # ("Pearl&#x27;s%20menu.pdf", "?a=1&amp;b=2")
@@ -4449,7 +4524,7 @@ def deal_links(raw: str, base: str, tokens: set[str] | None = None, scored: bool
         path = "/".join(seg for seg in pu.path.split("/") if not (len(own_label) >= 6 and own_label in re.sub(r"[^a-z0-9]", "", seg.lower())))
         both = f"{path} {('?' + pu.query) if pu.query else ''} {label}"
         tier = link_tier(both, find=branch is not None)
-        whose = by_addr.get(_site_key(full)) if by_addr else None
+        whose = by_addr.get(_page_key(full)) if by_addr else None
         guess = whose is not None
         if not whose and named:
             # (2026-12-06) the branch its own name gives: "/liberty-station" for "ZENTRL ... - Liberty Station". A
@@ -4462,21 +4537,29 @@ def deal_links(raw: str, base: str, tokens: set[str] | None = None, scored: bool
             branch is not None and bool(_FIND_LOC.match(" ".join(verify._html.unescape(label[:160]).split()))))
         if whose is not None:
             if guess and not plain:                     # read only because of the address guess
-                branch.setdefault("guess_only", set()).add(_site_key(full))
+                branch.setdefault("guess_only", set()).add(_page_key(full))
             tier = max(tier, 2)
         elif not tier and place and _names_branch(label, path, place):
             tier = 2                                    # (finder) this branch's own page: "/flushing" Flushing
             if branch.get("reach"):
-                own_pages.add(_site_key(full))
+                own_pages.add(_page_key(full))
         elif not tier and branch is not None and _FIND_LOC.match(" ".join(verify._html.unescape(label[:160]).split())):
             tier = 1                                    # (finder) "Hours & Location"
-        if not tier or re.search(r"[0-9a-f]{8}-[0-9a-f]{4}|/items?[-_/]|/products?/", pu.path, re.I):
+        elif not tier and branch and branch.get("addr") and _LOC_PAGE.search(pu.path) and not _LINK_SKIP.search(both) and \
+                re.match(r"^https?://", full) and len(full) <= 300 and verify.reg_domain(verify.host_of(full)) == host:
+            locs[_page_key(full)] = full
+        is_pdf = bool(re.search(r"\.pdf(?:\?|$)", full, re.I))
+        if not tier or not is_pdf and re.search(r"[0-9a-f]{8}-[0-9a-f]{4}|/items?[-_/]|/products?/", pu.path, re.I):
             continue        # (nor an online-ordering item page: "/menu/<shop>/group_<uuid>/item-special-pizza_<uuid>")
-        if _LINK_SKIP.search(both) and not (tier == 3 and re.search(r"blog|news", both, re.I) and
+        opened = bool(_LINK_SKIP.search(both)) and deal_menu_link(full, label)
+        if opened and (at := _link_place(full, branch)) != "":
+            if is_pdf or at is None and not (branch and branch["addr"]):
+                continue                            # another branch's, or nothing to tell whose
+            whose, guess = at, at is None           # None: read, and kept only when it prints our address
+        if _LINK_SKIP.search(both) and not opened and not (tier == 3 and re.search(r"blog|news", both, re.I) and
                                             not re.search(r"cater|private|part(?:y|ies)|reserv|gift|career|jobs|\?|mailto:|tel:|"
                                                           r"shop|store|merch|login|account|cart", both, re.I)):
             continue                                    # (a blog post titled for the happy hour is read: Louisiana Purchase)
-        is_pdf = bool(re.search(r"\.pdf(?:\?|$)", full, re.I))
         if not re.match(r"^https?://", full) or len(full) > 300 or (
                 verify.reg_domain(verify.host_of(full)) != host and not _builder_host(full, own_label, is_pdf)):
             continue
@@ -4487,17 +4570,29 @@ def deal_links(raw: str, base: str, tokens: set[str] | None = None, scored: bool
         if re.search(r"\.(?:svg|ics|zip|mp4|css|js)(?:\?|$)", full, re.I):
             continue
         pages.append((tier, full))
+        if opened and guess:
+            branch["owner"].setdefault(_page_key(full), None)
+            for x in ("by_addr", "guess_only"):
+                branch.setdefault(x, set()).add(_page_key(full))
         if whose is not None:                           # a page of this site we would read: now it has an owner
-            branch.setdefault("owner", {})[_site_key(full)] = whose
+            branch.setdefault("owner", {})[_page_key(full)] = whose
             if guess:
-                branch.setdefault("by_addr", set()).add(_site_key(full))
-            own_pages.add(_site_key(full))
+                branch.setdefault("by_addr", set()).add(_page_key(full))
+            own_pages.add(_page_key(full))
         if branch:
             label_of[full] = (label_of.get(full, "") + " " + label).strip()
+    if len(locs) > GROUP_MAX or locs and (not _pageless(branch) or own_pages and len(branch["addr"]) == 1):
+        locs = {}                                   # a store locator, or each of our branches has its page
+    for k, full in locs.items():
+        # no owner yet: _sweep_site gives the page to the branch whose address it prints, or does not read it on
+        pages.append((1, full))
+        branch["owner"].setdefault(k, None)
+        for x in ("by_addr", "guess_only"):
+            branch.setdefault(x, set()).add(k)
     seen, uniq = set(), []
-    for tier, u in sorted(pages, key=lambda x: (-x[0], _site_key(x[1]) not in own_pages)):
-        k = _site_key(u)
-        if k not in seen and k != _site_key(base):
+    for tier, u in sorted(pages, key=lambda x: (-x[0], _page_key(x[1]) not in own_pages)):
+        k = _page_key(u)
+        if k not in seen and k != _page_key(base):
             seen.add(k)
             uniq.append((tier, u))
     # sibling branch pages: same shape, one differing segment that is not a deal word
@@ -4507,7 +4602,7 @@ def deal_links(raw: str, base: str, tokens: set[str] | None = None, scored: bool
         if u in drop:
             continue
         for i in range(len(segs[u])):
-            sib = [w for _, w in uniq if len(segs[w]) == len(segs[u]) and
+            sib = [w for _, w in uniq if len(segs[w]) == len(segs[u]) and (w == u or segs[w] != segs[u]) and
                    all(a == b for j, (a, b) in enumerate(zip(segs[w], segs[u])) if j != i)]
             if len(sib) < 2:
                 continue
@@ -4523,19 +4618,19 @@ def deal_links(raw: str, base: str, tokens: set[str] | None = None, scored: bool
                     for w in sib:
                         n = len(split[w]) - len(ws)
                         if 0 < n and set(split[w][n:]) == set(ws) and len(split[w][n:]) == len(ws):
-                            branch.setdefault("owner", {}).setdefault(_site_key(w), vid)
+                            branch.setdefault("owner", {}).setdefault(_page_key(w), vid)
                             heads.append((w, split[w][:n]))
                 if len(branchy) < 2:
                     # no page word _branch_slugs knows ("events"): beside a branch's own page, the pages that differ
                     # only in a place-like part are the other branches' ("/events-la-jolla"; "/events", the page
                     # for all of them, stays, and so do "/events-happy-hour" and "/events-live-music")
                     for w, head in heads:
-                        gone = [o for o in sib if _site_key(o) not in branch["owner"] and len(split[o]) > len(head) and
+                        gone = [o for o in sib if _page_key(o) not in branch["owner"] and len(split[o]) > len(head) and
                                 split[o][:len(head)] == head and not any(
                                     _DEALISH_SLUG.search(x) or _NOT_PLACE.match(x) or _NOT_BRANCH.match(x) or
                                     link_tier(x, find=True) for x in split[o][len(head):])]
                         drop.update(gone)               # ... on every page of this site that links them
-                        branch.setdefault("others", set()).update(_site_key(o) for o in gone)
+                        branch.setdefault("others", set()).update(_page_key(o) for o in gone)
                     continue
                 sib = branchy
             toks = tokens or set()
@@ -4543,8 +4638,8 @@ def deal_links(raw: str, base: str, tokens: set[str] | None = None, scored: bool
                                            if len(t) >= 4)]
             if branch and branch.get("owner"):          # (2026-12-06) and the page its address or its name gives it
                 branch.setdefault("guess_only", set()).update(
-                    _site_key(w) for w in sib if w not in mine and _site_key(w) in branch.get("by_addr", ()))
-                mine = [w for w in sib if w in mine or _site_key(w) in branch["owner"]]
+                    _page_key(w) for w in sib if w not in mine and _page_key(w) in branch.get("by_addr", ()))
+                mine = [w for w in sib if w in mine or _page_key(w) in branch["owner"]]
             if branch and not mine:     # (finder) the link's text names this branch, or its slug the venue
                 names = set(branch.get("name") or ())
                 mine = [w for w in sib if _names_branch(label_of.get(w, ""), "", place | toks) or
@@ -4553,17 +4648,17 @@ def deal_links(raw: str, base: str, tokens: set[str] | None = None, scored: bool
                     mine = []
             drop.update(w for w in sib if w not in mine)
     if branch and branch.get("others"):
-        drop.update(u for _, u in uniq if _site_key(u) in branch["others"])
+        drop.update(u for _, u in uniq if _page_key(u) in branch["others"])
     per_dir: dict[str, int] = {}
     out = []
     for tier, u in uniq:
         d = "/".join(segs[u][:-1])
-        mine_ = bool(branch and _site_key(u) in (branch.get("owner") or {}))    # a branch's own page: not capped
+        mine_ = bool(branch and _page_key(u) in (branch.get("owner") or {}))    # a branch's own page: not capped
         per_dir[d] = per_dir.get(d, 0) + (u not in drop and not mine_)
         if u not in drop and (mine_ or not (d and per_dir[d] > 2)):
             out.append((tier, u))
-        if mine_ and u not in drop and d and per_dir[d] >= 2 and _site_key(u) in branch.get("by_addr", ()):
-            branch.setdefault("guess_only", set()).add(_site_key(u))        # (past the cap only as a guess)
+        if mine_ and u not in drop and d and per_dir[d] >= 2 and _page_key(u) in branch.get("by_addr", ()):
+            branch.setdefault("guess_only", set()).add(_page_key(u))        # (past the cap only as a guess)
     files = sorted({u: (t, u) for t, u in sorted(unread)}.values(), key=lambda x: -x[0])
     if scored:
         return out, files
@@ -5145,14 +5240,20 @@ async def _fetch_factory():
         yield get
 
 
-def _pick_branch(venues_: list[dict], text: str, focus: tuple[float, float]) -> dict:
+def _pick_branch(venues_: list[dict], text: str, focus: tuple[float, float], home: str = "") -> dict:
     """Which of several branches that share one site address a branch-agnostic page belongs to: the one whose
-    street address the page prints, else the one nearest the cell's busy middle."""
+    street address the page prints, else the only one whose address the home page prints, when that page speaks of no
+    "locations" (2026-12-24: Hooleys' site is El Cajon's, its deals went to La Mesa), else the one nearest the cell's
+    busy middle."""
     if len(venues_) == 1:
         return venues_[0]
     for v in venues_:
         m = re.match(r"\s*(\d+[a-z]?)\s+([a-z0-9]+)", str(v.get("addr") or "").lower())
         if m and re.search(rf"\b{re.escape(m.group(1))}\s+{re.escape(m.group(2))}", text):
+            return v
+    for v in venues_ if home and not re.search(r"\blocations\b", home, re.I) else ():
+        if (k := addr_key(v)) and own_address_only(home, *k) and not any(
+                (o := addr_key(x)) and o != k and _addr_rx(*o).search(home) for x in venues_):
             return v
     return min(venues_, key=lambda v: store.haversine_m(focus[0], focus[1], v["lat"], v["lon"]))
 
@@ -5323,6 +5424,7 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
     sitemap lists."""
     import asyncio
     from .. import livefetch as lf
+    from . import watch as _watch
     # (2026-12-21) a page's text and its offer excerpt are asked for after every further page and again at the end:
     # worked out once per page, kept only while this site is read
     visible = functools.lru_cache(maxsize=None)(_visible)
@@ -5380,7 +5482,7 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                 # no links is no usable website, not "read, nothing posted": recorded as such
                 bad = layers.unusable(home, base)
                 vis = visible(home.text)
-                if bad == "fail:excluded_host" or (bad and bad != "fail:blocked" and signal(home.text)) or \
+                if bad == "fail:excluded_host" or (bad and bad != "fail:blocked" and signal(home.text) and not layers.hijacked(vis)) or \
                         (bad == "fail:empty" and (len(vis.strip()) >= 20 or re.search(r"<a\s[^>]*href", home.text, re.I))):
                     bad = None                  # a page stating an offer, a short page, a splash page with a link
                 if bad == "fail:blocked":       # a bot wall or CAPTCHA: refused, never worked around
@@ -5432,8 +5534,8 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                         queue = sorted(queue + [x for x in more if x not in queue], key=lambda x: -page_rank(x))
                 handed = _SITEMAP_LINKS.pop(site.get("key") or _site_key(site["url"]), None)
                 if handed:
-                    have_q = {_site_key(u) for _t, u in queue}
-                    first = [(int(t), u) for t, u in handed if _site_key(u) not in have_q]
+                    have_q = {_page_key(u) for _t, u in queue}
+                    first = [(int(t), u) for t, u in handed if _page_key(u) not in have_q]
                     # read first: these are why the rescreen sent the site here
                     queue = sorted(first, key=lambda x: -page_rank(x)) + queue
                     out["sitemap_handed"] = len(first)
@@ -5449,7 +5551,7 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                                 any(signal(raw_) for _, raw_ in pages):    # two more
                             budget = SWEEP_SUBPAGES_OFFER
                         elif deep and extra < SWEEP_DEEP_EXTRA and (must := next(
-                                (x for x in queue if _site_key(x[1]) not in have and
+                                (x for x in queue if _page_key(x[1]) not in have and
                                  (x[0] == 3 or (x[0] == 1 and 1 not in tier_of.values()))), None)):
                             # (jobs onboard) the linked happy-hour / specials pages and a menu page, always
                             queue.remove(must)
@@ -5457,15 +5559,15 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                             extra += 1
                             out["deep_pages"] = out.get("deep_pages", 0) + 1
                         elif branch and branch.get("owner") and own_extra < SWEEP_BRANCH_EXTRA and (must := next(
-                                (x for x in queue if _site_key(x[1]) not in have and
-                                 _site_key(x[1]) in branch["owner"]), None)):
+                                (x for x in queue if _page_key(x[1]) not in have and
+                                 _page_key(x[1]) in branch["owner"]), None)):
                             # (2026-12-06) each branch's own page (its name's words, its address beside the link)
                             queue.remove(must)
                             queue.insert(0, must)
                             own_extra += 1
                             out["branch_pages"] = out.get("branch_pages", 0) + 1
                         elif find and pdf_extra < FIND_PDFS and (must := next(
-                                (x for x in queue if _site_key(x[1]) not in have and x[0] >= 2 and
+                                (x for x in queue if _page_key(x[1]) not in have and x[0] >= 2 and
                                  re.search(r"\.pdf(?:\?|$)", x[1], re.I)), None)):
                             # (finder) linked menu / deal PDFs: read as text (pdftotext), so a model call follows
                             # only when the text states an offer; Le Cheile's and Duke's offers sit in the 4th+ PDF
@@ -5476,9 +5578,9 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                         else:
                             break
                     t, u = queue.pop(0)
-                    if _site_key(u) in have:
+                    if _page_key(u) in have or (branch and branch["owner"].get(_page_key(u), "") is None and not _pageless(branch)):
                         continue
-                    have.add(_site_key(u))
+                    have.add(_page_key(u))
                     tier_of[u] = t
                     p = await fetch(u)          # a text PDF comes back as text (verify.pdf_text); a scan as 'pdf'
                     if p.error in ("pdf", "image"):
@@ -5493,23 +5595,28 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                     is_pdf = "from=pdf" in (p.content_type or "") or bool(re.search(r"\.pdf(?:\?|$)", u, re.I))
                     if p.error or not p.text or (is_pdf and menu_stale(menu_date(u, p.text, True))):
                         continue                # (a July 2020 menu PDF is not today's)
-                    if branch and _site_key(u) in branch.get("by_addr", ()):
+                    if branch and _page_key(u) in branch.get("by_addr", ()):
                         # (2026-12-06) addr_links guessed this page from the address beside its link: it is this
                         # branch's only when it prints that address and no other street address (Clinton Hall's
                         # "/36th-street/" prints every branch's address in its footer; Perry's Sugar Land page
                         # lists the nearby branches); else it is not read on (another branch's deals must not be
                         # pinned on this one)
-                        who = branch["owner"].get(_site_key(u))
-                        mine_ = next((x for x in branch["addr"] if x[2] == who), None)
-                        if not mine_ or not own_address_only(p.text, mine_[0], mine_[1]):
-                            branch["owner"].pop(_site_key(u), None)
+                        who = branch["owner"].get(_page_key(u))
+                        # (2026-12-24: a location page that no address stood beside is asked for each of our branches)
+                        # ... and must print it outside its footer, where a group's own address may stand on every page
+                        body = p.text if who else re.sub(r"(?is)<footer\b.*?</footer>", " ", p.text)
+                        mine_ = next((x for x in branch["addr"] if who in (None, x[2]) and _addr_rx(x[0], x[1]).search(body)
+                                      and own_address_only(p.text, x[0], x[1])), None)
+                        if not mine_:
+                            branch["owner"].pop(_page_key(u), None)
                             out["branch_unproven"] = out.get("branch_unproven", 0) + 1
-                            if _site_key(u) in branch.get("guess_only", ()):
-                                branch.setdefault("others", set()).add(_site_key(u))
+                            if _page_key(u) in branch.get("guess_only", ()):
+                                branch.setdefault("others", set()).add(_page_key(u))
                                 continue
                             # (review) a page the reader would have read anyway is read as before, with no owner
                         else:
-                            branch.setdefault("proven", set()).add(_site_key(u))
+                            branch["owner"][_page_key(u)] = mine_[2]
+                            branch.setdefault("proven", set()).add(_page_key(u))
                     pages.append((u, p.text))
                     if is_pdf:
                         continue
@@ -5519,7 +5626,7 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                     toast_own.update(u_ for _t, u_ in more_t)
                     pdfs = list(pdfs) + more_t
                     more = [x for x in more + [y for y in pdfs if re.search(r"\.pdf(?:\?|$)", y[1], re.I)]
-                            if _site_key(x[1]) not in have and x not in queue]
+                            if _page_key(x[1]) not in have and x not in queue]
                     if light:
                         out["deeper_left"] = out.get("deeper_left") or any(x[0] == 3 for x in more)
                     else:
@@ -5533,7 +5640,7 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                     if v_only and not (out["facts"].get(v_only["venue_id"]) or {}).get("hours") and \
                             (has_deal or not light) and \
                             not v_only.get("opening_hours") and time.monotonic() < deadline - 2.0:
-                        hu = hours_link(home.text, base, {_site_key(u) for u, _ in pages})
+                        hu = hours_link(home.text, base, {_page_key(u) for u, _ in pages})
                         if hu:
                             p = await fetch(hu)
                             if not p.error and p.text:
@@ -5541,6 +5648,15 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                                 for vid, f in more.items():
                                     out["facts"].setdefault(vid, {}).update({k: x for k, x in f.items()
                                                                              if k not in out["facts"].get(vid, {})})
+                                # (2026-12-25) and its deals, when it states one that no page above has (Pena
+                                # Pachamama's /contact/): only the text those pages lack is judged. Never one
+                                # location's page or a page refused above, nor a page that prints another address
+                                seen_ = {b for _, r_ in pages for b in _watch.normalise(r_, verdict=True)}
+                                if branch and _page_key(hu) not in have and not _LOC_PAGE.search(urlparse_path(hu)) and (
+                                        not _ADDR_ANY.search(p.text) or any(own_address_only(p.text, *x[:2]) for x in branch["addr"])
+                                        ) and deal_signal("\n".join(b for b in _watch.normalise(p.text, verdict=True) if b not in seen_)):
+                                    pages.append((hu, p.text))
+                                    out["contact_page"] = 1
                 except Exception as ex:  # noqa: BLE001 - hours are a refinement; the sweep goes on without them
                     out.setdefault("facts", {})
                     out["facts_error"] = f"{type(ex).__name__}: {str(ex)[:80]}"
@@ -5549,7 +5665,6 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                 # (2026-11-19, local screen) each page's normalised blocks (watch.normalise): the page-text count of
                 # stated offers (offer_statements, the stated-vs-stored check in _extract_rows) and the page's hash for
                 # page_watch. Hashes only leave this function, never the text.
-                from . import watch as _watch
                 blocks_of = {u: _watch.normalise(raw) for u, raw in pages}
                 out["pages_seen"] = [(u, _watch.page_hash(b), sum(len(x) for x in b), [_watch.block_hash(x) for x in b])
                                      for u, b in blocks_of.items()]
@@ -5568,12 +5683,12 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
                     if not sig or sig in seen_sig:
                         continue
                     seen_sig.add(sig)
-                    v = _pick_branch(site["venues"], text, focus)
-                    if branch and branch.get("owner", {}).get(_site_key(u)):
+                    v = _pick_branch(site["venues"], text, focus, home.text)
+                    if branch and branch.get("owner", {}).get(_page_key(u)):
                         # (2026-12-06) a page reached as one branch's own (its name's words, its address beside the
                         # link) is that branch's, whichever is nearest the area's middle. (review) An address guess
                         # made after the page was read is checked here: the page prints that address and no other
-                        k_, who = _site_key(u), branch["owner"][_site_key(u)]
+                        k_, who = _page_key(u), branch["owner"][_page_key(u)]
                         mine_ = next((x for x in branch["addr"] if x[2] == who), None)
                         if k_ not in branch.get("by_addr", ()) or k_ in branch.get("proven", ()) or (
                                 mine_ and own_address_only(raw, mine_[0], mine_[1])):
@@ -6655,7 +6770,7 @@ def _screen(d: dict, venue_name: str | None) -> bool:
     ok, reasons = safety.screen(d["title"], d.get("summary"), venue_name, None)
     if ok is None:
         return False
-    d["title"] = _trim(ok["title"] or d["title"], 110)
+    d["title"] = _trim(ok["title"] or d["title"], TITLE_MAX)
     if ok.get("conditions"):
         d["summary"] = _trim(ok["conditions"], 240)
     for it in d["items"]:
@@ -7343,6 +7458,9 @@ def ingest(key: str, raw_deals: list, *, scope: str, today: str, centre: tuple[f
             # one (Chuck E. Cheese's military bundles on the family bundle). Another group than the row's: a row apart
             if did in taken and any(o["deal_id"] == did and _groups(o) != _groups(d) for o in this_run.get(owner, [])):
                 did = hashlib.sha1(f"{did}:{sorted(_groups(d))}".encode()).hexdigest()[:16]
+            # (2026-12-25) a saving without a price and a priced offer at other hours are two rows: folded, one was lost
+            if did in taken and any(o["deal_id"] == did and writer.own_row(o, d) for o in this_run.get(owner, [])):
+                did = hashlib.sha1(f"{did}:{d.get('days')}:{d.get('start_time')}:{d.get('valid_from')}".encode()).hexdigest()[:16]
             if did in taken:            # the same slot twice in one run: one offer the agent split; fold it in
                 _merge_into(con, did, d, ev, trust, key)
                 _bump(drops, "merged")

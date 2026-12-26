@@ -32,6 +32,9 @@ ul,ol{padding-left:2ch;margin:.8em 0}ul{list-style:"* "}li{margin:.35em 0}
 nav{display:flex;flex-wrap:wrap;justify-content:center;gap:0 1.5ch;font-size:clamp(13px,3.7vw,15px)}
 nav a{display:inline-flex;align-items:center;min-height:44px}
 nav a[aria-current]{font-weight:700;text-decoration:none}
+/* the home page on a phone: the developer links stand under Deals near me, not above it (devsite.dev_nav) */
+.devnav{display:none}
+@media(max-width:759px){.home .devnav{display:flex}.home .top a:nth-child(n+3){display:none}}
 footer{padding-block:6px 20px;text-align:center}
 footer p:first-child{border-top:1px dashed var(--line);padding-top:1.2em}
 /* theme.js puts these two there: "Settings", closed, with the dark mode switch in it */
@@ -45,7 +48,8 @@ h1 .sub{display:block;font-weight:400;text-transform:none}
 h2{font-size:17px;line-height:1.35;text-transform:uppercase;text-wrap:balance;margin:1.6em 0 .7em;padding:.6em 0;border-block:1px dashed var(--line)}
 h3{font-size:16px;text-transform:uppercase;margin:1.4em 0 .5em}h4{font-size:16px;margin:1.2em 0 .3em}
 :is(h1,h2,h3,h4) code{text-transform:none}
-.tonear{text-align:center;margin:.3em 0}.tonear a{display:inline-flex;align-items:center;min-height:44px;font-weight:700}
+.tonear{margin:.9em 0 1.2em}.tonear a{display:flex;align-items:center;justify-content:center;min-height:60px;background:var(--fg);color:var(--paper);font-size:1.5rem;font-weight:700;text-decoration:none}
+.tonear a:hover{text-decoration:underline}
 .strip>h2:first-child,.strip>h3:first-child{margin-top:0;border-top:0}
 .crumbs{font-size:14px;margin:.5em 0}.crumbs small{color:inherit}
 .asof,.type,.enum,small{color:var(--muted)}

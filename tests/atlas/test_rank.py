@@ -3728,6 +3728,62 @@ def test_chain_fill_find_mode_sparse_fills_dense_keeps_the_cap():
     assert sum(1 for d in jres["deals"] if R.chain_key(d)) == R.CHAIN_ROWS_MAX
 
 
+def test_near_first_and_the_holiday_warning():
+    """(2026-12-25) no row over ten miles above a nearer usable one; on a holiday every deal not made for the day carries
+    the doubt, a chain's too, and only one that leaves holidays out loses its place."""
+    row = lambda i, m, **k: {"id": i, "_dist": m, "at_status": "on_now", "rank_tier": R.TIER_NOW, **k}  # noqa: E731
+    got = R.near_first([row(1, 27000), row(2, 600), row(3, 30000), row(4, 11000), row(5, 28000),
+                        row(6, 500, at_status="other_day")])
+    assert [x["id"] for x in got] == [2, 4, 1, 3, 5, 6]
+    for rows in ([row(1, 27000), row(2, 500, at_status="other_day")], [row(1, 600), row(2, 27000)], []):
+        assert R.near_first(rows) == rows
+    nyd = datetime(2027, 1, 1).date()
+    for d in ({"title": "$5 wells", "days": [4]}, {"title": "$6.99 meal", "scope": "brand"}):
+        assert R.holiday_doubt(d, nyd) == "New Year's Day", d
+        at_ = R.time_status(d, {}, datetime(2027, 1, 1, 18))
+        assert at_["holiday"] and at_["status"] != "unconfirmed", at_
+    assert R.holiday_doubt({"title": "Free hot dogs on New Year\u2019s Day"}, nyd) is None
+    d = {"title": "$5 wells", "days": [4], "start_time": "16:00", "end_time": "19:00"}
+    assert R.time_status({**d, "title": "$5 wells, except holidays"}, {}, datetime(2027, 1, 1, 18))["status"] == "unconfirmed"
+    for t in ("$5 wells, not available on New Year's Day", "$5 wells. Closed New Year's Day", "$5 wells. CLOSED NEW YEAR\u2019S DAY"):
+        assert R.time_status({**d, "title": t}, {}, datetime(2027, 1, 1, 18)) is None, t      # a wrong deal that day
+        assert R.time_status({**d, "title": t}, {}, datetime(2027, 1, 8, 18))["status"] == "on_now", t
+    # hidden on the day itself only, not on the days before, each holiday it names on its own
+    week = {**d, "days": [0, 1, 2, 3, 4, 5, 6], "title": "$5 wells every day. Closed New Year's Day"}
+    on = lambda x, *ymd: R.time_status(x, {}, datetime(*ymd, 18))  # noqa: E731
+    assert on(week, 2027, 1, 1) is None and all(on(week, *x) for x in ((2026, 12, 29), (2026, 12, 30), (2026, 12, 31), (2027, 1, 2)))
+    both = {**week, "title": "$5 wells every day. Closed New Year's Eve and New Year's Day"}
+    assert on(both, 2026, 12, 31) is None and on(both, 2027, 1, 1) is None and on(both, 2026, 12, 30)
+    # (review of #557) the store's own words: lists of days left out, unsure ones that keep the warning, days it does run
+    eve = datetime(2026, 12, 31).date()
+    for t in ("(Not offered on Valentine's Day, Easter, Mother's Day, Father's Day, Thanksgiving, Christmas Eve, New Year's Eve)",
+              "the page excludes Halloween, St. Patrick's Day and New Year's Eve.",
+              "not on Tuesdays (closed) or holidays such as Mother's Day, Easter, New Year's Eve, Valentine's Day",
+              "not valid for private dining or on listed holidays (Christmas Eve & Day, New Year's Eve & Day)",
+              "not served Sundays or on listed holidays (excluding p. holidays, christmas eve & new years eve)",
+              "except holidays; no happy hour on Christmas Eve, Christmas Day, New Year's Eve and other listed holidays",
+              "every day except Valentine's Day, Mother's Day, Father's Day and New Year's Eve, with food"):
+        assert R.holiday_said(t, eve) is False, t
+    for t in ("If you're not cooking on New Year's Eve, family meal $60", "Not to be missed: New Year's Eve buffet $40",
+              "$75 prix fixe (excluding tax), New Year's Eve dinner", "Closed Monday, New Year's Eve buffet $30",
+              "New Year's Eve closed early at 8pm", "Closed Christmas Day. New Year's Eve dinner $65",
+              "Closed Christmas Eve, Christmas Day. New Year's Eve: half price champagne",
+              "Not valid Christmas Eve. New Year's Eve $5 champagne", "Excludes Christmas. New Year's Eve and New Year's Day $5 mimosas",
+              "Closed Christmas Day, New Year's Eve dinner $65", "Closed Christmas (New Year's Eve special: $5 wells)",
+              "We are not closed New Year's Eve, $5 wells", "Not valid with other offers. New Year's Eve dinner $40",
+              "excludes holidays, restaurant week, and other blackout days, including christmas eve, and new year's eve"):
+        assert R.holiday_said(t, eve) is None, t
+    for t, x in (("not available on Mother's Day, Christmas and New Year's Day", False),
+                 ("following major holidays excluded: new year's day, martin luther king jr. day", False),
+                 ("major holidays excluded, new year's day through christmas eve", False)):
+        assert R.holiday_said(t, nyd) is x, t
+    assert R.runs_on_holiday({"title": "New Year's Eve: 2-for-1 pizza", "summary": "Excludes tax."}, eve) is True
+    assert R.runs_on_holiday({"title": "New Year's Eve dinner $65", "summary": "Not valid New Year's Eve."}, eve) is None
+    for t in ("Closed Christmas, open New Year's Day", "Open New Year's Day, closed Christmas"):
+        assert on({**week, "title": f"$5 wells every day. {t}"}, 2027, 1, 1), t
+        assert on({**week, "title": f"$5 wells every day. {t}"}, 2026, 12, 25) is None, t
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

@@ -159,7 +159,7 @@ def test_local_extract_loads_new_tiles_without_overpass():
     """2026-11-18: in a city never asked about, 92 of 105 first answers said "still searching" while Overpass took
     25-78 s. A tile never loaded and wholly inside the local extract's boundary is read from the extract (same rows
     as Overpass gives); a tile outside it asks Overpass only when the owner turned it on (ATLAS_OVERPASS=1). The
-    30-day refresh of a tile inside the extract reads the extract (tests/atlas/test_osm_extract.py)."""
+    60-day refresh of a tile inside the extract reads the extract (tests/atlas/test_osm_extract.py)."""
     con = fresh_db()
     path = str(TMP / "extract.sqlite")
     rows = [(e["type"], e["id"], e.get("lat", (e.get("center") or {}).get("lat")),
@@ -170,7 +170,7 @@ def test_local_extract_loads_new_tiles_without_overpass():
     V.EXTRACT = path
     r = V.ensure_venues(LAT, LON, 1000, timeout_s=5)                 # _overpass_request raises if called
     assert r["loaded"] == 6 and r["failed"] == [] and not CALLS["overpass"], r
-    # (review of #28) the tile is dated by the extract's data, so its 30-day refresh comes when the data is 30 days old
+    # (review of #28) the tile is dated by the extract's data, so its refresh comes when the data is 60 days old
     assert {x[0] for x in con.execute("SELECT fetched_at FROM venue_tiles")} == {cut}
     from_extract = {v["venue_id"]: dict(v) for v in con.execute("SELECT * FROM venues")}
     con2 = fresh_db()
@@ -195,9 +195,9 @@ def test_local_extract_loads_new_tiles_without_overpass():
     V.ensure_venues(LAT + 0.21, LON, 500)
     assert len(CALLS["overpass"]) == 2
     assert V._in_rings(LAT, LON, [box]) and not V._in_rings(LAT + 1, LON, [box])
-    # an extract whose data is 30 days old or more is not used: Overpass, as before
+    # an extract whose data is past TILE_TTL_S is not used: Overpass, as before
     con = fresh_db()
-    old = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat(timespec="seconds")
+    old = (datetime.now(timezone.utc) - timedelta(seconds=V.TILE_TTL_S + 86400)).isoformat(timespec="seconds")
     V.write_extract(path, rows, [box], source="test.osm.pbf", osm_date=old)
     V.EXTRACT = path
     serve(TOWN)
@@ -276,7 +276,7 @@ def test_refresh_after_30_days():
 
 
 def test_refresh_keeps_a_website_found_by_name():
-    """Discovery writes a venue's own site to venues.website when the map has none; the 30-day refresh (INSERT OR
+    """Discovery writes a venue's own site to venues.website when the map has none; the 60-day refresh (INSERT OR
     REPLACE of the map's row) blanked it again. A website the map itself gives still wins."""
     con = fresh_db()
     serve([el(1, "No Site Saloon", LAT, LON), el(2, "Mapped Site Cafe", LAT, LON + 0.001, website="https://mapped.example"),
@@ -1895,6 +1895,51 @@ def test_venue_layers_outside_new_york():
     assert con.execute("SELECT COUNT(*) FROM venues WHERE website IS NOT NULL").fetchone()[0] == 1   # Corner Slice's
 
 
+def test_a_relay_only_adds_venues_and_fills_blanks():
+    """(2026-12-25) A tile laid before: no venue goes, no name, address or website on file changes (also a social page,
+    also a venue whose record is gone from the release); a blank website is filled and a new place added."""
+    from dealfinder.atlas import layers as L
+    con = fresh_db()
+    lat, lon = 32.7482, -117.1300
+    t = V.tile_of(lat, lon)
+    rows = [("node/1", "Blue Heron", lat, lon, None), ("node/2", "Theo's", lat + 0.004, lon, "https://www.facebook.com/theos/"),
+            ("overture/a", "Encontro", lat + 0.006, lon, "https://encontro-new.com/"),
+            ("overture/b", "Momo Sushi", lat - 0.004, lon, "https://momosushi.com/")]
+    with con:
+        for vid, name, la, lo, site in rows:
+            con.execute("INSERT INTO venues (venue_id, name, norm_name, amenity, lat, lon, cell, website, addr, source) VALUES "
+                        "(?,?,?,?,?,?,?,?,'1 Main St',?)", (vid, name, name.lower(), "restaurant", la, lo,
+                                                           store.cell_of(la, lo), site, "osm" if "node" in vid else "overture"))
+        con.execute("INSERT OR REPLACE INTO venue_tiles (tile, status) VALUES (?, 'ok')", (t,))
+        for vid in ("overture/a", "overture/b"):
+            L._fact(con, vid, "added", vid[9:], "overture", "2026-11-18.0", vid[9:])
+        L._fact(con, "overture/a", "website", "https://encontro-new.com/", "overture", "2026-11-18.0", "a")
+
+    def place(i, name, la, site):
+        return {"id": i, "name": name, "lat": la, "lon": lon, "conf": 0.99, "open": True, "cat": "restaurant", "sites": [site],
+                "socials": [], "phone": None, "addr": "9 Other St", "brand": None, "dataset": "x"}
+    # `a` comes under another name, address and website; `b` is gone from the release
+    places = [place("a", "Trattoria Lupo", lat + 0.006, "https://trattorialupo.com/"),
+              place("t", "Theo's", lat + 0.004, "https://theos.com/"),
+              place("h", "Blue Heron", lat, "https://blueheron.com/"),
+              place("n", "Kabob Town", lat - 0.007, "https://kabobtown.com/")]
+    table = lambda: {r["venue_id"]: dict(r) for r in con.execute("SELECT * FROM venues")}
+    before = table()
+    was = (L.overture_food, L.overture_places, L._in_nyc, L.FSQ_AUTO)
+    try:
+        L.overture_food, L.overture_places = (lambda box: (None, "2026-12-16.0")), (lambda path, box=None: places)
+        L._in_nyc, L.FSQ_AUTO = (lambda box: False), False
+        L.apply_tile(con, t)
+        once = table()
+        L.apply_tile(con, t)
+    finally:
+        L.overture_food, L.overture_places, L._in_nyc, L.FSQ_AUTO = was
+    assert set(once) - set(before) == {"overture/n"} and once["node/1"]["website"] == "https://blueheron.com/", once
+    before["node/1"]["website"] = "https://blueheron.com/"
+    assert {k: once[k] for k in before} == before
+    assert table() == once, "a second re-lay changes nothing"
+
+
 def test_venue_layers_map_gaps():
     """(2026-12-04, recall misses) A record named after its venue plus the neighbourhood lends its website to that
     venue (Oliver's Astoria -> Oliver's); a page on a group's host whose path names the venue is NOT its website
@@ -2077,50 +2122,6 @@ def test_venue_layers_per_tile_and_site_check():
     assert _facts(con, "node/1")[("site_check", "sitecheck")] == "ok"      # the check outlives a re-run
     L.AUTO = False
     assert L.ensure_tiles(tiles) == {"applied": {}, "failed": {}, "check": {"due": 0, "checked": 0, "ok": 0, "fail": {}}}
-
-
-def test_facts_of_venues_that_are_gone_are_looked_for_once_a_call():
-    """(2026-12-22) the look reads the layer's facts in the whole store; it ran for every tile of an area."""
-    con, L = _layers_db()
-    L.AUTO, L.NYC_BOX = True, (10.0, 10.0, 10.1, 10.1)
-    L.overture_food = lambda box: (FIX / "overture.geojsonseq", "2026-10-21.0")
-    with con:
-        con.execute("INSERT INTO venue_facts (venue_id, field, value, layer) VALUES ('node/gone', 'phone', '1', 'overture')")
-    ran, own_con = [], V._own_con
-
-    def traced():
-        c = own_con()
-        c.set_trace_callback(ran.append)
-        return c
-    V._own_con = traced
-    try:
-        out = L.ensure_tiles([V.tile_of(40.0, -75.0), V.tile_of(40.0, -75.006)], check_wall_s=0)
-    finally:
-        V._own_con, L.AUTO = own_con, False
-    assert len(out["applied"]) == 2 and not _facts(con, "node/gone"), out
-    looks = [q for q in ran if q.startswith("SELECT venue_id, field FROM venue_facts") and "NOT IN" in q]
-    assert len(looks) == 1, len(looks)
-
-
-def test_the_city_lists_facts_of_a_dropped_venue_go_with_it_on_every_tile():
-    """(2026-12-23, review) in New York the undo of Overture drops the venues it added, and the look that follows takes the
-    city lists' facts about them: needed on every tile, not only the first of a map load."""
-    con, L = _layers_db()
-    L.AUTO = True
-    L.overture_food = lambda box: (FIX / "overture.geojsonseq", "2026-10-21.0")
-    tiles = [V.tile_of(40.0, -75.0), V.tile_of(40.0, -75.006)]
-    try:
-        L.ensure_tiles(tiles, check_wall_s=0)
-        ov5 = V.tile_of(*con.execute("SELECT lat, lon FROM venues WHERE venue_id='overture/ov-5'").fetchone())
-        for order in ([ov5] + [t for t in tiles if t != ov5], [t for t in tiles if t != ov5] + [ov5]):
-            with con:
-                con.execute("INSERT OR REPLACE INTO venue_facts (venue_id, field, value, layer) VALUES "
-                            "('overture/ov-5', 'no_longer_listed', '1', 'dohmh')")
-                con.execute("DELETE FROM meta WHERE k LIKE 'layers:%'")
-            assert len(L.ensure_tiles(order, check_wall_s=0)["applied"]) == 2
-            assert ("no_longer_listed", "dohmh") not in _facts(con, "overture/ov-5"), order
-    finally:
-        L.AUTO = False
 
 
 def _undo_before(con, layer, box):
@@ -2474,6 +2475,8 @@ def test_site_check_verdicts():
     assert L.page_verdict(p(200, _page("Home", "Welcome to Bluefin Sushi, 120 Main St.")), url, v) == "ok"
     assert L.page_verdict(p(200, _page("Slot Gacor Maxwin", "Bluefin Sushi situs slot gacor, judi togel casino")),
                           url, v) == "fail:spam"
+    assert L.page_verdict(p(200, _page("Bluefin 金刚王者信用", "Bluefin Limited 儿童游乐设备厂家 " * 20)), url, v) == \
+        "fail:spam", "a name in the title and the address is not enough (Jovi's, Buffalo)"
     assert L.page_verdict(p(200, _page("Home", "Bluefin Sushi has closed its doors. Thank you, Tucson.")), url, v) == \
         "fail:closed"
     assert L.page_verdict(p(200, _page("Acme Plumbing", "Pipes, drains and water heaters since 1971.")), url, v) == \
@@ -2782,7 +2785,7 @@ def _town_extract(path: str, days_old: int = 2) -> None:
 def test_review64_ask_time_map_comes_from_the_local_extract_only():
     """(review of #64) Ask-time discovery is gone, but a point whose map was never loaded still gets it at ask time,
     from the local extract only (venues.ensure_local): never Overpass, never the venue layers, no thread; a tile
-    already loaded is left as it is until due its 30-day refresh (then, since 2026-11-27, reloaded from the extract),
+    already loaded is left as it is until due its 60-day refresh (then, since 2026-11-27, reloaded from the extract),
     one outside the extract is left as it is; ATLAS_ASK_MAP=0 (ASK_MAP)
     turns it off; a stale extract is not used."""
     from dealfinder.atlas import layers
@@ -2819,7 +2822,7 @@ def test_review64_ask_time_map_comes_from_the_local_extract_only():
                     (V.tile_of(LAT, LON), store.now_iso()))
         con.commit()
         assert V.ensure_local(LAT, LON, 1000)["loaded"] == 6
-        # off switch, and a stale extract (30+ days): nothing
+        # off switch, and a stale extract (60+ days): nothing
         con = fresh_db()
         V.EXTRACT = path
         V.ASK_MAP = False
@@ -2827,7 +2830,7 @@ def test_review64_ask_time_map_comes_from_the_local_extract_only():
             assert V.ensure_local(LAT, LON, 1000)["tiles"] == 0
         finally:
             V.ASK_MAP = True
-        _town_extract(path, days_old=31)
+        _town_extract(path, days_old=61)
         assert V.ensure_local(LAT, LON, 1000)["tiles"] == 0
         assert con.execute("SELECT COUNT(*) FROM venues").fetchone()[0] == 0
         # tiles another thread is loading are skipped, never waited on

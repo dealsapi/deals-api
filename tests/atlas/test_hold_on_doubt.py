@@ -35,7 +35,7 @@ def _no_socket(*a, **k):
 socket.create_connection = _no_socket
 
 from dealfinder import livefetch as lf  # noqa: E402
-from dealfinder.atlas import discover, doubt, refresh, store, tiers, writer  # noqa: E402
+from dealfinder.atlas import discover, doubt, refresh, site_pages, store, tiers, writer  # noqa: E402
 from dealfinder.atlas import venues as _venues  # noqa: E402
 
 _venues._nominatim = _no_socket
@@ -348,6 +348,76 @@ def test_a_deal_only_on_days_the_venues_own_site_calls_closed_is_held():
     assert held("[1]", **{**site, "at": ago(hours=1)}) is None, "an owner's restore outlasts the next read of the hours"
     con.execute("DELETE FROM deal_override")
     assert held("[1]", **{**site, "closed": [0]}) is None, "the hours changed: the hold is gone"
+
+
+SPAM = "<html><body><h1>Situs slot gacor</h1>" + "".join(
+    f"<p>Daftar slot online {i}, judi dan togel resmi nomor {i}, deposit pulsa tanpa potongan {i} hari ini.</p>" for i in range(20)) + "</body></html>"
+
+
+def test_a_page_is_hijacked_only_when_nothing_of_the_restaurant_is_left():
+    from dealfinder.atlas import layers
+    assert layers.hijacked("canadian betting sites: casino bonus, deposit today")
+    assert layers.hijacked("jovis 金刚王者信用 儿童游乐设备厂家"), "one foreign phrase is enough"
+    assert not layers.hijacked("our tavern menu. order a slot gacor togel casino deposit"), "spam hidden in its own page"
+    assert not layers.hijacked("casino night on friday, casino games"), "one word, however often"
+    assert not layers.hijacked("steakburgers at the oyo hotel & casino. pay with bitcoin"), "two words"
+    assert not layers.hijacked("") and not layers.hijacked(None)
+
+
+def test_a_hijacked_page_holds_its_deals_until_it_reads_normally_again():
+    con = fresh_db()
+    add_deal(con, "here")
+    add_deal(con, "there", "https://bar.test/menu")
+    held = lambda: doubt.doubts(con, ["here", "there"])
+    site = Site({"/hh": page(), "/menu": page()})
+    run(site)
+    assert not held(), held()
+    # the page a deal cites: that deal only, and it is neither missed nor retired
+    outcome = lambda: con.execute("SELECT outcome FROM page_watch WHERE url='https://bar.test/hh'").fetchone()[0]
+    for spam in ("<html><body><p>Situs slot gacor, judi togel</p></body></html>", SPAM, SPAM):
+        site.pages["/hh"] = spam
+        run(site)
+        assert (outcome() == "thin") == (len(spam) < 100), outcome()       # (a short page too)
+        assert held() == {"here": "hijacked"}, held()
+    assert tiers.load(con, ["here"])["here"]["tier"] == "unserved"
+    assert con.execute("SELECT misses FROM deal_refresh WHERE deal_id='here'").fetchone()[0] == 0
+    assert "hijacked site 1" in refresh._hold_line(doubt.counts(con))
+    site.pages["/hh"] = page()
+    run(site)
+    assert not held(), held()
+    # the home page: every deal of the site, also one on a page that still reads normally
+    site_pages.save(con, "https://bar.test/", SPAM, "identity", "node/1")
+    assert held() == {"here": "hijacked", "there": "hijacked"}, held()
+    site_pages.save(con, "https://bar.test/", page(), "identity", "node/1")
+    assert not held(), held()
+    # a mark on another home address of the site, one that may never be read again, goes too; a cited page's mark stays
+    for u in ("http://www.bar.test/", "https://bar.test/hh", "https://other.test/"):
+        site_pages.note_hijack(con, u, "slot gacor togel casino", "2026-12-25T00:00:00+00:00")
+    assert held() == {"here": "hijacked", "there": "hijacked"}, held()
+    site_pages.save(con, "https://bar.test/", page(), "identity", "node/1")
+    assert held() == {"here": "hijacked"}, held()
+    assert con.execute("SELECT 1 FROM meta WHERE k='hijacked:https://other.test/'").fetchone(), "another site's mark stays"
+
+
+def test_home_pages_saved_before_the_rule_are_judged_once():
+    from dealfinder.atlas import layers
+    con = fresh_db()
+    add_deal(con, "d1")
+    site_pages.save(con, "https://bar.test/", SPAM, "identity", "node/1")
+    con.execute("DELETE FROM meta WHERE k LIKE 'hijack%'")
+    assert not doubt.doubts(con, ["d1"])
+    con.commit()
+    judge, locked = layers.hijacked, []
+    layers.hijacked = lambda t: locked.append(con.in_transaction) or judge(t)
+    try:
+        site_pages.enrol(con)
+    finally:
+        layers.hijacked = judge
+    assert locked and not any(locked), "the scan holds no write lock"
+    assert doubt.doubts(con, ["d1"]) == {"d1": "hijacked"}
+    con.execute("DELETE FROM meta WHERE k LIKE 'hijacked:%'")
+    site_pages.note_saved(con)
+    assert not doubt.doubts(con, ["d1"]), "the same rule is not run over them twice"
 
 
 def test_the_first_read_verdict_and_the_guard_modes_are_gone():

@@ -5,6 +5,7 @@ caps, numbers have ranges, enums are checked. Bad input raises BadInput, which t
 body and the MCP layer into a tool error; neither shows a stack trace.
 """
 import contextvars
+import json
 import math
 import os
 import re
@@ -14,6 +15,7 @@ from datetime import datetime
 from . import who
 from .atlas import plain as _plain
 
+_WORDS_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("near_words_only", default=False)   # no town lookup (_then_words)
 WITH_ALTERNATIVES: contextvars.ContextVar[bool] = contextvars.ContextVar("with_alternatives", default=False)   # the website draws them
 
 MAX_STR = 200
@@ -918,6 +920,11 @@ def _query_deals(query, default_wait: float = 0, _now=None, _max_radius_m: float
                        "a circle. Narrow the query (a smaller radius_m, a filter) instead of paging further.",
                        error="bad_query")
     out, rows, chains, shown, more, cut = page(start, None)
+    if not (S.FAR_OK.get() or q.get("venue") or q.get("brand") or (out.get("match") or {}).get("venue")):
+        # (the page can join several engine answers, each near first on its own)
+        of = lambda w: {"at_status": w.get("status"),  # noqa: E731
+                        "rank_tier": S._rank.TIER_OTHER_DAY if w.get("window") == "other" else None}
+        rows = [x["row"] for x in S._rank.near_first([{**d, **of(d.get("when") or {}), "row": d} for d in rows])]
     want = q.get("limit") or (S.FIND_LIMIT if out.get("mode") == "find" else S.DEFAULT_LIMIT)
     ran = out["understood"]["query"]
     res = {"query": ran, "say": _say_where(
@@ -1235,7 +1242,7 @@ def near_filter(f) -> tuple[dict, dict]:
     if f.get("on_now") in (True, "true", 1):
         out["open_only"] = True
         notes["on_now"] = ("on at `at` (default now) by our code: the offer's stated hours, else the venue's opening "
-                           "hours; a row with when.status unconfirmed is left out")
+                           "hours; a row with when.status unconfirmed is left out; when.holiday: it may not run that day")
     if f.get("chain") not in (None, "", "any"):
         out["chain"] = f["chain"]
     about = _who_for(*(f.get(k) for k in who.KEYS), error="bad_filter")
@@ -1323,6 +1330,7 @@ _OTHER_KEY = (("daypart", ("breakfast", "brunch", "lunch", "dinner", "happy_hour
               ("deal_kind", tuple(DEAL_KINDS)), ("venue_kind", ("bar", "pub", "brewery", "restaurant", "cafe",
                                                                  "fast_food", "nightclub")),
               ("diet", ("vegan", "vegetarian", "gluten free", "halal", "kosher")))
+_ALLERGY_KEYS = ("allergies", "allergy", "allergens", "allergen", "intolerances", "allergic_to")
 _ISO_Z = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:Z|[+-]00:?00)$", re.I)
 
 
@@ -1342,6 +1350,13 @@ def _mend_args(q, filter, at, exclude, notes: list) -> tuple:
     words = [q] if isinstance(q, str) and q.strip() else []
     if isinstance(filter, dict):
         filter = dict(filter)
+        for k, v in filter.items():                  # a list sent as its JSON text ('["lunch"]': 28 of Haiku's 208 calls)
+            if isinstance(v, str) and v.lstrip().startswith("["):
+                try:
+                    filter[k] = plain(json.loads(v))
+                    notes.append(f"filter.{k} sent as JSON text, read as the list")
+                except ValueError:
+                    pass
         for k in ("q", "query", "keywords", "keyword", "text", "words", "search"):
             v = filter.pop(k, None)
             if isinstance(v, list):
@@ -1355,6 +1370,30 @@ def _mend_args(q, filter, at, exclude, notes: list) -> tuple:
                 at = v
                 notes.append(f"filter.{k} read as at")
         cuis, diets = set(Q._ids("cuisine")), set(Q._ids("diet"))
+        # an allergy sent as ids: `allergies`, or "nut free" as a diet or a food -> avoid (never the closest diet)
+        out_ = []
+        for k in [k for k in filter if str(k).strip().lower() in _ALLERGY_KEYS]:
+            v = ["allergies"] if filter[k] is True else re.split(r",|\band\b", filter[k]) if isinstance(filter[k], str) else filter[k] or []
+            if not isinstance(v, list) or any(x is not None and not isinstance(x, str) for x in v):
+                continue                             # a shape we do not read is refused, never dropped
+            del filter[k]
+            got = [x.strip() for x in v if x and x.strip().lower() not in ("", "none", "no", "nothing", "n/a", "false")]
+            if got:
+                out_ += got
+                notes.append(f"filter.{k} read as avoid")
+        from .atlas import free_from as _FF
+        for k in ("diet", "food"):
+            v = [x.strip() for x in filter[k].split(",")] if isinstance(filter.get(k), str) else filter.get(k)
+            free = [x for x in v if isinstance(x, str) and re.search(r"(?i)[ _-]free$", x.strip())
+                    and re.sub(r"[_-]", " ", x.strip().lower()) not in diets
+                    and _FF.words("allergic to " + re.sub(r"[_-]", " ", x.strip())[:-5])[0]] if isinstance(v, list) else []
+            if free:
+                filter[k] = [x for x in v if x not in free]
+                out_ += [re.sub(r"(?i)[\s_-]*free$", "", x.strip()) for x in free]
+                notes += [f"{k} \"{x}\" read as avoid" for x in free]
+        if out_:
+            cur = filter.get("avoid")
+            filter["avoid"] = list(dict.fromkeys([*([x.strip() for x in cur.split(",")] if isinstance(cur, str) else (cur or [])), *out_]))
         for key, extra in (("food", ("any", "all", "food", "foods", "everything")), ("drinks", ())):
             vals = filter.get(key)
             if isinstance(vals, str):
@@ -1416,6 +1455,22 @@ def _mend_args(q, filter, at, exclude, notes: list) -> tuple:
     return q, filter, at, exclude
 
 
+def _foods_out(f, q, notes: list):
+    """`filter` without the foods in its `avoid`, which free_from leaves out as if the words had said them ("gluten", a diet,
+    joins the words `q`). A condition id, or a slip of one, stays for near_filter; `filter` itself is kept as sent, for `next`."""
+    from .atlas import free_from as _FF, query as Q
+    if not isinstance(f, dict) or not f.get("avoid"):
+        return f, q
+    vals = _ids_list(f["avoid"], "avoid")
+    foods = [x for x in vals if x not in Q.AVOID and (set(_FF.words(f"allergic to {x}")[0]) - {*Q.AVOID} or    # ("cod" is no slip of "code")
+                                                      not Q._near_ids(re.sub(r"[ -]", "_", x), list(Q.AVOID), cutoff=0.8))]
+    if not foods:
+        return f, q
+    q = " ".join([*([q] if q else []), *_FF.leave_out(foods)]) or None
+    notes.append(f"avoid {', '.join(foods)} read as food to leave out")
+    return {**f, "avoid": [x for x in vals if x not in foods]}, q
+
+
 def guidance(out: dict, first: bool = True) -> list:
     """(2026-12-15, Claude directory review criteria) how a deals_near result's fields are meant to be read, in the
     result rather than the tool description: tool descriptions say what a tool does and give no behavioural orders, and
@@ -1432,8 +1487,11 @@ def guidance(out: dict, first: bool = True) -> list:
            for d in rows if isinstance(d.get("when"), dict)):
         g.append("when.status \"unconfirmed\" or when.hedged: the page leaves something out, a holiday, or a detail our "
                  "check did not match.")
-    if out.get("also"):
+    is_meant = lambda d: isinstance(d, dict) and d.get("alt") == "if_you_meant"  # noqa: E731
+    if not all(map(is_meant, out.get("also") or [])):
         g.append("`also` rows are other places' offers, labelled alternatives, not offers of the chain or venue in q.")
+    if meant := [d["label"] for d in (out.get("deals") or []) + (out.get("also") or []) if is_meant(d)]:
+        g.append(f"Rows labelled \"{meant[0]}\" are that place's own deals: the word in q also names it. Use them when the user meant the place.")
     if out.get("menu_prices") or out.get("places"):
         g.append("menu_prices (what a thing costs) and places (no known deal) are not deals or savings.")
     if out.get("next"):
@@ -1568,8 +1626,6 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
     loc_label = loc_in.pop("_label", None)
     q = text(q, "q", 300)
     trace: dict = {"ignored": list(ignored or []), "location_source": source}
-    if read_as:
-        trace["read_as"] = read_as
     q, dropped = open_words(q)
     trace["ignored"] += dropped
     r_mi = number(radius_mi, "radius_mi", 0.1, NEAR_RADIUS_MAX_MI)
@@ -1577,21 +1633,65 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
     if isinstance(exclude, str):
         exclude = [x for x in exclude.split(",") if x.strip()]
     exclude = list(exclude or [])
-    typed, notes = near_filter(filter)
-    at = text(at, "at", 40)
+    q_sent = q
+    asked, q = _foods_out(filter, q, read_as)
+    typed, notes = near_filter(asked)
+    if read_as:
+        trace["read_as"] = read_as
+    at_sent = at = text(at, "at", 40)
     cap = int(NEAR_RADIUS_MAX_MI * MILE_M) + 1
     # (2026-12-10, brand asks) a chain named in the words ("McDonald's deals", "olive garden", "deals at Five Guys") is
     # the ask: that chain's offers at its nearest branches (the typed `brand` key), the other words read on top
     # ("Chili's happy hour"); never nearby deals of other places in its stead (docs/DECISIONS.md, 2026-12-10: "Brand
     # and venue names in deals_near")
     from .atlas import free_from as _FF
-    q_sent, brand = q, None
+    brand = chain = None
     q = _FF.take(q, loc_in.get("lat"), loc_in.get("lon"))
     if q and not typed.get("brand") and typed.get("chain") != "local":
         from .atlas import brand_ask as _B
         brand = _B.brand_in_words(q)
+        # its branches by key or by their own website (docs/DECISIONS.md 2026-12-24: the table)
+        from .atlas import places as _places, store as _store, verify as _V
+        at_ = brand and (loc_in if loc_in.get("lat") is not None else (_places.read(loc_in.get("place")) or {}).get("place"))
+        near_ = _B.branches(_store.connect(), brand["keys"], at_["lat"], at_["lon"], (r_mi or RADIUS_LADDER_MI[-1]) * MILE_M) if at_ else []
+        if brand and q == q.lower() and not S._own_words(brand["said"], S._name_tokens(brand["said"]), fuzzy=False):
+            near_, brand["wish"] = [b for b in near_ if b["keyed"]], True       # ("margaritas", "bbq": as before)
+        own, said = brand and _own_place(q, loc_in), S._name_tokens(brand["said"]) if brand else []
+        # (row 1: with no branch of the chain near, a place whose name is the start of the chain's: "Ninety Nine" of "Ninety Nine Restaurant & Pub")
+        starts = own and 1 < len(own[1]) and said[:len(own[1])] == own[1] and not _V.listed_chain(own[0]["brand_key"]) and not (
+            near_ and near_[0]["distance_m"] <= RADIUS_LADDER_MI[0] * MILE_M)
+        if own and (starts or set(own[1]) >= set(said)):
+            brand = None if _place_wins(own, brand) else _with_branch(brand, own)
+    town = in_town = None
+    if q and not typed and loc_in.get("place") and not _WORDS_ONLY.get():
+        # (2026-12-24, atlas/town.py) a place's whole name asked in a town: looked up in the whole town, whatever the words say
+        from .atlas import town as _town
+        town = in_town = _town.named(q, loc_in["place"], brand["keys"] if brand else ())
+        if town and brand and not any(_place_wins((v, town["toks"]), brand) for v in town["hits"]):
+            v, toks = town["hits"][0], set(town["toks"])
+            if v["served"] and v["brand_key"] not in brand["keys"] and toks >= set(S._name_tokens(brand["said"])):
+                brand = _with_branch(brand, ({**v, "distance_m": S.store.haversine_m(town["lat"], town["lon"], v["lat"], v["lon"])}, toks))
+            town = None
+        if town:
+            far = max(S.store.haversine_m(town["lat"], town["lon"], v["lat"], v["lon"]) for v in town["hits"]) + 500
+            town = {**town, "load_m": int((r_mi or RADIUS_LADDER_MI[0]) * MILE_M)}
+            if r_mi is None or far <= r_mi * MILE_M:
+                brand, cap = None, max(cap, int(far) + 1)
+            else:
+                town = in_town = None                      # (the caller's own radius does not reach it)
+    if not brand and not typed and not town:
+        from .atlas import brand_ask as _B
+        chain = _B.brand_in_words(q, named=True)         # "friendly bar": no chain, but Friendly's own offers after the answer
     if brand:
-        typed = {**typed, "brand": brand["keys"]}
+        # beside the chain's offers: the asked place, then the nearest branches only their website tells that have a deal
+        from .atlas import query as _Q
+        extra = [b["venue_id"] for b in near_ if not b["keyed"]]
+        extra = [v for v in extra if _store.connect().execute("SELECT 1 FROM deals WHERE venue_id=? AND status='active' LIMIT 1", (v,)).fetchone()]
+        extra = list(dict.fromkeys([*([brand["own"]["venue_id"]] if brand.get("own") else []), *extra]))[:_Q.MAX_IDS]
+        brand["who"] = [*brand["keys"], *extra]
+        brand["near"] = [b for b in [*near_, *([brand["own"]] if brand.get("own") else [])] if b["distance_m"] <= RADIUS_LADDER_MI[0] * MILE_M]
+        brand["filtered"] = bool(typed)
+        typed = {**typed, "brand": brand["keys"], **({"venue": extra} if extra else {})}
         q = brand["rest"]
         trace["brand"] = {"said": brand["said"], "brand": brand["name"], "keys": brand["keys"],
                           **({"other_words": brand["asks"]} if brand.get("asks") else {})}
@@ -1607,6 +1707,7 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
             if und.get("unread"):
                 tr["unread"] = und["unread"]
             return {"out": out, "trace": tr, "next": (out.get("next") or {}).get("exclude"),
+                    "meant": [d for d in out.get("also") or [] if d.get("alt") == "if_you_meant"],
                     "res": {"say": out.get("say"), "deals": out.get("deals") or [], "chains": out.get("chains") or [],
                             "menu_prices": out.get("menu_prices"), "places": out.get("places"),
                             "alternatives": _slim(out.get("alternatives")) if WITH_ALTERNATIVES.get() else None}}
@@ -1629,7 +1730,11 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
         for k, v in (("radius_m", radius_m), ("at", at), ("limit", want), ("exclude_ids", exclude or None)):
             if v not in (None, "", []):
                 tq[k] = v
-        out = query_deals(tq, default_wait, _now=_now, _max_radius_m=cap)
+        tok = S.ROWS_LAST.set(frozenset(brand["who"]) - {*brand["keys"], (brand.get("own") or {}).get("venue_id")} if brand else frozenset())
+        try:
+            out = query_deals(tq, default_wait, _now=_now, _max_radius_m=cap)
+        finally:
+            S.ROWS_LAST.reset(tok)
         rows, chains = out.get("deals") or [], out.get("chains") or []
         filled = 0
         if fill and tq.get("cuisine") and not out.get("next") and len(rows) + len(chains) < want:
@@ -1655,16 +1760,21 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
 
     # ---- the radius rule (owner, 2026-12-08; plan PR 16). A brand ask backs off until one offer of the brand fits (its
     # offers all sit on its nearest branch); a local venue named in the words and not found in the circle widens too
-    steps = [r_mi] if r_mi is not None else list(RADIUS_LADDER_MI)
+    steps = [r_mi] if r_mi is not None else [max(RADIUS_LADDER_MI[0], far / MILE_M)] if town else list(RADIUS_LADDER_MI)
     need = 1 if brand else min(want, RADIUS_MIN_OPTIONS)
-    tried, got, n_last, first, named_at = [], None, 0, None, 0
+    tried, got, n_last, first, named_at, meant = [], None, 0, None, 0, []
     for mi in steps:
         rm = int(round(mi * MILE_M))
         tok = S.NEEDED.set(0 if brand or mi == steps[-1] else need)
+        tok_t = S._town.ASKED.set(town)
+        tok_f = S.FAR_OK.set(bool(brand) or r_mi is not None)
         try:
             got = run(rm)
         finally:
+            S.FAR_OK.reset(tok_f)
+            S._town.ASKED.reset(tok_t)
             S.NEEDED.reset(tok)
+        meant = meant or got.get("meant") or []
         n_last = len(got["res"]["deals"]) + len(got["res"]["chains"])     # the rows of the answer: nothing else is counted
         tried.append({"mi": mi, "options": n_last if n_last < need or brand else f"{need}+"})
         unknown = (got["out"].get("match") or {}).get("unknown") if not typed else None
@@ -1676,12 +1786,26 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
             break                       # (a venue the words name is in the circle: a wider one adds none of its deals)
         if n_last >= need:
             break
+    if brand and brand["rest"] and not n_last and S.chain_in_reach(brand["who"], int(round(steps[-1] * MILE_M))):
+        # (2026-12-24) the chain has nothing that fits the other words ("Bareburger lunch combo"): what it does have, said as
+        # such, before other places. The words' day and hour stay
+        at0, q, at = at, None, at or (got["trace"].get("query") or {}).get("at")
+        for mi in steps:
+            own = run(int(round(mi * MILE_M)))
+            if own["res"]["deals"] or own["res"]["chains"]:
+                brand = {**brand, "missed_mi": tried[-1]["mi"]}
+                got, n_last, tried = own, len(own["res"]["deals"]) + len(own["res"]["chains"]), [*tried, {"mi": mi, "options": 0}]
+                break
+        else:
+            q, at = brand["rest"], at0
     if first and (got["out"].get("match") or {}).get("unknown"):
         # the name is not a venue anywhere within the widest circle: the first circle's answer, which says so
         got, n_last, k = first
         tried = tried[:k]
         trace["named_not_found_mi"] = steps[-1]
     used_mi = tried[-1]["mi"]
+    if brand and n_last and S.ALLERGY.search(brand.get("asks") or ""):
+        brand = {"missed_mi": used_mi, **brand}         # "Wendy's nut allergy": read by no filter, so nothing here is known to fit
     enough = n_last >= need or bool((got["out"].get("match") or {}).get("venue"))
     if typed.get("cuisine") and n_last < want and not got["next"]:
         # the coverage fill (rows whose cuisine is not stated) only once the radius is settled: a filled row is not
@@ -1696,7 +1820,8 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
            "tried": tried}
     note = None
     if brand:
-        note = _brand_answer(brand, res, out, rad, r_mi, used_mi, n_last, q, at, default_wait, cap)
+        note = _brand_answer(brand, res, out, rad, r_mi, used_mi, n_last, brand["rest"] if brand.get("missed_mi") else q, at,
+                             default_wait, cap, exclude)
     elif r_mi is None and len(tried) > 1:
         mv = (out.get("match") or {}).get("venue")
         note = (f"{mv} is not within {RADIUS_LADDER_MI[0]:g} miles, so this looks out to {used_mi:g} miles."
@@ -1715,6 +1840,25 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
                     "searches.")
     if not brand and not typed:
         _venue_answer(res, out)
+        if chain and not exclude and not (out.get("match") or {}).get("venue"):
+            tq = {"near": loc_in, "brand": chain["keys"], "radius_m": int(round(used_mi * MILE_M)), "limit": S.MEANT_ROWS, **({"at": at} if at else {})}
+            theirs = query_deals(tq, default_wait, _now=_now, _max_radius_m=cap)
+            meant = meant + [{**d, "alt": "if_you_meant", "label": f"if you meant {chain['name']}"}
+                             for d in (theirs.get("deals") or []) + (theirs.get("chains") or [])][:S.MEANT_ROWS]
+        here = {d["id"] for d in res["deals"] + res["chains"]}
+        if meant := [d for d in meant if d["id"] not in here]:
+            res["also"] = (res.get("also") or []) + meant
+        res["say"] = S.say_meant(res.get("say"), res["deals"] + meant)
+    if in_town and (town or brand and brand.get("own")):
+        # (2026-12-24) the words may be no name ("daily grind"): what they find without the town's place follows, as other places
+        tok = _WORDS_ONLY.set(True)
+        try:
+            words = _deals_near_v2(loc_in, q_sent, filter, r_mi, at_sent, want, exclude, None, default_wait, _now, *[None] * 8, {})
+        finally:
+            _WORDS_ONLY.reset(tok)
+        mine = _then_words(res, words, in_town["hits"][0]["name"])
+        more = (words.get("next") or {}).get("exclude")
+        got["next"] = [*mine, *more] if more else got["next"] if len(mine) >= want else None
     if note:
         res["radius_note"] = note
         if not brand:
@@ -1746,8 +1890,19 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
         # the next page is of the same circle: the radius this page used is sent as the caller's
         res["next"] = {"near": near if isinstance(near, dict) and near.get("here") else loc_in,
                        **({"q": q_sent} if q_sent else {}), **({"filter": filter} if filter else {}),
-                       "radius_mi": used_mi, **({"at": at} if at else {}), "exclude": list(got["next"])[-S.MAX_EXCLUDE:]}
+                       **({} if town and r_mi is None else {"radius_mi": used_mi}), **({"at": at} if at else {}), "exclude": list(got["next"])[-S.MAX_EXCLUDE:]}
     return {k: v for k, v in res.items() if v not in (None, [], {})}
+
+
+def _then_words(res: dict, words: dict, name: str) -> list[str]:
+    """The rows the same ask finds as words, after the asked place's own (their ids are returned) and labelled as other places."""
+    mine = [d["id"] for d in res["deals"] + res["chains"]]
+    rows = [d for k in ("deals", "chains", "also") for d in words.get(k) or [] if d["id"] not in mine]
+    res["also"] = _others(rows, f"not {name}: a nearby alternative")
+    if rows and not mine:
+        res["say"] = f"{(res.get('say') or '').split(' Nearby instead: ')[0]} Nearby instead: " + "; ".join(
+            f"{d.get('title')} at {(d.get('venue') or {}).get('name') or d.get('brand') or 'a branch'}" for d in rows[:2]) + "."
+    return mine
 
 
 def _others(rows: list[dict], label: str) -> list[dict]:
@@ -1781,49 +1936,118 @@ def _venue_answer(res: dict, out: dict) -> None:
 BRAND_SAY_MAX = 420
 
 
+def _own_place(q: str, near: dict) -> tuple[dict, list[str]] | None:
+    """The venue at the point whose whole name the words hold (search.own_name), and those words."""
+    from .atlas import search as S, store as A
+    lat, lon = near.get("lat"), near.get("lon")
+    if lat is None or lon is None:
+        return None
+    d = S.OWN_NAME_M / 111_000
+    return S.own_name(q, [{**dict(r), "distance_m": A.haversine_m(lat, lon, r["lat"], r["lon"])} for r in A.connect().execute(
+        "SELECT venue_id, name, addr, brand_key, website, lat, lon FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+        (lat - d, lat + d, lon - 2 * d, lon + 2 * d))])
+
+
+def _with_branch(brand: dict, own: tuple[dict, list[str]]) -> dict:
+    """The chain ask with the branch its words name (rows 1 and 2): that place's own deals are shown beside the chain's."""
+    from .atlas import search as S
+    rest, asks = (" ".join(w for w in (brand[k] or "").split() if not set(S._name_tokens(w)) <= set(own[1])) for k in ("rest", "asks"))
+    return {**brand, "own": own[0], "rest": asks and rest or None, "asks": asks or None}
+
+
+def _place_wins(own: tuple[dict, list[str]], brand: dict) -> bool:
+    """Its name holds all the chain's words and more, and it is not the chain's (docs/DECISIONS.md 2026-12-24: the table, row 3)."""
+    from .atlas import search as S, verify
+    return set(own[1]) > set(S._name_tokens(brand["said"])) and not verify.is_chains(own[0], brand["keys"])
+
+
+def _holds_unserved(venues: list[dict], asks: str) -> bool:
+    """The store has an active deal of one of these places that says the asked words and that our checks hold back (tiers.load)."""
+    from .atlas import search as S, store as A, tiers
+    con, rows = A.connect(), {}
+    for v in venues:
+        for i, title, kind, dim, val in con.execute("SELECT d.deal_id, d.title, d.deal_type, t.dim, t.value FROM deals d LEFT JOIN tags t USING (deal_id) "
+                                                    "WHERE d.venue_id=? AND d.status='active'", (v["venue_id"],)):
+            rows.setdefault(i, {"title": title, "tags": {"deal_type": [kind]}})["tags"].setdefault(dim, []).append(val)
+    fit = [i for i, d in rows.items() if S.says_words(d, asks)]
+    return any(t["tier"] == "unserved" for t in tiers.load(con, fit).values())
+
+
 def _brand_answer(brand: dict, res: dict, out: dict, rad: dict, r_mi, used_mi: float, n: int, rest, at, default_wait,
-                  cap: int) -> str | None:
+                  cap: int, exclude=()) -> str | None:
     """(2026-12-10) The answer to a brand ask: its offers (the typed rows as they are), or, with none in the circle,
     a plain "no current <brand> offer within N miles", the brand's nearest mapped branch when one is, and up to three
     nearby alternatives in `also`, each labelled as not the brand. Returns the radius note, if any."""
-    from .atlas import brand_ask as B, free_from as _FF, store as A
+    from .atlas import brand_ask as B, free_from as _FF, search as S, store as A
     name = brand["name"]
     ruled = [*_FF.ASK.get()["free"], *_FF.ASK.get()["unread"]]
-    what = f"{name} offer" + (f" for '{brand['asks']}'" if brand.get("asks") else "") + \
-        (f" that does not name {' or '.join(ruled)}" if ruled else "")
+    # (never "none" of a branch at hand whose deal for these words is held back: docs/DECISIONS.md 2026-12-24)
+    held = (" and" if ruled else "") + " that we could verify" if (not n or used_mi > RADIUS_LADDER_MI[0] or brand.get("missed_mi")) and _holds_unserved(
+        brand["near"], brand.get("asks") or "") else ""
+    words = _FF.split_diets(brand.get("asks") or "")[1]           # (free_from.told says of a diet what the offers do not)
+    what = f"{name} offer" + (f" for '{words}'" if words else "") + (" that fits your filters" if brand["filtered"] else "") + \
+        (f" that does not name {' or '.join(ruled)}" if ruled else "") + held
     loc = out.get("location") or {}
     first_mi = RADIUS_LADDER_MI[0]
     res["match"] = {"brand": name, "said": brand["said"], "offers": n}
+    lat, lon = loc.get("lat"), loc.get("lon")
+
+    def alternatives() -> list[dict]:
+        """Up to three offers of other places for the words beside the name; what they do not say of an allergy is said (free_from.told)."""
+        if lat is None:
+            return []
+        try:
+            alt = deals_near(lat=lat, lon=lon, q=rest, when=at, radius_m=int(round((r_mi or first_mi) * MILE_M)),
+                             limit=3, default_wait=default_wait, _max_radius_m=cap)
+        except BadInput:
+            return []
+        keys = set(brand["who"])
+        return [d for d in (alt.get("deals") or []) + (alt.get("chains") or []) if d.get("brand") != name
+                and not keys & {d.get("brand_key"), (d.get("venue") or {}).get("brand_key"), ((d.get("venue") or {}).get("ref") or {}).get("id")}][:3]
+    if n and brand.get("missed_mi"):
+        near = S.asked_in(brand["who"], brand["asks"])      # a row that carries an asked word is never said not to fit
+        diet, words = _FF.split_diets(brand["asks"])        # (free_from.told says of the diet what the rows do not)
+        close = near if not diet else S.asked_in(brand["who"], words) if words else set()
+        order = lambda d: (d["id"] not in near, d["id"] not in close)  # noqa: E731
+        res["deals"].sort(key=order)
+        res["chains"].sort(key=order)
+        rows = sorted(res["deals"] + res["chains"], key=order)
+        for d in rows:
+            if d["id"] not in near:
+                d["label"] = "; ".join(x for x in (f"does not fit '{brand['asks']}' exactly", d.get("label")) if x)
+        has = "; ".join(f"{d.get('title')}, {(d.get('venue') or {}).get('distance_m', 0) / MILE_M:.1f} miles away"
+                        + (f" ({t})" if (t := (d.get("when") or {}).get("text")) else "") for d in rows[:2])
+        fits = rows[0]["id"] in near | close
+        say = f"{name} does have: {has}." if not words else ("Closest" if fits else ("No other" if exclude else "No") + (f" {diet}" if diet else "")) + f" {name} offer" + (
+            f"{'s' if len(rows) > 1 else ''} to '{words}': {has}." if fits else
+            f"{held} fits '{words}' exactly within {brand['missed_mi']:g} miles. {name} does have: {has}.")
+        if alts := alternatives():
+            res["also"] = _others(alts, f"not {name}: a nearby alternative")
+        res["say"] = say if len(say) <= BRAND_SAY_MAX else say[:BRAND_SAY_MAX - 1].rsplit(" ", 1)[0] + "."
+        return None
     if n:
         if r_mi is None and used_mi > first_mi:
             note = f"No {what} within {first_mi:g} miles, so this looks out to {used_mi:g} miles."
             res["say"] = f"{note} {res.get('say') or ''}".strip()
             return note
         return None
-    lat, lon = loc.get("lat"), loc.get("lon")
-    branch = B.nearest_branch(A.connect(), brand["keys"], lat, lon, used_mi * MILE_M) if lat is not None else None
-    say = f"No current {what} is known within {used_mi:g} miles"
+    own = brand.get("own")                      # (asked by the chain's name alone, no place is meant: the nearest branch, as ever)
+    own = own and set(S._name_tokens(own["name"])) != set(S._name_tokens(brand["said"])) and S.says_chain(own, brand["keys"]) and {
+        "name": own["name"], "addr": own["addr"], "distance_m": int(own["distance_m"])}
+    branch = own or (B.nearest_branch(A.connect(), brand["keys"], lat, lon, used_mi * MILE_M, keyed=bool(brand.get("wish"))) if lat is not None else None)
+    say = f"No {'other ' if exclude else ''}current {what} is known within {used_mi:g} miles"
     if branch:
         res["match"]["nearest_branch"] = branch
         say += (f"; the nearest {name} is {branch['distance_m'] / MILE_M:.1f} miles away"
                 + (f" ({branch['addr']})" if branch.get("addr") else ""))
-    else:
+    elif branch is None:
         say += f", and no {name} location is mapped that close"
     say += "."
     wider = next((x for x in RADIUS_LADDER_MI if x > used_mi), None) if r_mi is not None else None
     if wider:
         rad["next_step_mi"] = wider
         say += f" Ask again with radius_mi {wider:g} to look farther."
-    alts: list = []
-    if lat is not None:
-        try:
-            alt = deals_near(lat=lat, lon=lon, q=rest, when=at, radius_m=int(round((r_mi or first_mi) * MILE_M)),
-                             limit=3, default_wait=default_wait, _max_radius_m=cap)
-            keys = set(brand["keys"])
-            alts = [d for d in (alt.get("deals") or []) + (alt.get("chains") or []) if d.get("brand") != name
-                    and not keys & {d.get("brand_key"), (d.get("venue") or {}).get("brand_key")}][:3]
-        except BadInput:
-            alts = []
+    alts = alternatives()
     res["deals"], res["chains"] = [], []
     if alts:
         res["also"] = _others(alts, f"not {name}: a nearby alternative")

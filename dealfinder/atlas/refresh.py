@@ -68,7 +68,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import dead_pages, doubt, lineage, modelpool, page_set, page_store, plain, render, rolling, siblings, site_pages, store, verify, watch, writer
+from . import dead_pages, doubt, layers, lineage, modelpool, page_set, page_store, plain, render, rolling, siblings, site_pages, store, verify, watch, writer
 
 DAILY_H = 20.0              # a page that supports a stored deal is due again this soon: the next morning's run sees it
 RUN_H = 6.0                # about as long as a morning's run: a page due within it is read in it (12-24: 5.5 h)
@@ -1758,6 +1758,8 @@ def _page(con, t, g, prev, deals, res, queue, rep, pc, tiers) -> None:
         # (2026-11-27, "Pacing limits removed") ATLAS_PAGE_RAW=all: every deal page's body, for `jobs catch-up
         # --all-pages` (whole-store page-set reads from stored text); by default only queued pages are kept (_run)
         page_set.save_raw(con, u, t.get("owner"), raw, page_hash_of(state, prev), state.get("checked_at"))
+    if outcome == "thin" and raw and layers.hijacked(verify.page_text(raw)):
+        site_pages.note_hijack(con, u, verify.page_text(raw), state["checked_at"])      # (a short one; a shell clears nothing)
     if site_pages.is_identity_page(u):
         # (2026-11-23 "Site identity pages") a home or contact page read anyway: its text is the site's own statement
         # of where it is, kept for venue identity (no second read, no LLM)
@@ -1821,6 +1823,9 @@ def _page(con, t, g, prev, deals, res, queue, rep, pc, tiers) -> None:
                 res["deals"]["unread"] += 1
         return
     text = verify.page_text(raw)
+    if site_pages.note_hijack(con, u, text, state["checked_at"]):
+        res["deals"]["unread"] += len(deals)        # (2026-12-25) spam says nothing about the offers: held (doubt.py)
+        return
     if UNRELATED:
         vn = con.execute("SELECT name FROM venues WHERE venue_id=?", (t.get("owner"),)).fetchone() if t.get("owner") else None
         odd = siblings.unrelated_page(text, vn[0] if vn else None)
@@ -3341,7 +3346,8 @@ def _hold_line(h: dict) -> str:
                 f"notice {x.get('notice', 0)}" + (f", terms the page does not state (row_terms) {x.get('terms_doubt', 0)}"
                                                   if _row_terms_on() else "") +
                 (f", not a deal by class (not_deal) {x.get('not_a_deal', 0)}" if x.get("not_a_deal") else "") +
-                (f", closed day {x['closed_day']}" if x.get("closed_day") else ""))
+                (f", closed day {x['closed_day']}" if x.get("closed_day") else "") +
+                (f", hijacked site {x['hijacked']}" if x.get("hijacked") else ""))
     # (merge of #78) both figures: every doubted active row, and those the hold actually keeps out of answers (the rest
     # would be unserved anyway: an owner decision, an unserved tier, an expiring row past its bound)
     return (f"  held from serving on doubt: {h.get('total', 0)} doubted active rows ({by(h)}); of these "

@@ -265,7 +265,7 @@ def test_a_merge_never_erases_stored_days():
     con = fresh()
     did = write(con, row(items=[{"name": "house white wine", "price": None}], price=None), HIGH_SIDE,
                 HS_QUOTE.replace("$2.99", "$3.99"))
-    con.execute("UPDATE deals SET items='[]'")              # no price stored: the second row's title replaces the first's
+    con.execute("UPDATE deals SET items='[]', title='Happy hour Mon-Thu 2-5pm'")   # no offer stored: the second row's title replaces the first's
     W.fold_into(con, did, {"title": "House white $3.99", "items": [{"name": "house white wine", "price": 3.99}],
                            "price": 3.99, "days": None, "_dayparts": [], "_categories": [], "_gates": []}, [], "confirmed")
     assert json.loads(con.execute("SELECT days FROM deals WHERE deal_id=?", (did,)).fetchone()[0]) == [0, 1, 2, 3]
@@ -278,7 +278,7 @@ def test_a_merge_never_mixes_two_schedules():
         con = fresh()
         did = write(con, row(items=[{"name": "house white wine", "price": None}], price=None), HIGH_SIDE,
                     HS_QUOTE.replace("$2.99", "$3.99"))
-        con.execute("UPDATE deals SET items='[]'")
+        con.execute("UPDATE deals SET items='[]', title='Happy hour Mon-Thu 2-5pm'")
         W.fold_into(con, did, {"title": "Pints $5", "items": [{"name": "pint", "price": 5}], "price": 5, "days": None,
                                "_dayparts": [], "_categories": [], "_gates": [], **d}, [], "confirmed")
         r = con.execute("SELECT days, start_time, end_time, valid_to FROM deals WHERE deal_id=?", (did,)).fetchone()
@@ -286,6 +286,67 @@ def test_a_merge_never_mixes_two_schedules():
     assert fold(_markers=[]) == (None, None, None, None, False), "every day"
     assert fold(start_time="21:00", _markers=["days_unstated"]) == (None, "21:00", None, None, True)
     assert fold(valid_from="2026-12-28", valid_to="2026-12-28", _markers=["days_unstated"])[3] == "2026-12-28"
+
+
+# ---- (2026-12-25) one row, offers of two pages: 6 of 60 served merged rows had lost one
+HH, EVENTS = "https://hs.test/hh", "https://hs.test/events"
+EV_PAGE = "events monday-thursday: 2-5 pm margaritas $7 " + "live music on the river. " * 30
+
+
+def _item(name, price):
+    return {"name": name, "price": price, "regular_price": None}
+
+
+def _folded(con, first, second, **d):
+    did = write(con, row(**first), HIGH_SIDE, HS_QUOTE.replace("$2.99", "$3.99"))
+    W.fold_into(con, did, {"days": None, "_dayparts": [], "_categories": [], "_gates": [], **second, **d},
+                [dict(EV[0], url=EVENTS, quote="margaritas $7")], "confirmed", "screen:https://hs.test/")
+    return did
+
+
+def _row(con, did):
+    r = dict(con.execute("SELECT * FROM deals WHERE deal_id=?", (did,)).fetchone())
+    return r, [(i["name"], i["price"]) for i in json.loads(r["items"] or "[]")]
+
+
+def _page_of(con, did, item):
+    return [r[0] for r in con.execute("SELECT url FROM deal_field WHERE deal_id=? AND field='item' AND value=?", (did, item))]
+
+
+def test_a_merge_adds_to_an_offer_without_a_price_and_never_replaces_it():
+    con = fresh()
+    did = _folded(con, dict(title="Half-price oysters, Mon-Thu 2-5pm", items=[_item("oysters", None)], price=None),
+                  dict(title="$7 margaritas at happy hour", items=[_item("margaritas", 7)], price=7))
+    r, items = _row(con, did)
+    assert r["title"] == "Half-price oysters, Mon-Thu 2-5pm; $7 margaritas at happy hour", r["title"]
+    assert items == [("oysters", None), ("margaritas", 7)] and json.loads(r["days"]) == [0, 1, 2, 3], items
+
+
+def test_a_merge_keeps_the_first_title_when_both_do_not_fit_and_every_item_it_had():
+    con = fresh()
+    first = "Half-price oysters, Mon-Thu 2-5pm, " + "at the bar and on the river patio " * 2
+    full = [_item(f"half-price oyster kind {n}", None) for n in range(W.ITEMS_MAX)]
+    did = _folded(con, dict(title=first, items=full, price=None),
+                  dict(title="$7 margaritas at happy hour, served by the river", items=[_item("margaritas", 7)], price=7))
+    r, items = _row(con, did)
+    assert r["title"] == first and items == [(i["name"], None) for i in full], (r["title"], items)
+
+
+def test_a_merge_gives_the_same_offer_its_price_without_saying_it_twice():
+    con = fresh()
+    did = _folded(con, dict(title="Kids eat free on Mondays", items=[_item("kids meal", None)], price=None),
+                  dict(title="Kids eat free Mondays from 4pm", items=[_item("kids meal", 0.0)], price=0.0))
+    r, items = _row(con, did)
+    assert r["title"] == "Kids eat free Mondays from 4pm" and items == [("kids meal", 0.0)], (r["title"], items)
+
+
+def test_a_merge_records_the_page_of_each_item_it_adds():
+    con = fresh()
+    did = _folded(con, {}, dict(title="$7 margaritas", items=[_item("margaritas", 7)], price=7), _tier_texts={EVENTS: EV_PAGE})
+    f = con.execute("SELECT url, exact FROM deal_field WHERE deal_id=? AND value='margaritas'", (did,)).fetchone()
+    assert tuple(f) == (EVENTS, "margaritas") and _page_of(con, did, "house white wine") == [HH], f and tuple(f)
+    assert W.relocate(con, did, HIGH_SIDE, HH, "2026-11-25T00:00:00+00:00")
+    assert _page_of(con, did, "margaritas") == [EVENTS], "the row's own page read again"
 
 
 def test_ingest_skips_a_held_rewrite():

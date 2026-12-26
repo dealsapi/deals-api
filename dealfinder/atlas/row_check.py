@@ -123,8 +123,8 @@ def stage(con, did: str, why: str = "new row: held until its check passes") -> b
     from . import not_deal
     if not did or not (staging() or on()):
         return False
-    from . import holds
-    if holds.get(con, not_deal.HOLD_KEY, did) is not None:
+    m = _mark_of(con, did)
+    if m is not None and not (why == MOVED and _cleared(con, did, m)):
         return False                     # the write point classed it: held already, nothing to check
     if not_deal._owner_decided(con, [did]):
         return False
@@ -346,7 +346,7 @@ def _check(con, did: str, listing: dict, asker, model: str | None) -> dict:
     if not priced(listing):
         # QUESTIONS_v2 case 2: a row must carry the price or discount that makes the offer ("burger monday: smash
         # burger special", "happy hour nigiri, Fri and Sat" with no price): no model call
-        return {"verdict": "fail", "reason": "the row states no price, discount or freebie", "class": None,
+        return {"verdict": "fail", "reason": UNPRICED, "class": None,
                 "facts": ["no_price_or_discount"], "by": "row-check:code"}
     unit = unit_for(con, did)
     if unit is None:
@@ -407,8 +407,9 @@ _CLOCK = re.compile(r"\d\s*(?:am|pm|a\.m|p\.m)\b", re.I)
 
 
 _SAVING = re.compile(r"[$£€]\s?\d|\d\s?%|\b\d+(?:\.\d\d)?\s?(?:¢|cents?)\b|\boff\b|\bfree\b|\bhalf\b|\b1/2[- ]price|\bbogo\b|"
-                     r"\bbuy (?:one|1|two|2)\b|\b(?:2|two|3|three) for\b|\bcomplimentary\b|\bon the house\b|"
-                     r"\bon us\b|\bdiscount", re.I)
+                     r"\bbuy[- ](?:one|1|two|2)\b|\b(?:2|two|3|three) for\b|\bcomplimentary\b|\bon the house\b|"
+                     r"\bon us\b|\bdiscount|\bfor the price of\b|\b4 for 3\b|"
+                     r"\b(?:2|two)(?:[- ]?(?:for|x)[- ]?|-4-)(?:1|one)s?\b", re.I)
 
 
 def priced(listing: dict) -> bool:
@@ -451,19 +452,21 @@ RETRY_PAUSE_S = 300  # before the one more try after a run of model failures
 
 
 def settle(con, ids: list[str] | None = None, asker=None, model: str | None = None, workers: int | None = None,
-           dry_run: bool = False) -> dict:
+           dry_run: bool = False, shown: dict | None = None) -> dict:
     """Check staged rows (ids, else every pending row) and settle each (module doc). Stops starting new checks at the
     first usage-limit or login error, or after repeated model failures (modelpool.Guard): `stopped` says why, `not_run`
     counts the rows no check was started for, which stay pending as they were. After repeated failures alone it waits
     RETRY_PAUSE_S and tries the rows without an answer once more. A row the store cannot be read for gets no verdict.
-    dry_run: check and report, write nothing. Commits unless dry_run."""
-    from . import holds, modelpool, not_deal, store
+    dry_run: check and report, write nothing. shown: the ids are served rows (check_served), {id: its _sig when the batch
+    began}: one is held only when it fails, and left as it was when there is no verdict, or it changed or the owner
+    decided on it since then. Commits unless dry_run."""
+    from . import holds, modelpool, not_deal, store, unit_check
     ids = list(dict.fromkeys(ids if ids is not None else pending(con)))
     res = {"checked": 0, "pass": 0, "fail": 0, "kept": 0, "none": 0, "not_run": 0, "rows": [], "stopped": None}
     todo = []
     for did in ids:
         m = _mark_of(con, did)
-        if not dry_run and not (m and m.get("by") == SOURCE and m.get("class") == PENDING):
+        if not dry_run and not shown and not (m and m.get("by") == SOURCE and m.get("class") == PENDING):
             continue                     # not (or no longer) staged by this module: not ours to settle
         todo.append(did)
     def unanswered(c):       # the model was asked and gave no verdict
@@ -504,7 +507,8 @@ def settle(con, ids: list[str] | None = None, asker=None, model: str | None = No
     for did, c in zip(todo, got):
         if not dry_run and (c is None or unanswered(c)) and (_mark_of(con, did) or {}).get("why") == MOVED:
             holds.drop(con, not_deal.HOLD_KEY, did)      # it passed before: shown until the model can be asked (moved())
-            con.execute("UPDATE meta SET v=json_set(v, '$.moved', 1) WHERE k=?", (f"row_check:{did}",))
+            con.execute("INSERT INTO meta VALUES (?, '{\"moved\": 1}') ON CONFLICT(k) DO UPDATE SET v=json_set(v, '$.moved', 1)",
+                        (f"row_check:{did}",))
         if c is None:
             res["not_run"] += 1
             if not dry_run and (_mark_of(con, did) or {}).get("why") == BESIDE:      # shown until asked, and asked next time
@@ -521,7 +525,12 @@ def settle(con, ids: list[str] | None = None, asker=None, model: str | None = No
                             "reason": str(c.get("reason") or "")[:240]})
         if dry_run:
             continue
-        if not (m and m.get("by") == SOURCE and m.get("class") == PENDING):
+        if shown:
+            if v == "none" or m is not None or \
+                    {c.get("sig"), _sig(unit_check.stored_listing(con, did) or {})} != {shown[did]} or \
+                    not_deal._owner_decided(con, [did]):
+                continue
+        elif not (m and m.get("by") == SOURCE and m.get("class") == PENDING):
             continue                     # changed while checking (an owner decision, a rule): left as it is
         if v == "kept":
             holds.drop(con, not_deal.HOLD_KEY, did)
@@ -610,12 +619,13 @@ def settle_unplaced(con) -> dict:
 
 
 FACTS_FAIL = "not in the unit's text"
+UNPRICED = "the row states no price, discount or freebie"
 
 
-def facts_failed(con, since: str | None = None) -> list[str]:
+def facts_failed(con, since: str | None = None, reason: str = "") -> list[str]:
     """Rows this module failed on its code facts alone (meta row_check verdict fail, reason "not in the unit's text:
-    ..."), checked at or after `since`, still held by this module's failed mark and active, whose facts pass under the
-    current code (unit_check.facts on the row as stored and its unit now: no model call). The rows a fix to the facts
+    ..." or UNPRICED, or only those whose reason holds the words `reason`), checked at or after `since`, still held by this
+    module's failed mark and active, whose facts pass under the current code (unit_check.facts on the row as stored and its unit now: no model call). The rows a fix to the facts
     check would have let reach the model (2026-12-20: zero-padded hours such as "04:00 pm - 09:00 pm" failed every
     row of their page). Reads only."""
     from . import unit_check
@@ -625,9 +635,9 @@ def facts_failed(con, since: str | None = None) -> list[str]:
             d = json.loads(v) or {}
         except (TypeError, ValueError):
             continue
-        if d.get("verdict") != "fail" or not str(d.get("reason") or "").startswith(FACTS_FAIL):
+        if d.get("verdict") != "fail" or not str(d.get("reason") or "").startswith((FACTS_FAIL, UNPRICED)):
             continue
-        if since and str(d.get("at") or "") < since:
+        if since and str(d.get("at") or "") < since or reason not in d["reason"]:
             continue
         did = k.split(":", 1)[1]
         m = _mark_of(con, did)
@@ -636,7 +646,7 @@ def facts_failed(con, since: str | None = None) -> list[str]:
         if not con.execute("SELECT 1 FROM deals WHERE deal_id=? AND status='active'", (did,)).fetchone():
             continue
         listing, unit = unit_check.stored_listing(con, did), unit_for(con, did)
-        if listing is None or unit is None or unit_check.facts(unit, listing):
+        if listing is None or not priced(listing) or unit is None or unit_check.facts(unit, listing):
             continue                     # still fails the facts (or no text): the verdict stands
         out.append(did)
     return out
@@ -681,9 +691,21 @@ def _passed(con, did: str) -> dict | None:
     return d if d.get("verdict") == "pass" else None
 
 
+def _cleared(con, did: str, m: dict | None) -> bool:
+    """The two readers serve the row now: with a mark (m), only by a verdict of after it. Reads only."""
+    from . import adjudicate
+    if m is not None:
+        return did in adjudicate.lifts_not_deal(con, {did: str(m.get("at") or "")})
+    return (adjudicate._verdicts(con, [did]).get(did) or {}).get("verdict") == "serve"
+
+
 def again(con, did: str) -> bool:
-    """A row that passed, within PAID_MAX: a write that moves its terms puts it back in the check. Reads only."""
+    """A row that passed, or that the two readers (adjudicate) serve, within PAID_MAX: a write that moves its terms puts it
+    back in the check. Reads only."""
     d = _passed(con, did)
+    if d is None and _cleared(con, did, _mark_of(con, did)):
+        r = con.execute("SELECT v FROM meta WHERE k=? AND json_valid(v)", (f"row_check:{did}",)).fetchone()
+        d = json.loads(r[0]) if r else {}
     return d is not None and _left(d)
 
 
@@ -809,10 +831,83 @@ def recheck_conditions(con, ids: list[str], log: str, asker=None, workers: int |
     return res
 
 
+PAID_BUSY_S = 120       # how long check_served waits for a crawl's write: 50 paid answers hang on it
+
+
+def never_checked(con, ids: list[str]) -> list[str]:
+    """Of these rows, in their order, the served ones without a verdict of this check, a mark or an owner's decision. Reads only."""
+    from . import not_deal, still_on_page
+    had = {r[0] for r in con.execute("SELECT substr(k, 11) FROM meta WHERE k LIKE 'row_check:%' AND json_valid(v) AND "
+                                     "json_extract(v, '$.verdict') IN ('pass', 'fail')")}
+    left = [d for d in dict.fromkeys(ids) if d not in had]
+    ok = set(still_on_page.served_ids(con, left)) - set(not_deal._owner_decided(con, left))
+    return [d for d in left if d in ok and _mark_of(con, d) is None]
+
+
+def check_served(con, ids: list[str], log: str, asker=None, workers: int | None = None) -> dict:
+    """Check these served rows for the first time, BATCH at a time, in the order given; each stays shown until it fails.
+    Run again, it goes on where it stopped (never_checked). It stops for the morning job (its quiet hours, or it waits for
+    the lock or holds it). log holds each row that got a verdict, before and after, for undo_served."""
+    from . import national, store
+    res = {"checked": 0, "pass": 0, "fail": 0, "none": 0, "not_run": 0, "rows": [], "stopped": None}
+    con.execute(f"PRAGMA busy_timeout={PAID_BUSY_S * 1000}")
+    try:
+        for i in range(0, len(ids), BATCH):
+            if national.morning_wants() or national.morning_runs() or national.in_quiet():
+                return {**res, "not_run": res["not_run"] + len(ids) - i, "stopped": "the morning job's hours"}
+            before = {d: _state(con, d) for d in never_checked(con, ids[i:i + BATCH])}
+            got = settle(con, list(before), asker=asker, workers=workers,
+                         shown={d: b["sig"] for d, b in before.items()})
+            with open(log, "a") as f:
+                f.writelines(json.dumps({"deal_id": d, "before": b, "after": a}) + "\n" for d, b in before.items()
+                             for a in [_state(con, d)] if a["verdict"] != b["verdict"]
+                             and json.loads(a["verdict"] or "{}").get("verdict") in ("pass", "fail"))
+            res = {k: got[k] if k == "stopped" else v + got[k] for k, v in res.items()}
+            if got["stopped"]:
+                return {**res, "not_run": res["not_run"] + len(ids[i + BATCH:])}
+        return res
+    finally:
+        con.execute(f"PRAGMA busy_timeout={int(store.BUSY_S * 1000)}")
+
+
+def _state(con, did: str) -> dict:
+    """What check_served may change of a row, and the row as a verdict judges it."""
+    from . import unit_check
+    return {**_kept(con, did), "sig": _sig(unit_check.stored_listing(con, did) or {})}
+
+
+def undo_served(con, log: str) -> dict:
+    """Put the rows of a --served log back; one that is not exactly as that run left it is left alone. Commits."""
+    res = {"undone": 0, "changed_since": 0}
+    for e in (json.loads(x) for x in open(log) if x.strip()):
+        did, r = e["deal_id"], con.execute("SELECT status FROM deals WHERE deal_id=?", (e["deal_id"],)).fetchone()
+        same = r and r[0] == "active" and _state(con, did) == e["after"]
+        if same:
+            _put_back(con, did, e["before"])
+        res["undone" if same else "changed_since"] += 1
+    con.commit()
+    return res
+
+
+def _put_back(con, did: str, b: dict) -> None:
+    """The row's summary, hold and verdict as a re-check found them (_kept). Caller commits."""
+    from . import conditions, holds, not_deal, windows, writer
+    was = _terms(con, did)
+    windows.set_row(con, did, {"summary": b["summary"]})
+    conditions.write_conditions(con, did)
+    if b["hold"] is None:            # held by its tier alone before the re-check, or served
+        holds.drop(con, not_deal.HOLD_KEY, did)
+    else:
+        holds.put(con, not_deal.HOLD_KEY, did, b["hold"])
+    con.execute("DELETE FROM meta WHERE k=?", (f"row_check:{did}",))
+    if b["verdict"] is not None:
+        con.execute("INSERT INTO meta VALUES (?,?)", (f"row_check:{did}", b["verdict"]))
+    writer.log_change(con, did, "repaired", SOURCE + " --undo", was, _terms(con, did), reason="undo: as before the re-check")
+
+
 def undo_recheck(con, log: str) -> dict:
     """Put the rows of a --recheck-conditions log back, held as they were; one changed since by anything else is left
     alone. Commits."""
-    from . import conditions, holds, not_deal, windows, writer
     before, after, res = {}, {}, {"undone": 0, "changed_since": 0}
     for e in (json.loads(x) for x in open(log) if x.strip()):
         if "before" in e:
@@ -825,17 +920,7 @@ def undo_recheck(con, log: str) -> dict:
         if not r or r[1] != "active" or did in after and r[0] != after[did] or (m and m.get("by") != SOURCE):
             res["changed_since"] += 1
             continue
-        was = _terms(con, did)
-        windows.set_row(con, did, {"summary": b["summary"]})
-        conditions.write_conditions(con, did)
-        if b["hold"] is None:            # held by its tier alone before the re-check
-            holds.drop(con, not_deal.HOLD_KEY, did)
-        else:
-            holds.put(con, not_deal.HOLD_KEY, did, b["hold"])
-        con.execute("DELETE FROM meta WHERE k=?", (f"row_check:{did}",))
-        if b["verdict"] is not None:
-            con.execute("INSERT INTO meta VALUES (?,?)", (f"row_check:{did}", b["verdict"]))
-        writer.log_change(con, did, "repaired", SOURCE + " --undo", was, _terms(con, did), reason="undo: as before the re-check")
+        _put_back(con, did, b)
         res["undone"] += 1
     con.commit()
     return res
@@ -866,7 +951,12 @@ def add_parser(sub) -> None:
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--recheck-facts", action="store_true",
                    help="(2026-12-20) rows this check failed on its code facts alone ('not in the unit's text') that "
-                        "pass the facts as the code stands now: check them again (with --since: failed at or after it)")
+                        "pass the facts as the code stands now: check them again (with --since: failed at or after it; --reason; "
+                        "--max; --dry-run: only count them, no model call)")
+    p.add_argument("--served", action="store_true", help="(2026-12-25) check these --ids, served rows never checked, in "
+                                                         "their order; each stays shown until it fails (needs --log; --max)")
+    p.add_argument("--reason", default="", help="with --recheck-facts: only rows held for a reason with these words "
+                                                f"('{UNPRICED}')")
     p.add_argument("--recheck-conditions", action="store_true",
                    help="(2026-12-22) rows held only for a limit of the page they leave out ('dine-in only'), which holds "
                         "no row any more: check them again (with --since: failed at or after it; with --dry-run: only "
@@ -887,7 +977,26 @@ def add_parser(sub) -> None:
 
 def cli(a) -> int:
     from . import netguard, onboard, store
+    if getattr(a, "reason", "") and not getattr(a, "recheck_facts", False):
+        raise SystemExit("refused: --reason needs --recheck-facts (without it every pending row would be checked)")
     con = store.connect()
+    if getattr(a, "served", False):
+        if bool(a.ids) == bool(a.undo) or (a.undo and not a.log):
+            raise SystemExit("refused: --served needs --ids, or --undo with --log and no --ids")
+        if a.undo:
+            with onboard.morning_lock(con):
+                print(json.dumps(undo_served(con, a.log)))
+            return 0
+        ids = never_checked(con, a.ids)[:a.max]
+        print(json.dumps({"never_checked": len(ids), "asked_for": len(a.ids)}))
+        if a.dry_run:
+            return 0
+        if not a.log:
+            raise SystemExit("refused: --served needs --log (or --dry-run)")
+        with netguard.store_only("row-check", allow_llm=True):
+            res = check_served(con, ids, a.log, workers=a.workers)
+        print(json.dumps({k: v for k, v in res.items() if k != "rows"}))
+        return 2 if res["stopped"] else 0
     ids, log = a.ids, None
     if getattr(a, "undo", False):
         if not a.log:
@@ -917,11 +1026,12 @@ def cli(a) -> int:
         print(json.dumps({"beside_another_places": requeue(con, beside, why=BESIDE)}))
         con.commit()
     if getattr(a, "recheck_facts", False):
-        ids = facts_failed(con, a.since)
+        ids = [d for d in facts_failed(con, a.since, a.reason) if not a.ids or d in a.ids][:a.max]
         print(json.dumps({"recheck_facts": len(ids)}))
-        if not a.dry_run:
-            requeue(con, ids)
-            con.commit()
+        if a.dry_run:
+            return 0
+        requeue(con, ids)
+        con.commit()
     elif a.since and not log:
         ids = [r[0] for r in con.execute("SELECT deal_id FROM deals WHERE scope='venue' AND status='active' AND "
                                          "first_seen>=? ORDER BY first_seen", (a.since,))]

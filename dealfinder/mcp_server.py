@@ -36,9 +36,8 @@ INSTRUCTIONS = """Deals API holds food and drink deals at US places (specials, c
 pages and chains' official offers.
 - Location: every deals_near call carries near = {"lat", "lon"}, {"place": "..."} (neighbourhood, city, ZIP)
   or {"here": a handle from locate}. The server has no default location and does not use the caller's IP address.
-- q holds the request in plain words ("family deal", "Taco Bell", "tacos under $10"); filter holds optional ids (food,
-  drinks, max_price, daypart, on_now, deal_kind, diet, venue_kind, channel, avoid, chain, trust, audience,
-  group, group_size, family).
+- q holds the request in plain words ("family deal", "Taco Bell", "tacos under $10"); filter holds optional ids.
+  filter.avoid leaves out a food the user is allergic to or never eats; results never mean a deal is safe for an allergy.
 - Answers come from stored results: ten ranked rows, each with when, price, conditions, source and quote; `next`
   holds the arguments for the following page, and trace says how the request was run.
 - Each result carries `say` (a plain-language summary), `coverage` (status "partial": some places

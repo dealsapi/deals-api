@@ -4060,13 +4060,19 @@ def test_deep_find_link_choice():
     assert mb["place"] == {"mission"}, mb
     links = ('<a href="/mission-valley">Mission Valley</a><a href="/gaslamp">Gaslamp</a><a href="/san-diego/">San Diego</a>'
              '<a href="/locations/2">Upper Mission</a><a href="/index.php/x">More</a>')
-    assert D.deal_links(links, "https://mg.example/", set(), scored=True, branch=mb)[0] == []
+    # (2026-12-24: a location page is asked, for the address it prints; no branch owns it by its name)
+    assert D.deal_links(links, "https://mg.example/", set(), scored=True, branch=mb)[0] == [(1, "https://mg.example/locations/2")]
+    assert mb["owner"] == {"mg.example/locations/2": None}, mb
     assert D._names_branch("", "/flushing", {"flushing"}) and not D._names_branch("", "/flushing-ave-2", {"flushing"})
     assert D._names_branch("Flushing", "", {"flushing"}) and not D._names_branch("Flushingx", "", {"flushing"})
     assert not D._names_branch("", "/park", {"park"})              # (a 4-letter word alone is not enough)
     # a branch page that already has a tier keeps it (a menu stays 1)
     assert (1, base + "flushing-menu") in D.deal_links('<a href="/flushing-menu">Menu</a>', base, set(), scored=True,
                                                        branch=br)[0]
+    # (2026-12-24, Beaches at Vilano) a menu PDF whose file name is an id is no online-ordering item page
+    pdf = "optimamedia/products/P_1/91b1bc33-ab2d-4000-9c43-12131fed9999"
+    assert D.deal_links(f'<a href="/{pdf}.pdf">Happy Hour</a><a href="/{pdf}">Happy Hour</a>', base, scored=True) == \
+        ([], [(3, f"{base}{pdf}.pdf")])
     # a bare price in a menu PDF counts as a price when judging, and the excerpt keeps the PDF's own text
     t = "lunch combo soup and sandwich one meal 11.99 two meals 18.99 monday to friday"
     assert D.deal_signal(t) is None
@@ -4177,6 +4183,129 @@ def _deep_find_body():
         assert W + "/sitemap.xml" in FETCHED and [s["url"] for s in r["snips"]] == [W + "/weekday-specials/"], r
     finally:
         os.environ["ATLAS_DEEP_FIND"] = "0"
+
+
+def test_deal_menu_behind_an_order_or_query_address():
+    """(2026-12-25, SF recall: Fior d'Italia, Big Lantern) "?" and "order" do not hide a menu named for a deal; a cart,
+    one dish, a session, a pop-up and a calendar stay out. The page is not taken for its bare address."""
+    base = "https://x.example/"
+    v = {"venue_id": "node/x", "name": "Big Lantern", "addr": "3170 16th Street, San Francisco"}
+
+    def got(*links):
+        return [u[len(base):] for _, u in D.deal_links("".join(f'<a href="{h}">{t}</a>' for h, t in links), base, scored=True,
+                                                       branch=D.find_tokens(v, base))[0]]
+    fior = ("/menu?location=Location+1&amp;menu=happy-hour-menu", "Happy Hour")
+    for h, t in [fior, ("/jei5d7sj/big-lantern-san-francisco-94103/order-online?menu=Lunch+Menu", "Lunch Menu"),
+                 ("/order?v=lunch-specials", "Learn more"), ("/deals/order-lunch-special", "See it")]:
+        assert got((h, t)) == [h[1:].replace("&amp;", "&")], (h, got((h, t)))
+    own = D.find_tokens(v, base)
+    assert D._link_place(base + "jei5d7sj/big-lantern-san-francisco-94103/order-online?menu=Lunch+Menu", own) == "node/x"
+    assert D._link_place(base + "jei5d7sj/big-lantern-oakland-94601/order-online?menu=Lunch+Menu", own) is None
+    assert D.deal_links(f'<a href="{fior[0]}">Happy Hour</a>', base, scored=True)[0], "the rescreen's reader sees it too"
+    for h, t in [("/order/main/lunch-special/l9-chicken", "L9. Lunch Special"), ("/menu?item=house-special", "Specials"),
+                 ("/cart?menu=happy-hour", "Happy Hour"), ("/events?category=Happy+Hour", "Happy Hour"), ("/order", "Order Lunch"),
+                 ("/reservations?menu=brunch", "Brunch"), ("/menu?menu=chefs-specials", "Chef's Specials"),
+                 ("/-events?source=pop_up&amp;promotion=custom_promotion", "Upcoming Events"), ("/order/basket?menu=lunch", "Lunch"),
+                 ("/order/bag", "Lunch Specials"), ("/order?sid=ab12&amp;menu=lunch", "Lunch"), ("/menu?token=abc", "Lunch Menu"),
+                 ("/menu?add=12", "Daily Specials"), ("/order?date=2026-12-30&amp;menu=brunch", "Brunch"), ("/order/12345", "Lunch Special"),
+                 ("/menu?addtocart", "Lunch Menu")]:
+        assert got((h, t)) == [], (h, got((h, t)))
+    # the plain menu and the happy hour behind its query are two pages; a tracking tag makes no new page
+    both = got(("/menu", "Menu"), fior, ("/menu?utm_source=x", "Menu"))
+    assert sorted(both) == ["menu", "menu?location=Location+1&menu=happy-hour-menu"], both
+    assert D._page_key(base + "menu?utm_source=x") == D._site_key(base + "menu") != D._page_key(base + "menu?menu=happy-hour")
+    assert D._page_key(base + "menu?location=") == D._page_key(base + "menu")
+
+
+def test_a_page_of_another_branch_is_never_ours():
+    """(review of #547) a link that names a place by its query or path: the branch whose address words it names, else kept
+    only when the page prints our address outside its footer and no other; the home page's address rule gives way when
+    a sister's address stands there too, with or without a street suffix (De Nada's "4715 E. Cesar Chavez")."""
+    import asyncio
+    hh = "<p>Happy hour Monday to Friday 3pm - 6pm: $8 house wine, $9 calamari</p>"
+    ours = {"venue_id": "node/su", "name": "Kitchen Master", "addr": "1 Suwanee Street", "lat": LAT + 0.05, "lon": LON}
+    sister = {"venue_id": "node/bu", "name": "Kitchen Master", "addr": "9 Buckhead Avenue", "lat": LAT, "lon": LON}
+    n = [0]
+
+    def sweep(venues, home, **pages):
+        reset()
+        n[0] += 1
+        base = f"https://km{n[0]}.example"
+        PAGES[base + "/"] = home
+        for (path, body) in pages["at"]:
+            PAGES[base + path] = body
+
+        async def go():
+            async with D._fetch_factory() as get:
+                return await D._sweep_site(get, {"url": base + "/", "venues": venues, "deep": True}, {}, asyncio.Semaphore(2),
+                                           time.monotonic() + 30, (LAT, LON), [])
+        os.environ["ATLAS_DEEP_FIND"] = "1"
+        try:
+            return [(s["url"][len(base):], s["venue_id"]) for s in asyncio.run(go())["snips"]]
+        finally:
+            os.environ["ATLAS_DEEP_FIND"] = "0"
+
+    def link(*paths):
+        return "".join(f'<a href="{p}">Happy Hour</a>' for p in paths) + "<p>Good food.</p>"
+    su, bu = "/happy-hour?location=suwanee", "/happy-hour?location=buckhead"
+    for other in (bu, "/happy-hour?location=204", "/order/buckhead?menu=happy-hour", "/happy-hour?loc=buckhead"):
+        assert sweep([ours], link(other), at=[(other, hh)]) == [], other
+    assert sweep([ours], link("/happy-hour?loc=buckhead", "/happy-hour?loc=suwanee"), at=[
+        ("/happy-hour?loc=buckhead", hh), ("/happy-hour?loc=suwanee", hh)]) == [("/happy-hour?loc=suwanee", "node/su")]
+    # both on our map: each page to its own branch, though the sister is nearest the middle
+    assert sorted(sweep([sister, ours], link(su, bu), at=[(su, hh), (bu, hh.replace("$8", "$7"))])) == [(bu, "node/bu"), (su, "node/su")]
+    # a number names no branch: the page's own address does
+    num = "/happy-hour?location=204"
+    assert sweep([ours], link(num), at=[(num, "<p>1 Suwanee Street</p>" + hh)]) == [(num, "node/su")]
+    # a location page with our address in the footer only is not ours
+    air = '<a href="/location/airport/">Airport</a><p>Good food.</p>'
+    foot = "<p>Terminal B, Gate 12</p>" + hh + "<footer>1 Suwanee Street</footer>"
+    assert sweep([ours], air, at=[("/location/airport/", foot)]) == []
+    assert sweep([ours], air, at=[("/location/airport/", "<p>1 Suwanee Street</p>" + hh)]) == [("/location/airport/", "node/su")]
+    # the home page's one address
+    a = dict(ours, addr="4709 Burnet Road")
+    b = dict(sister, addr="4715 E. Cesar Chavez")
+    assert D._pick_branch([a, b], "", (LAT, LON), "<p>4709 Burnet Road</p>") is a
+    assert D._pick_branch([a, b], "", (LAT, LON), "<p>4709 Burnet Road</p><p>4715 E. Cesar Chavez</p>") is b
+    assert D._addr_rx("1255", "state").search("1255 S.State") and not D._addr_rx("1255", "state").search("1255 Sstate")
+
+
+def test_sweep_reads_the_query_menu_and_the_contact_page():
+    """(2026-12-25) the sweep asks "/menu?menu=happy-hour" though it has read "/menu"; the contact page fetched for the
+    opening hours is read for a deal that no other page states (Pena Pachamama), and is not a second copy of one."""
+    import asyncio
+    reset()
+
+    def sweep(url, vid):
+        async def go():
+            async with D._fetch_factory() as get:
+                v = {"venue_id": vid, "name": "Fior", "addr": "1630 Powell Street", "lat": LAT, "lon": LON}
+                return await D._sweep_site(get, {"url": url, "venues": [v], "deep": True}, {}, asyncio.Semaphore(2),
+                                           time.monotonic() + 30, (LAT, LON), [])
+        os.environ["ATLAS_DEEP_FIND"] = "1"
+        try:
+            return asyncio.run(go())
+        finally:
+            os.environ["ATLAS_DEEP_FIND"] = "0"
+    hh = "<p>Happy hour Monday to Friday 3pm - 6pm: $8 house wine, $9 calamari</p>"
+    F = "https://fior.example"
+    PAGES[F + "/"] = '<a href="/menu">Menu</a><a href="/menu?menu=happy-hour">Happy Hour</a><p>Italian since 1886.</p>'
+    PAGES[F + "/menu"] = "<p>Lasagna $24, veal $32.</p>"
+    PAGES[F + "/menu?menu=happy-hour"] = hh
+    r = sweep(F + "/", "node/fi")
+    assert [s["url"] for s in r["snips"]] == [F + "/menu?menu=happy-hour"], r
+    P = "https://pena.example"
+    PAGES[P + "/"] = '<a href="/contact/">Contact</a><p>Bolivian music and food, dinner and a show.</p>'
+    PAGES[P + "/contact/"] = "<p>1630 Powell Street</p>" + hh
+    r = sweep(P + "/", "node/pp")
+    assert [s["url"] for s in r["snips"]] == [P + "/contact/"] and r["contact_page"] == 1, r
+    C = "https://copy.example"
+    PAGES[C + "/"] = PAGES[P + "/"] + hh
+    PAGES[C + "/contact/"] = PAGES[P + "/contact/"]
+    r = sweep(C + "/", "node/co")
+    assert C + "/contact/" in FETCHED and [s["url"] for s in r["snips"]] == [C + "/"] and not r.get("contact_page"), r
+    PAGES[P + "/contact/"] = "<p>1630 Powell Street</p><p>88 Castro Street</p>" + hh
+    assert sweep(P + "/", "node/p2")["snips"] == [], "a page of two addresses says of neither whose deal it is"
 
 
 def _class_fixture():
@@ -5775,6 +5904,37 @@ def test_reach_sweep_slow_host_deadline_branch_pages_and_owner():
     r = sweep([{"url": B + "/", "venues": [dict(lic, venue_id="node/lic2")], "deep": True}], 0.0)
     assert [s["venue_id"] for s in r["snips"] if "/locations/lic" in s["url"]] == ["node/lic2"] and \
         not r.get("branch_unproven") and not any("astoria" in u or "bayside" in u for u, _ in seen), (r, seen)
+    # (2026-12-24) Tacolicious: the home page links each branch's page by a neighbourhood our map does not have, and prints
+    # no address beside it. The page is read, and is the branch's whose address, and no other, it prints; the others' are
+    # dropped, and the group's offer pages are still read first
+    T = "https://taco.example"
+    marina = {"venue_id": "node/marina", "name": "Taco", "addr": "2250 Chestnut Street, San Francisco", **opening}
+    valencia = {"venue_id": "node/valencia", "name": "Taco", "addr": "741 Valencia Street, San Francisco", **opening}
+    PAGES[T + "/"] = ('<a href="/specials">Specials</a>' + "".join(
+        f'<a href="/location/{x}/">San Francisco ({x.title()})</a>' for x in ("marina", "mission", "ferry")))
+    PAGES[T + "/specials"] = "<p>Everywhere: half off draft beer every Monday 3pm-6pm, $5 wells</p>"
+    for x, ad in (("marina", "2250 Chestnut St"), ("mission", "741 Valencia St"), ("ferry", "1 Ferry Building Plaza")):
+        PAGES[f"{T}/location/{x}/"] = f"<p>{ad}</p><p>{x} weekly offers: all-you-can-eat tacos every Thursday $30 5pm-9pm</p>"
+    r = sweep([{"url": T + "/", "venues": [marina, valencia], "deep": True}], 0.0)
+    own = {s["url"].rstrip("/").rsplit("/", 1)[1]: s["venue_id"] for s in r["snips"] if "/location/" in s["url"]}
+    assert own == {"marina": "node/marina", "mission": "node/valencia"}, own
+    assert [u for u, _ in seen if u.startswith(T)][1] == T + "/specials", seen
+    assert not any("/ferry/" in u for u, _ in seen), "each of our branches has its page: the others' are not asked"
+    # a store locator (more links than a small group has branches) is not walked
+    PAGES[T + "/"] = "".join(f'<a href="/location/n{n}/">Town {n}</a>' for n in range(D.GROUP_MAX + 1))
+    sweep([{"url": T + "/", "venues": [dict(marina, venue_id="node/m2")], "deep": True}], 0.0)
+    assert not any("/location/" in u for u, _ in seen), seen
+    # Hooleys: the specials page names no address, the home page prints one branch's only: that branch's, not the one
+    # nearest the area's middle. A home page that prints both, or none, or speaks of locations, says nothing
+    O = "https://hoo.example"
+    mesa = {"venue_id": "ov/mesa", "name": "Hoo", "addr": "5500 Grossmont Center Dr", **opening}
+    cajon = {"venue_id": "node/cajon", "name": "Hoo", "addr": "2955 Jamacha Road, El Cajon", **opening, "lat": LAT + 0.1}
+    PAGES[O + "/specials"] = "<p>Weekly offers: all-you-can-eat wings every Thursday $30 per guest 5pm-9pm</p>"
+    for home, want in (("2955 Jamacha Road", "node/cajon"), ("2955 Jamacha Road, 5500 Grossmont Center Dr", "ov/mesa"), ("", "ov/mesa"),
+                       ("Our locations. 2955 Jamacha Road", "ov/mesa")):
+        PAGES[O + "/"] = f'<a href="/specials">Specials</a><p>{home}</p>'
+        r = sweep([{"url": O + "/", "venues": [mesa, cajon], "deep": True}], 0.0)
+        assert [s["venue_id"] for s in r["snips"] if s["url"].endswith("/specials")] == [want], (home, r["snips"])
     # (review 2) a guess that fails on a page the reader would read anyway (its own happy-hour page, kept by the
     # street's word; every page's footer lists the three branches): read as with reach off, by _pick_branch
     H = "https://hh.example"

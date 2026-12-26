@@ -23,6 +23,7 @@ import re
 import time
 import unicodedata
 import zlib
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -146,7 +147,7 @@ SHARED_HOSTS = ("square.site", "wixsite.com", "squarespace.com", "weebly.com", "
                 "eatintakeout.net", "smartonlineorder.com", "tumblr.com", "food90.com", "food74.com", "amlnk.com",
                 "homestead.com", "tripod.com", "lbu.com", "hungerrush.com", "food93.com", "fronteats.com",
                 "t2-food.com", "webnode.com", "attractionsbook.com", "food87.com", "restaurants-info.com",
-                "advertory.com", "e-tab.com", "cafes-guide.com", "food83.com", "aiyaorder.us",
+                "advertory.com", "e-tab.com", "orders.co", "clover.com", "squareup.com", "order.online", "chowbus.com", "chownow.com", "cafes-guide.com", "food83.com", "aiyaorder.us",
                 "restaurantwebexpert.com", "food-pi.com", "ewbz.net", "a-zcompanies.com", "menu-world.com",
                 "restaurants-world.com", "placestars.com", "weeblyte.com", "smiledining.com", "twupro.com", "hub.biz",
                 "ordersnapp.com", "uorder.io", "ebizz.net", "m988.com", "comcastbiz.net", "jeeq.io",
@@ -435,6 +436,27 @@ def listed_chain(brand_key: str | None) -> bool:
     from . import brand_policy
     return bool(brand_key) and (brand_info(brand_key)["known"] or alias_key(brand_key) in brand_aliases() or
                                 _squash(brand_key) in brand_policy.stopped())
+
+
+def own_domain(website: str | None) -> str | None:
+    """The registered domain of a place's own website; None for a platform's, a directory's or none."""
+    h = host_of(website) if website else ""
+    return reg_domain(h) if h and not _in(h, SHARED_HOSTS) and classify(website) == "other" else None
+
+
+@functools.lru_cache(maxsize=4096)
+def chain_domains(brand_key: str) -> frozenset:
+    """The chain's own domains: the registry's, and the one most of its mapped branches (three at least) give. A smaller
+    share is a franchise owner's, a mall's, a co-branded store's (tacobell.com on 24 KFCs) or another owner's of a common name."""
+    doms = Counter(d for r in store.connect().execute("SELECT website FROM venues WHERE brand_key=? AND website != ''", (brand_key,))
+                   if (d := own_domain(r[0])))
+    mine = {d for d, n in doms.items() if n >= 3 and n * 2 > doms.total()}
+    return frozenset(mine.union(map(reg_domain, brand_info(brand_key)["domains"])))
+
+
+def is_chains(venue: dict, keys: list[str]) -> bool:
+    """THE test of what a place is: the chain's, by its key or by its own website. Never by the words of its name."""
+    return venue.get("brand_key") in keys or any(own_domain(venue.get("website")) in chain_domains(k) for k in keys)
 
 
 def brand_names(brand_key: str | None) -> list[str]:

@@ -56,12 +56,12 @@ html.js .mapbox{display:block;position:relative;height:min(62vh,30rem);max-width
 .near{max-width:31rem;margin-inline:auto;scroll-margin-top:8px}
 .find,.answer:has(.box,.card){background:var(--paper);padding:0 var(--pad) 12px}
 .find{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px 8px;align-items:end}
-.find h2{grid-column:1/-1;margin:0;border-bottom:0;padding-bottom:0}
+.find h2{grid-column:1/-1;margin:0;border-bottom:0;padding-bottom:0;font-size:1.5rem}
 .find>#locate,.find .f1{grid-column:1/-1}
 .find label span{display:block}.find input,.answer input:not([type=radio]){width:100%;min-height:44px;border:1px solid var(--fg);border-radius:0;background:var(--paper);color:var(--fg);font:16px var(--text);padding:0 1ch}
 .find input::placeholder{color:var(--muted);opacity:1}
 .find .pill,.answer .btn{padding:0 2ch;min-height:44px;border:1px solid var(--fg);border-radius:0;background:var(--paper);color:var(--fg);font:700 16px var(--text);cursor:pointer}
-.find .pill:not(#locate),.find .pill:hover,.answer .btn:hover{background:var(--fg);color:var(--paper)}
+.find .pill,.answer .btn:hover{background:var(--fg);color:var(--paper)}.find .pill:hover{text-decoration:underline}
 html.js .home .mapbox{height:38vh;min-height:17rem}
 .answer .place-bar{display:flex;justify-content:space-between;align-items:center;gap:2ch;padding-top:6px}.answer .place-bar p{margin:0}
 .answer .link{border:0;background:none;color:inherit;font:inherit;text-decoration:underline;min-height:44px;padding:0;cursor:pointer;white-space:nowrap}

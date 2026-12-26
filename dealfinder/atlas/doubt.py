@@ -72,6 +72,9 @@ newer deal_change). Reasons, first match wins:
   closed_day         (2026-12-22) every weekday the row states is one the venue's own site calls closed ("Tuesday:
                      closed"), its hours not in doubt (closed_day_holds). Lifts when the hours or the row's days change,
                      and by an owner restore for good
+  hijacked           (2026-12-25) the site's home page, or the page the row cites, is gambling or drug spam now
+                     (layers.hijacked, noted as each page is read: site_pages.note_hijack). Lifts when that page reads
+                     normally again, and by an owner restore for good
 
 Not held: `kept:rotating` (the upcoming-days widget rule said the absence is not evidence; the rule is gone since
 the rolling parser, #78, and old rows so marked are left as they are) and any other `kept:` mark this module does
@@ -112,7 +115,8 @@ ALL_UNVERIFIED = _MODE == "all"
 DAYS_UNLOCATED = re.compile(r"unlocated: days \[[^\]]*\]: not stated for this offer on the page(?! \(found near)|"
                             r"days_erased")
 REASONS = ("dead_page", "verdict_unapplied", "rewrite_unlocated", "open_miss", "notice", "map_gone", "map_renamed",
-           "no_stated_offer", "still_on_page", "terms_doubt", "not_a_deal", "other_location", "closed_day")
+           "no_stated_offer", "still_on_page", "terms_doubt", "not_a_deal", "other_location", "closed_day",
+           "hijacked")
 OPENING_CHARS = 100          # (2026-12-22) a page's title and first heading, where a site says whose it is (renamed_page)
 STILL_ON_PAGE_HOW = "held:still_on_page"   # (review of #88) page_set.STILL_ON_PAGE_HOW: absent twice, quote still on page
 PAGESET_ABSENT_HOW = "pageset:absent"     # page_set.ABSENT_HOW: left out of ONE page-set read, held until the next
@@ -304,6 +308,7 @@ def doubts_since(con, deal_ids: list[str], now: str | None = None) -> dict[str, 
         out[did] = other_location.REASON
         since[did] = at
     out |= dict.fromkeys(closed_day_holds(con, [d for d in ids if d not in out]), "closed_day")   # (no start: a restore stays)
+    out |= dict.fromkeys(hijacked_holds(con, [d for d in ids if d not in out]), "hijacked")
     mh = map_holds(con, ids)
     if out:
         # (review of #77) the owner's latest word wins: a restore made after the doubt began lifts the hold
@@ -389,6 +394,21 @@ def closed_day_holds(con, deal_ids: list[str]) -> set[str]:
             if stated and stated <= said_closed(json.loads(detail)) and \
                     (begins is None or begins >= rank.SMALL_HOURS * 60):
                 out.add(did)
+    return out
+
+
+def hijacked_holds(con, deal_ids: list[str]) -> set[str]:
+    """(2026-12-25) The rows whose cited page, or whose site's or venue's home page, is spam now. Reads only."""
+    from . import site_pages, store, tiers
+    bad = {k[len(site_pages.HIJACKED):] for k, _v in store.meta_prefix(con, site_pages.HIJACKED)}
+    sites = {tiers.site_key(u) for u in bad if site_pages._role(u) == "home"}
+    out: set[str] = set()
+    for i in range(0, len(deal_ids) if bad else 0, 500):
+        part = deal_ids[i:i + 500]
+        out |= {d for d, u, w in con.execute(
+            "SELECT d.deal_id, r.url, v.website FROM deals d LEFT JOIN deal_refresh r ON r.deal_id=d.deal_id LEFT JOIN "
+            f"venues v ON v.venue_id=d.venue_id WHERE d.deal_id IN ({','.join('?' * len(part))})", part)
+            if u in bad or any(x and tiers.site_key(x) in sites for x in (u, w))}
     return out
 
 

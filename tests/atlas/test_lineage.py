@@ -370,6 +370,41 @@ def test_ingest_writes_v2_evidence_and_a_change_row_through_the_writer():
     assert L.snapshot_text(con, ch[0][2]).startswith("the gin mill")
 
 
+def _ingest(con, text, *offers):
+    site = Site({"/hh": page(text)})
+    real = lf.client
+    lf.client = lambda limits=None, **kw: lf.httpx.AsyncClient(transport=lf.httpx.MockTransport(site.handler), **kw)
+    try:
+        return discover.ingest("cell:test:drinks", [
+            {"venue_name": "The Gin Mill", "address": "442 Amsterdam Ave", "venue_website": "https://bar.test/", "summary": "",
+             "deal_type": "happy_hour", "dayparts": ["happy_hour"], "categories": ["drinks"], "valid_from": None, "valid_to": None,
+             "gates": [], "code": None, "channel": "in_store", "condition": None, "ended_or_uncertain": False, "prev_ref": None,
+             "evidence": [{"url": "https://bar.test/hh", "kind": "venue_site", "quote": o["title"], "source_date": None}],
+             "_from_page": True, "_venue_id": "node/1", "_extractor": discover.EXTRACTOR_ID, **o} for o in offers],
+            scope="venue", today="2026-11-23", centre=(LAT, LON), expire=False, capture=False)
+    finally:
+        lf.client = real
+
+
+def test_a_saving_without_a_price_and_a_priced_offer_are_one_row_at_one_schedule_and_two_at_two():
+    """(2026-12-25) "Half off oysters Mon-Thu 3-6pm" was replaced by the bar's Mon-Fri happy hour: 167 merges since November."""
+    oysters = {"title": "Half off oysters at oyster happy hour Mon-Thu 3-6pm", "items": [{"name": "oysters", "price": None}],
+               "days": [0, 1, 2, 3], "start_time": "15:00", "end_time": "18:00"}
+    drafts = {"title": "Happy hour Mon-Fri 3-6pm: $5 drafts", "items": [{"name": "drafts", "price": 5}],
+              "days": [0, 1, 2, 3, 4], "start_time": "15:00", "end_time": "18:00"}
+    text = f"{oysters['title']}. {drafts['title']}"
+
+    def rows(*offers):
+        con = fresh()
+        _ingest(con, text, *offers)
+        return sorted((r[0], json.loads(r[1])) for r in con.execute("SELECT title, days FROM deals WHERE status='active'"))
+    for order in ((oysters, drafts), (drafts, oysters)):
+        got = rows(*order)
+        assert len(got) == 2 and "oysters" in got[0][0] and got[0][1] == [0, 1, 2, 3] and got[1][1] == [0, 1, 2, 3, 4], got
+    got = rows(oysters, {**drafts, "days": [0, 1, 2, 3], "title": "Happy hour Mon-Thu 3-6pm: $5 drafts"})
+    assert len(got) == 1 and "oysters" in got[0][0] and "$5 drafts" in got[0][0], got
+
+
 # ---------------------------------------------------------------------------------------------- serving
 def test_lineage_is_behind_fields_full_only_and_absent_for_older_rows():
     con = fresh()

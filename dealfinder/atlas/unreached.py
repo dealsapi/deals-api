@@ -11,7 +11,7 @@ at a time):
   * no such name: counted as one more failure, on the same schedule;
   * the lookup itself failed: nothing is written.
 
---backlog adds the sites labelled before the schedule existed (still on the fixed 30-day clock), and those labelled
+--backlog adds, before their 30 days are over, the sites labelled before the schedule existed (the old fixed clock), and those labelled
 'refused' or 'robots' whose stored cause (fetch_cause) is not the site's word (livefetch.said): a robots.txt that gave a
 5xx, looped or was over our cap, our own queue, a throttle. Never touched: a page that was read (parked, closed,
 not_own_site), and a host that is never asked (fetch_cause.refusals: opt-out, terms, robots.txt, told to stay
@@ -92,9 +92,9 @@ def due(con, backlog: bool = False, areas: list[str] | None = None, now: str | N
     from . import fetch_cause, national, onboard, venues, watch
     now = now or store.now_iso()
     again = ",".join(map(repr, screen.AGAIN))
-    # interval_h 0: already found and waiting for the screen; watch.SCREENED_NONE_H exactly: the old fixed clock
-    q = (f"(p.error IN ({again}, 'refused') AND p.interval_h > 0 AND (p.interval_h != :old OR p.error='refused') "
-         "AND p.next_due <= :now)")
+    # interval_h 0: already found and waiting for the screen; watch.SCREENED_NONE_H exactly: the old fixed clock (30 days,
+    # then due like any other)
+    q = f"(p.error IN ({again}, 'refused') AND p.interval_h > 0 AND p.next_due <= :now)"
     if backlog:
         q += f" OR (p.interval_h = :old AND p.error IN ({again}, 'refused', 'robots'))"
     if redirects:
@@ -321,7 +321,7 @@ def add_parser(sub) -> None:
     x.add_argument("--backlog", action="store_true", help="also the sites labelled before the schedule existed")
     x.add_argument("--redirects", action="store_true", help="instead: every site lost to the redirect limit, due or not")
     w = x.add_mutually_exclusive_group()
-    w.add_argument("--area", action="append", help="only this onboarded area ('New York, NY'); repeatable, in this order")
+    w.add_argument("--area", action="append", help="only this onboarded area ('New York, NY', or its key); repeatable, in this order")
     w.add_argument("--priority", action="store_true", help="only the areas marked priority in national_first.json")
     x.add_argument("--max-sites", type=int, default=0)
     x.add_argument("--log", default=None, help="JSON lines, appended (default data/logs/unreached-<UTC time>.jsonl)")
@@ -355,7 +355,7 @@ def cli(a) -> int:
     res: dict = {"mode": "undo" if a.undo else "apply" if a.apply else "dry-run"}
     rows, refused, down = [], [], None
     areas = a.area
-    known = {r[0] for r in con.execute("SELECT name FROM onboarded_area")}
+    known = {x for r in con.execute("SELECT area_key, name FROM onboarded_area") for x in r}
     if unknown := [x for x in a.area or () if x not in known]:
         print(json.dumps({"error": f"no onboarded area is named {unknown}"}))
         return 2

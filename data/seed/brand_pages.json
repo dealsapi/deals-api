@@ -245,7 +245,8 @@
     "Restaurant Brands International"
    ],
    "domains": [
-    "bk.com"
+    "bk.com",
+    "burgerking.com"
    ],
    "cuisines": [
     "american"
@@ -942,7 +943,9 @@
    ],
    "domains": [
     "checkersandrallys.com",
-    "checkers.com"
+    "checkers.com",
+    "rallys.com",
+    "rallyshamburgers.com"
    ],
    "cuisines": [
     "american"
@@ -1803,7 +1806,8 @@
     "GoTo Foods"
    ],
    "domains": [
-    "jamba.com"
+    "jamba.com",
+    "jambajuice.com"
    ],
    "cuisines": [
     "juice"

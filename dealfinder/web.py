@@ -27,6 +27,7 @@ from . import public as V
 from . import who
 from .geo import LANDMARKS
 from .safety import ODBL
+from .tools import AVOID_SAY
 from .webbotauth import DEFAULT_AGENT as SITE
 
 BASE = os.environ.get("PUBLIC_URL", "http://localhost:8765").rstrip("/")
@@ -495,7 +496,7 @@ async def page_hood(request: Request):
     deals, also, loc, cov = res["deals"], res.get("also") or [], res["location"], res["coverage"]
     fmt = "%a %b %-d, %-I:%M %p"
     stamp = datetime.fromisoformat(loc.get("asked_at") or loc["local_time"]).strftime(fmt)
-    n_now = sum(d["when"]["status"] in ("on_now", "starts_soon") for d in deals)
+    n_now = sum(d["when"]["status"] in ("on_now", "starts_soon") and not d["when"].get("holiday") for d in deals)
     count = (f"{len(deals)} {'deal' if len(deals) == 1 else 'deals'} near {label} as of {stamp} local time"
              + (f", {n_now} on now or starting within 90 minutes" if deals else ""))
     if loc.get("asked_at"):                          # e.g. happy hour asked about after it ended: the next one is shown
@@ -598,13 +599,13 @@ async def page_home(request: Request):
 
 LLMS = """# Deals API
 
-> Free API for food and drink deals near any point: happy hours, breakfast and lunch specials, weekly
+> Food and drink deals, built for AI assistants and agents. A free API for deals near any point: happy hours, breakfast and lunch specials, weekly
 > nights, chain offers. What is on now on a stated schedule within a ten-minute walk comes first (nearest first,
 > unless a deal is about twice as good), then the rest by tier; one per venue; each deal tied to its source with a
 > trust label. No key, no account. JSON answers carry a `say` field to relay as-is.
 > Coverage: {COVERAGE}
 
-Building something with this? Tell me what you're making and what's missing: {HELLO}. If it got a bar near
+Building something with this? Tell me what you're making and what's missing: {HELLO}. If it got a restaurant near
 you wrong, send the link and I'll fix it.
 
 ## For agents: start here (location first)
@@ -616,7 +617,7 @@ in {BASE}/openapi.json, and as plain function definitions at {BASE}/tools.json):
   in their words ("family deal", "Taco Bell", "tacos under $10"); send it whenever they named something. `filter`
   is optional, ids only for what they said: `food` (a cuisine or a dish: thai, taco, burger), `drinks` ("any", beer,
   wine, cocktail, coffee), `max_price`, `daypart`, `on_now`, `deal_kind` (happy_hour, bogo, free, percent_off ...),
-  `diet`, `venue_kind`, `channel`, `avoid` (min_spend, membership, app, code, dine_in_only, takeout_only ...), `chain` (chain or
+  `diet`, `venue_kind`, `channel`, `avoid` ({AVOID}), `chain` (chain or
   local), `trust` (confirmed), `audience` (military, student, senior, teacher ...: only offers for them, only when they said so; never stored), {WHO}. "What's on near me" needs `near` only. `at`: the user's local time ("thu 5pm" or ISO without a zone).
   Slips are read, not refused, and listed in `trace.read_as` (lat/lon beside `near`, words inside `filter`, a food
   that is not an id, which is read as words); an unknown filter key is an error naming the valid ones.
@@ -801,7 +802,7 @@ in {BASE}/openapi.json, and as plain function definitions at {BASE}/tools.json):
       not started is `window: later`, never now. On a holiday it keeps `when.holiday` ("may not run on Christmas Eve").
     - `conditional`: runs only when something else is true (a home game, a show ticket, a restricted audience such
       as service-industry night or students): `when.condition` says what; the lowest ordinary tier.
-    - `when.hedged: true`: the page leaves something out, or two sources disagree; `when.text` says which, once ("every
+    - `when.hedged: true`: the page leaves something out, it is a holiday, or two sources disagree; `when.text` says which, once ("every
       day, hours not listed", "started at 9pm, end not listed", "10pm-1am; the listed opening hours differ"). A window with only a start is never "until close". A window
       that began the evening before keeps that evening's name ("on then, Fri 10pm-1am" at Saturday 00:30).
     - Day words in `when.text` are relative to the moment the answer is FOR (`location.local_time`), never to the
@@ -961,7 +962,7 @@ async def llms_txt(request: Request):
         "objects behind the rows, and `next`.")
     txt = (LLMS.replace("{BASE}", BASE).replace("{HELLO}", policy.CONTACT_EMAIL).replace("{PAGES}", pages).replace("{TYPED}", typed)
            .replace("{COVERAGE}", COVERAGE_STORED).replace("{REPORT}", _report_line())
-           .replace("{WHO}", ", ".join(f"`{k}` ({'a number' if k == 'group_size' else 'true'}: {v})" for k, v in who.SAY.items())))
+           .replace("{AVOID}", AVOID_SAY).replace("{WHO}", ", ".join(f"`{k}` ({'a number' if k == 'group_size' else 'true'}: {v})" for k, v in who.SAY.items())))
     txt = _tagged(txt, "llms-txt")
     if policy.SOURCE_URL:                     # AGPL-3.0 section 13; empty until the repo is published
         txt = txt.rstrip("\n") + f"\n\nSource code (AGPL-3.0): {policy.SOURCE_URL}\n"

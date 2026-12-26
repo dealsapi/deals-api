@@ -9,8 +9,8 @@
     sla       NY State Liquor Authority active on-premises licences: matched venues get alcohol=<licence kind>
 
 Every fact goes to venue_facts with its layer, release and record id; `undo(con, layer)` reverses a layer (a website
-comes off a venue only while it still holds the value the layer wrote). A run first undoes the layer's previous run,
-so a re-run replaces it (inside the run's box). DOHMH and SLA run only when the box touches New York City.
+comes off a venue only while it still holds the value the layer wrote). A re-run of Overture or Foursquare only adds
+venues and fills blanks; the city lists' facts are replaced (inside the run's box). DOHMH and SLA run only when the box touches New York City.
 Downloads are cached in data/cache/venue_layers (gitignored). No LLM, no accounts.
 
 Automatic, per map tile (`ensure_tiles`): when a tile is loaded or refreshed from OpenStreetMap, the tile fetcher
@@ -288,19 +288,19 @@ def _fact(con, vid, field, value, layer, release, ref) -> None:
                 (vid, field, value, layer, release, ref, store.now_iso()))
 
 
-def undo(con, layer: str, box=None, gone: bool = True) -> dict:
+def undo(con, layer: str, box=None) -> dict:
     """Reverse a layer (only for venues inside `box` when given, so a run over one box keeps another box's work):
     websites it wrote come off (only where unchanged since), venues it added go unless a deal hangs on them, its
     facts go. Caller commits.
     (2026-12-21, docs/DECISIONS.md "The crawl and the database lock") with a box, each statement on venues also names the box's own
     venues (`only`): the same rows, found by position instead of by reading all 500,000 venues, ~1 s a tile, most of
     it with the write lock held; and the facts of venues that are gone are looked for before the write starts, in the
-    whole store: gone=False leaves that out (ensure_tiles: Overture's once a call, not once a tile)."""
+    whole store."""
     inbox, args = "", (layer,)
     only, own, lost = "", (), []
     if box:
         lost = con.execute("SELECT venue_id, field FROM venue_facts WHERE layer=? AND venue_id NOT IN (SELECT venue_id "
-                           "FROM venues)", (layer,)).fetchall() if gone else []
+                           "FROM venues)", (layer,)).fetchall()
         only = "venue_id IN (SELECT venue_id FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?) AND "
         own = (box[0], box[2], box[1], box[3])
         inbox = " AND venue_id IN (SELECT venue_id FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?)"
@@ -588,7 +588,13 @@ def overture_places(path: Path, box=None) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------------------------------------- layers
-def apply_overture(con, places: list[dict], release: str, box, city: list[dict]) -> dict:
+def on_file(con, ids: list[str]) -> set[str]:
+    """Those of these venue ids the store has."""
+    return {r[0] for i in range(0, len(ids), 500) for r in con.execute(
+        f"SELECT venue_id FROM venues WHERE venue_id IN ({','.join('?' * len(ids[i:i + 500]))})", ids[i:i + 500])}
+
+
+def apply_overture(con, places: list[dict], release: str, box, city: list[dict], again: bool = False) -> dict:
     """Websites, phones and social links for matched venues (a venue's own website is never replaced; a website must
     carry the name, _site_fits) and new venues for confident, open places with such a website that resemble no venue
     near them, inside an OpenStreetMap tile already loaded (else the tile's later load would duplicate them). Where
@@ -598,6 +604,8 @@ def apply_overture(con, places: list[dict], release: str, box, city: list[dict])
     of a resembling name within TWIN_M; a page whose path names the venue on another own host is its website; a
     social or directory page on file is replaced (website_prev keeps it for undo); shared place words do not make two
     names one (place_words); in New York City a corroborated place without an own website is added without one.
+    again (2026-12-25): the layer lay here before, so it only adds venues and fills blanks; also a social or directory
+    page stays (the site finder looks for a better one and reads it). A venue on file is never written over.
     Caller commits."""
     pad = DUP_M / 111_000            # a venue just across the box's edge is still a duplicate (per-tile runs)
     near = (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad)
@@ -612,6 +620,7 @@ def apply_overture(con, places: list[dict], release: str, box, city: list[dict])
            "socials": 0, "added": 0, "added_no_site": 0, "dup_skipped": 0, "uncorroborated": 0, "unloaded_tile": 0,
            "added_open": 0, "foreign_refused": 0, "far_refused": 0, "non_venue": 0}
     geo = place_words(con, box)
+    there = on_file(con, ["overture/" + p["id"] for p in places])
     # (2026-12-06) a site `jobs relay-swaps` took off a venue is never lent to it again (venue_facts website_refused,
     # layer 'repair': not a layer's fact, so no undo or relay restore drops it)
     refused = {(r[0], r[1]) for r in con.execute("SELECT venue_id, value FROM venue_facts WHERE field='website_refused'")}
@@ -643,6 +652,8 @@ def apply_overture(con, places: list[dict], release: str, box, city: list[dict])
             # none, or only a social / directory page (kept in website_prev); a schemeless own site is still own
             # (an own site on file is never replaced here). (2026-12-06) A page on file is replaced only by a site
             # whose stored pages do not place it far from the venue (far_by_pages, the rule of `jobs wrong-site`)
+            if again and old:
+                site = None
             if site and old and not _own_site(old if "//" in old else "http://" + old) and \
                     far_by_pages(con, v, site):
                 out["far_refused"] += 1
@@ -664,7 +675,7 @@ def apply_overture(con, places: list[dict], release: str, box, city: list[dict])
                 _fact(con, v["venue_id"], "socials", json.dumps(p["socials"][:4]), "overture", release, ref)
                 out["socials"] += 1
             continue
-        if p["conf"] < NEW_MIN_CONF or not p["open"] or p["cat"] not in AMENITY:
+        if "overture/" + p["id"] in there or p["conf"] < NEW_MIN_CONF or not p["open"] or p["cat"] not in AMENITY:
             continue
         if non_venue_org(p["name"]):
             out["non_venue"] += 1         # (2026-12-06) an association, a tourism office, a festival: not a venue
@@ -851,8 +862,8 @@ def _in_nyc(box) -> bool:
 
 
 def run(box, dry_run: bool = False) -> dict:
-    """All three layers over the box, each replacing its previous run. Dry run: everything inside one transaction
-    that is rolled back."""
+    """All three layers over the box; Overture's only adds and fills blanks (apply_overture `again`), the city lists'
+    facts are replaced. Dry run: everything inside one transaction that is rolled back."""
     con = store.connect()
     t0, out = time.monotonic(), {}
     s, w, n, e = box
@@ -865,9 +876,7 @@ def run(box, dry_run: bool = False) -> dict:
     dohmh, sla = (dohmh_rows(), sla_rows()) if nyc else ([], [])
     today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
     try:
-        out["overture"] = {"undo": undo(con, "overture", box), **apply_overture(con, places, rel, box, dohmh), "release": rel}
-        from . import site_finder as _sf     # (2026-12-14) the finder's verified sites / names over a stale record
-        out["overture"]["pins_kept"] = _sf.reapply_pins(con, box)
+        out["overture"] = {**apply_overture(con, places, rel, box, dohmh, again=True), "release": rel}
         if nyc:
             out["dohmh"] = {"undo": undo(con, "dohmh", box), **apply_dohmh(con, dohmh, today, box), "release": today}
             out["sla"] = {"undo": undo(con, "sla", box), **apply_sla(con, sla, today, box), "release": today}
@@ -928,10 +937,11 @@ class _Deferred:
             self.since = None
 
 
-def apply_tile(con, tile: str, gone: bool = True) -> dict:
-    """The layers over one loaded map tile, replacing their previous run there. Downloads, parsing and matching run
-    outside any write transaction; each layer's undo and its writes are short transactions of their own (`lock_s`:
-    the longest). Between the undo and the writes the tile shows the map's own data for a moment."""
+def apply_tile(con, tile: str) -> dict:
+    """The layers over one loaded map tile. (2026-12-25, docs/DECISIONS.md "A re-lay only adds") Over a tile laid before
+    they add venues and fill blanks: no venue is removed, no name, address or website on file changes. The city lists'
+    facts are replaced. Downloads, parsing and matching run outside any write transaction; each layer's writes are a
+    short transaction of their own (`lock_s`: the longest)."""
     box = V.tile_bounds(tile)
     t0 = time.monotonic()
     with _cli_slots:
@@ -944,21 +954,20 @@ def apply_tile(con, tile: str, gone: bool = True) -> dict:
     today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
     own = (box[0], box[1], box[2] - 1e-9, box[3] - 1e-9)    # undo is inclusive; a tile owns its south and west edges
     # (2026-12-14, atlas/fsq.py) Foursquare OS Places after Overture, from the local US extract when one is on disk:
-    # it fills only what OSM and Overture left (replaced in its own swap after Overture's writes)
+    # it fills only what OSM and Overture left
     from . import fsq as _fsq
     fsq_rel = _fsq.latest_local() if FSQ_AUTO else None
     d = _Deferred(con)
     try:
         t = time.monotonic()
-        # (review) the city lists' facts on every tile: Overture's undo has just dropped the venues some of them are about
-        out = {"undo": {x: undo(con, x, own, gone or x != "overture") for x in (LAYERS if nyc else ("overture",))}}
+        again = con.execute("SELECT 1 FROM venue_facts WHERE layer IN ('overture','fsq') AND venue_id IN (SELECT venue_id "
+                            "FROM venues WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?) LIMIT 1",
+                            (own[0], own[2], own[1], own[3])).fetchone() is not None
+        out = {"undo": {x: undo(con, x, own) for x in (("dohmh", "sla") if nyc else ())}}
         con.commit()
         d.lock_s = time.monotonic() - t
-        out["overture"] = apply_overture(d, places, rel, box, dohmh)
+        out["overture"] = apply_overture(d, places, rel, box, dohmh, again)
         d.flush()
-        from . import site_finder as _sf     # (2026-12-14) the finder's verified sites / names over a stale record
-        out["overture"]["pins_kept"] = _sf.reapply_pins(con, own)
-        con.commit()
         if nyc:
             out["dohmh"] = apply_dohmh(d, dohmh, today, box)
             d.flush()
@@ -970,8 +979,7 @@ def apply_tile(con, tile: str, gone: bool = True) -> dict:
         con.rollback()
         raise
     if fsq_rel:
-        # its own short transaction: the tile's previous Foursquare run replaced in one swap (fsq.replace_tile)
-        out["fsq"] = _fsq.replace_tile(con, tile, fsq_rel)
+        out["fsq"] = _fsq.apply_tile(con, tile, fsq_rel, again=again)     # (its own short transaction)
     return {**out, "release": rel, "fetch_s": round(t1 - t0, 2), "apply_s": round(time.monotonic() - t1, 2),
             "lock_s": round(d.lock_s, 3)}
 
@@ -1001,7 +1009,7 @@ def ensure_tiles(tiles, check_wall_s: float = CHECK_WALL_S) -> dict:
                     (mk.get("status") != "ok" and _age_s(mk.get("at")) > RETRY_S)
                 if due:
                     try:
-                        out["applied"][t] = apply_tile(con, t, gone=not out["applied"])
+                        out["applied"][t] = apply_tile(con, t)
                     except Exception as ex:  # noqa: BLE001 - the map works without the layers
                         err = store.err(ex)[:200]
                         out["failed"][t] = err
@@ -1076,8 +1084,25 @@ def lander_stub(raw: str | None) -> bool:
 
 CLOSED = re.compile(r"permanently closed|closed permanently|(?:have|has) (?:officially )?closed (?:our|its) doors|"
                     r"closed for good", re.I)
-SPAM = re.compile(r"\b(?:slots?|casinos?|togel|judi|gacor|poker|baccarat|sbobet|maxwin|jackpot|sportsbook|betting|"
-                  r"bandar|situs|deposit|escort|viagra|cialis|replica|payday loans?)\b", re.I)
+_SPAM_WORDS = (r"slots?|casinos?|togel|judi|gacor|poker|baccarat|sbobet|maxwin|jackpot|sportsbook|betting|"
+               r"bandar|situs|deposit|escort|viagra|cialis|replica|payday loans?")
+SPAM = re.compile(rf"\b(?:{_SPAM_WORDS})\b", re.I)
+# (2026-12-25, docs/DECISIONS.md "A hijacked site") more of the same words, and phrases no restaurant prints in Chinese,
+# Thai, Russian, Korean and Japanese (betting, slots, lottery, casino names): one of those is enough
+_HIJACK = re.compile(rf"\b(?:{_SPAM_WORDS}|slot777|slot88|roulette|jackpots|sportsbooks|escorts|bitcoin|porn|glücksspiel\w*)\b", re.I)
+_HIJACK_PHRASE = re.compile("博彩|娱乐城|娛樂城|棋牌|彩票|老虎机|老虎機|百家乐|百家樂|王者信用|信用网|投注|开户|真人视讯|体育平台|"
+                            "สล็อต|บาคาร่า|คาสิโน|เว็บตรง|แทงบอล|หวย|казино|카지노|토토사이트|바카라|オンラインカジノ")
+
+
+def hijacked(text: str | None) -> bool:
+    """The page is gambling or drug spam now: three of those words, or one foreign phrase, and not one word a place to eat
+    or drink prints (discover._HOSPITALITY). Spam hidden in a restaurant's own page is not it. Pure."""
+    from . import discover
+    t = text or ""
+    return bool(_HIJACK_PHRASE.search(t) or len({w.lower() for w in _HIJACK.findall(t)}) >= 3) and \
+        not discover._HOSPITALITY.search(t)
+
+
 from ..livefetch import BOT_WALL, UNREACHED_RETRY_D, said  # noqa: E402  (one list: the fetcher refuses a challenge page by its title)
 
 
@@ -1193,7 +1218,8 @@ def unusable(p, url: str) -> str | None:
         return "fail:blocked"
     if PARKED.search(head) or (len(text) < 1000 and re.search(r"\bcoming soon\b", head, re.I)) or lander_stub(raw):
         return "fail:parked"
-    if len(set(x.lower() for x in SPAM.findall(f"{title} {text[:5000]}"))) >= 3:
+    if len(set(x.lower() for x in SPAM.findall(f"{title} {text[:5000]}"))) >= 3 or \
+            hijacked(f"{title} {text}"):
         return "fail:spam"
     if CLOSED.search(text[:3000]):
         return "fail:closed"
@@ -1602,6 +1628,9 @@ def _in_tiles(con, tiles, sql: str, args=()):
         yield from con.execute(sql + " lat>=? AND lat<? AND lon>=? AND lon<?", (*args, s, n, w, e))
 
 
+_LAID = (*LAYERS, "fsq")
+
+
 def snapshot(con, tiles) -> dict:
     """What a relay can change in these tiles: every venue's website, the layer-added venues, the layers' facts, the
     tiles' run state. The ring of tiles around them too: a record lends to a venue up to DUP_M across a tile's edge."""
@@ -1613,19 +1642,22 @@ def snapshot(con, tiles) -> dict:
     facts = []
     for i in range(0, len(ids), 500):
         c = ids[i:i + 500]
-        facts += [list(r) for r in con.execute(f"SELECT * FROM venue_facts WHERE layer IN ({','.join('?' * len(LAYERS))}) "
-                                               f"AND venue_id IN ({','.join('?' * len(c))})", (*LAYERS, *c))]
+        facts += [list(r) for r in con.execute(f"SELECT * FROM venue_facts WHERE layer IN ({','.join('?' * len(_LAID))}) "
+                                               f"AND venue_id IN ({','.join('?' * len(c))})", (*_LAID, *c))]
     meta = {t: (r[0] if r else None) for t in meta_tiles
             for r in [con.execute("SELECT v FROM meta WHERE k=?", (f"layers:{t}",)).fetchone()]}
     return {"tiles": list(tiles), "websites": {r["venue_id"]: r["website"] for r in rows},
-            "added": [r for r in rows if r["source"] == "overture"], "facts": facts, "meta": meta}
+            "added": [r for r in rows if r["source"] in _LAID], "facts": facts, "meta": meta, "layers": _LAID}
 
 
 def restore(con, snap: dict) -> dict:
     """Put the tiles back as `snapshot` saw them (a venue added since that a deal now hangs on stays). Caller commits."""
     tiles, keep = snap["tiles"], {r["venue_id"] for r in snap["added"]}
-    gone = [r[0] for r in _in_tiles(con, tiles, "SELECT venue_id FROM venues WHERE source='overture' AND") if r[0] not in keep]
-    held = {r[0] for r in con.execute("SELECT DISTINCT venue_id FROM deals WHERE venue_id LIKE 'overture/%'")}
+    laid = snap.get("layers", LAYERS)            # a log from before 2026-12-25 holds nothing of Foursquare's: left alone
+    gone = [r[0] for r in _in_tiles(con, tiles, "SELECT venue_id, source FROM venues WHERE source IN ('overture','fsq') AND")
+            if r[1] in laid and r[0] not in keep]
+    held = {r[0] for r in con.execute("SELECT DISTINCT venue_id FROM deals WHERE venue_id LIKE 'overture/%' OR "
+                                      "venue_id LIKE 'fsq/%'")}
     n_del = 0
     for vid in gone:
         if vid not in held:
@@ -1640,8 +1672,8 @@ def restore(con, snap: dict) -> dict:
     ids = list(snap["websites"]) + gone
     for i in range(0, len(ids), 500):
         c = ids[i:i + 500]
-        con.execute(f"DELETE FROM venue_facts WHERE layer IN ({','.join('?' * len(LAYERS))}) AND venue_id IN "
-                    f"({','.join('?' * len(c))})", (*LAYERS, *c))
+        con.execute(f"DELETE FROM venue_facts WHERE layer IN ({','.join('?' * len(laid))}) AND venue_id IN "
+                    f"({','.join('?' * len(c))})", (*laid, *c))
     con.executemany("INSERT OR REPLACE INTO venue_facts VALUES (?,?,?,?,?,?,?)", [tuple(f) for f in snap["facts"]])
     for t, v in snap["meta"].items():
         con.execute("DELETE FROM meta WHERE k=?", (f"layers:{t}",)) if v is None else \

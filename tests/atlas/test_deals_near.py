@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_search as T  # noqa: E402  (its stubs and helpers; registers the temp DB before atlas is imported)
 
 from dealfinder import public as V  # noqa: E402
-from dealfinder.atlas import intent, ontology  # noqa: E402
+from dealfinder.atlas import intent, ontology, store  # noqa: E402
 
 S = T.S
 HERE = (37.2000, -93.3000)           # an area of this file's own
@@ -72,6 +72,29 @@ def test_an_allergy_word_is_answered_never_dropped_in_silence():
     assert "not said to be dairy free" in V.deals_near_v2(next_=n["next"])["deals"][0]["label"]
 
 
+def test_a_page_joined_from_several_engine_answers_is_near_first_as_a_whole():
+    """(#557) with on_now the engine is read again and again: a far row leading one answer stood above the next one's near
+    rows. An asked radius keeps the engine's order."""
+    real = S.search
+
+    def search(*a, **k):
+        out = real(*a, **k)
+        d = (out["deals"] or [{}])[0]
+        if d.get("id") == ID_HH:                 # an answer that leads with it holds only it, twelve miles away
+            out = {**out, "deals": [{**d, "venue": {**d["venue"], "distance_m": 20000}}]}
+        return out
+    S.search = search
+    try:
+        got = []
+        for k in ({}, {"radius_mi": 25}):
+            ids = [d["id"] for d in V.deals_near_v2(near=NEAR, at=AT, filter={"on_now": True}, **k)["deals"]]
+            assert len(ids) > 1, ids
+            got.append(ids.index(ID_HH))
+    finally:
+        S.search = real
+    assert got == [len(ids) - 1, 0], got
+
+
 def test_a_diet_tag_copied_from_the_venue_never_makes_a_deal_fit():
     # the map says the place has gluten free food; its half-price pizza does not. Every way to ask, now and on another day
     here = (38.4000, -95.3000)
@@ -118,7 +141,7 @@ def test_filter_audience_is_the_group_ask():
     assert "app or rewards" not in q["say"] and "military" in q["say"].lower(), q["say"]
     # what is logged about the asks above names no group
     from dealfinder.atlas import search as S
-    S.flush_writes()
+    T.S.flush_writes()
     kept = " ".join(str(tuple(r)) for t in ("requests", "demand_cell", "seen") for r in T.con.execute(f"SELECT * FROM {t}")).lower()
     assert "milit" not in kept and "teacher" not in kept, kept
     msg = err(filter={"audience": ["plumbers"]}, **at)
@@ -249,6 +272,62 @@ def test_filter_place_kind_chain_avoid_and_errors():
     assert "Did you mean food" in err(near=NEAR, filter={"foood": ["taco"]})
     assert "unknown venue_kind" in err(near=NEAR, filter={"venue_kind": ["casino"]})
     assert "radius_mi must be between 0.1 and 25" in err(near=NEAR, radius_mi=30)
+
+
+def test_avoid_takes_foods_as_the_words_do():
+    """A food in filter.avoid is left out as "allergic to X" is: same rows, same note; an allergy never becomes another diet."""
+    pick = lambda a: (ids(a), a.get("diet_note"), [d.get("not_said") for d in a.get("deals") or []])  # noqa: E731
+    for food in ("dairy", "peanuts", "beef", "shellfish", "okra", "milk products"):
+        got = near(filter={"avoid": [food]})
+        assert got.get("diet_note") and pick(got) == pick(near(q=f"allergic to {food}")), (food, pick(got))
+        assert any(food in x for x in got["trace"]["read_as"]), got["trace"]
+    assert pick(near(filter={"avoid": ["gluten"]})) == pick(near(q="gluten free"))
+    assert ID_BURG in ids(near()) and ID_BURG not in ids(near(filter={"avoid": ["beef"]}))
+    for q in ("burger bus", "dinner"):                 # beside a name or a wish, and `next` sends back what was sent
+        got = near(q=q, filter={"avoid": ["gluten"]}, limit=1)
+        assert pick(got) == pick(near(q=f"{q} gluten free", limit=1)), q
+        assert "next" not in got or (got["next"]["q"], got["next"]["filter"]) == (q, {"avoid": ["gluten"]}), got["next"]
+    for f in ({"diet": ["nut free"]}, {"diet": "nut-free"}, {"food": ["nut free"]}, {"allergies": ["nuts"]}, {"allergies": "nuts"}):
+        got = near(filter=f)
+        assert pick(got) == pick(near(filter={"avoid": ["nut"]})), (f, pick(got))
+        assert "gluten" not in str(got["trace"]) + got["say"] and any("read as avoid" in x for x in got["trace"]["read_as"]), got["trace"]
+    assert "could not check these deals for okra" in near(filter={"avoid": ["okra"]})["say"]
+    assert pick(near(filter={"allergies": ["none"]})) == pick(near(filter={}))
+    both = near(filter={"avoid": ["min_spend", "dairy"]})
+    assert both["trace"]["query"]["avoid"] == ["min_spend"] and ID_MIN not in ids(both) and "dairy free" in both["diet_note"]
+    assert "unknown avoid" in err(near=NEAR, filter={"avoid": ["min_spendd"]})
+    # (review of #542) a shape we do not read is refused, never dropped; a food is no slip of a condition
+    for v in ({"peanuts": True}, [{"name": "peanuts"}], ["peanuts", {"name": "milk"}], 3):
+        assert "allergies" in err(near=NEAR, filter={"allergies": v}), v
+    for f in ({"avoid": ["cod"]}, {"allergies": ["cod"]}):
+        assert pick(near(filter=f)) == pick(near(q="allergic to cod")), f
+    assert near(filter={"avoid": ["code"]})["trace"]["query"]["avoid"] == ["code"] and "unknown avoid" in err(near=NEAR, filter={"avoid": ["codes"]})
+    from dealfinder.atlas import query as Q
+    try:
+        Q.validate({"near": {"lat": HERE[0], "lon": HERE[1]}, "diet": ["nut free"]})
+        raise AssertionError("nut free is no diet id")
+    except ValueError as e:
+        assert "closest" not in str(e), e
+
+
+def test_a_food_to_avoid_is_never_logged():
+    """/privacy: the request log holds a fixed list's words and nothing on a person's health. No table keeps the food."""
+    for f in ({"avoid": ["zzlupin", "peanut"]}, {"allergies": ["zzlupin"]}, {"avoid": ["gluten"]}):
+        near(filter=f)
+    T.S.flush_writes()
+    con = store.connect()
+    assert con.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+    rows = [r[0] or "" for r in con.execute("SELECT intent FROM requests")]
+    assert not [r for r in rows if "peanut" in r or "gluten" in r], rows
+    assert not [x for x in con.iterdump() if "zzlupin" in x]
+
+def test_a_list_sent_as_text_is_read_as_the_list():
+    """(2026-12-24, Haiku 5.5) '["lunch"]' beside filter or in it: read, not refused, and said."""
+    for k, v in (("daypart", ["dinner"]), ("food", ["cheeseburger"]), ("avoid", ["min_spend", "dairy"]), ("diet", ["vegan"])):
+        want = near(filter={k: v})
+        for got in (near(filter={k: json.dumps(v)}), near(loose_filter={k: json.dumps(v)})):
+            assert (ids(got), got["trace"]["query"].get(k), got.get("diet_note")) == (ids(want), want["trace"]["query"].get(k), want.get("diet_note")), k
+            assert any("JSON text" in x for x in got["trace"]["read_as"]), got["trace"]
 
 
 def test_weaker_models_slips_are_read_not_refused():
@@ -413,6 +492,49 @@ def test_asks_for_now_name_a_time():
     assert not now("anything still open")["leftover"] and not now("tacos rn")["leftover"]     # not the bar "The Still"
     for q in ("dinner", "open bar", "rn discount", "happy hour", "the still"):
         assert not now(q)["says_now"], q
+
+
+def test_a_couples_ask_is_a_closed_list():
+    from datetime import datetime
+    two = lambda q: intent.parse(q, datetime(2026, 12, 28, 18))["for_two"]  # noqa: E731
+    for q in ("date night", "date night dinner", "romantic dinner", "romantic dinner for two", "romantic meal tonight", "anniversary dinner", "table for two", "dinner for 2",
+              "dinner with my wife", "dinner with my partner near me", "date night deals", "date night dinner in Greensboro"):
+        assert two(q), q
+    for q in ("a couple of tacos", "pizza for two", "Candlelight Tavern", "not romantic, just dinner", "date night for 6", "dinner for 2 or more",
+              "dinner for two under $40", "table for two and a high chair", "dinner for two hours", "dinner with my wife and kids", "date night sushi",
+              "drinks date night", "lunch for two, cheap", "2 for $20", "date shake", "date night at Applebee's", "candlelit dinner", "dinner"):
+        assert not two(q), q
+
+
+def test_a_couples_ask_moves_only_plainly_wrong_rows_down():
+    from datetime import datetime
+    from dealfinder.atlas import rank as R, search as S
+    row = lambda t, k=None: {"title": t, "brand_key": k, "venue": {"name": "X"}, "tags": {}}  # noqa: E731
+    assert [R.wrong_for_two(r) for r in (row("Kids eat free on Mondays"), row("Family feast for 4 for $40"), row("$64.99 fall family deal", "chuck e cheese"),
+            row("$5 burger", "mcdonalds"), row("Two entrees for $25"), row("Dinner for two for $45"), row("$5 burger", "applebees"))] == \
+        [True, True, True, True, False, False, False]
+    # (review of #541) real dinners for two that went last
+    for t in ("Sunday 3-course family-style dinner for 2 for $70; bottle of Il Fornaio wine add-on $30", "Date night combo for $21.75: 2 slices, 2 drinks",
+              "Sunday family-style dinner for two $68, four $136 or six $204, with a bottle of wine", "Family-style Sunday supper $30"):
+        assert not R.wrong_for_two(row(t)), t
+    assert not R.wrong_for_two(row("Date night: 2 burgers, 2 shakes $12", "mcdonalds"))
+    assert R.wrong_for_two(row("Family deal: $30 for 2 large pizzas")) and R.wrong_for_two(row("Kids meals for 2 hours, $5"))
+    real, moved = R.wrong_for_two, "ABC"
+    pt, now = {"lat": LATE[0], "lon": LATE[1]}, T.on_weekday(LATE, 2, 18)
+    run, S.search = S.search, lambda *a, **k: run(*a, **{**k, "_now": now})
+    try:
+        for q, on in (("dinner", False), ("date night dinner", True), ("romantic dinner", True)):
+            R.wrong_for_two = lambda d: False
+            was = V.deals_near_v2(near=pt, q=q)
+            R.wrong_for_two = lambda d: d["venue"]["name"][0] in moved
+            o = V.deals_near_v2(near=pt, q=q)
+            ids, before = [d["id"] for d in o["deals"]], [d["id"] for d in was["deals"]]
+            wrong = {d["id"] for d in was["deals"] if d["venue"]["name"][0] in moved}
+            assert wrong and ids == (sorted(before, key=lambda i: i in wrong) if on else before), (q, before, ids)
+            assert on or o["say"] == was["say"]
+            assert not on or not o["say"].startswith("No ") and "The last" not in o["say"], o["say"]
+    finally:
+        S.search, R.wrong_for_two = run, real
 
 
 def test_a_late_evening_is_filled_with_other_days():

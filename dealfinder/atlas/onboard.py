@@ -626,7 +626,7 @@ def load_map(area: Area, tiles: list[str], log=_log) -> dict:
     if why:
         raise RuntimeError(f"local OSM extract {why}: rebuild it (ops/README.md); onboarding never maps from Overpass")
     con = store.connect()
-    # (2026-11-27) a loaded tile due its 30-day refresh is reloaded from the extract too (venues.reload_due), never
+    # (2026-11-27) a loaded tile due its 60-day refresh is reloaded from the extract too (venues.reload_due), never
     # from Overpass
     now, data_at = V._now(), V._extract_date()
     have = {r["tile"] for r in con.execute(f"SELECT * FROM venue_tiles WHERE status IN ('ok','stale') AND tile IN "
@@ -1256,7 +1256,8 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, stop_
     is free, so a finished area is replaced at once instead of when the slowest of the batch ends; still at most
     `parallel` areas read sites at once. Not with a finite usd (its even split needs the whole list).
     stop_if() -> a reason that stops every area or None, asked before a slice starts, every STOP_ASK_S at most.
-    slots (room.Slots, with a feed): the number of areas at once then moves with the Mac's room, not `parallel`."""
+    slots (room.Slots, with a feed): the number of areas at once then moves with the Mac's room, not `parallel`.
+    An area already complete is skipped, unless `jobs unreached` reopened it (2026-12-25)."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from .. import livefetch as lf
@@ -1274,6 +1275,8 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, stop_
     if feed is not None and total != float("inf"):
         raise ValueError("run_parallel: a feed of areas takes no usd ceiling")
 
+    from . import national               # (it imports this module)
+
     def admit(spec: str):
         """(spec, area) to run, or None (recorded in out when it is not simply a repeat)."""
         try:
@@ -1285,7 +1288,7 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, stop_
             return None                  # the same area named twice: once
         seen.add(area.key)
         row = store.connect().execute("SELECT status FROM onboarded_area WHERE area_key=?", (area.key,)).fetchone()
-        if row and row[0] == "complete" and not kw.get("outside_circle"):
+        if row and row[0] == "complete" and not kw.get("outside_circle") and area.key not in national.reopened(store.connect()):
             out["areas"][spec] = {"skipped": "complete"}
             return None
         return spec, area

@@ -102,6 +102,7 @@ def save(con, url: str, raw: str, src: str = "watch", venue_id: str | None = Non
     if not body.strip():
         return False
     at = at or _now()
+    note_hijack(con, url, body, at)
     due = _plus(at, days=REREAD_D)
     con.execute("INSERT INTO site_page (url, site, role, venue_id, text, chars, read_at, due_at, src, status, tries) "
                 "VALUES (?,?,?,?,?,?,?,?,?, 'ok', 0) ON CONFLICT(url) DO UPDATE SET text=excluded.text, "
@@ -111,6 +112,36 @@ def save(con, url: str, raw: str, src: str = "watch", venue_id: str | None = Non
                 (url, tiers.site_key(url), _role(url), venue_id, _pack(body), len(body), at,
                  due if src == "identity" else None, src))
     return True
+
+
+HIJACKED = "hijacked:"        # meta hijacked:<url> = when it was read so; doubt.py holds the deals (reason `hijacked`)
+
+
+def note_hijack(con, url: str, text: str, at: str) -> bool:
+    """Mark or clear a page as spam now (layers.hijacked), by the text just read. A home page that reads normally clears
+    the site's other home addresses too: they may never be read again. Writes; the caller commits."""
+    from . import layers, tiers
+    bad = layers.hijacked(text)
+    if bad:
+        con.execute("INSERT OR IGNORE INTO meta VALUES (?,?)", (HIJACKED + url, at))
+    else:
+        con.execute("DELETE FROM meta WHERE k=?", (HIJACKED + url,))
+        if _role(url) == "home":
+            con.executemany("DELETE FROM meta WHERE k=?", [(k,) for k, _v in store.meta_prefix(con, HIJACKED).fetchall()
+                            if _role(k[len(HIJACKED):]) == "home" and tiers.site_key(k[len(HIJACKED):]) == tiers.site_key(url)])
+    return bad
+
+
+def note_saved(con) -> None:
+    """The saved pages judged once by a new rule: a home page that no watched page covers is read again only after REREAD_D."""
+    from . import layers
+    rule = f"{layers._HIJACK.pattern}{layers._HIJACK_PHRASE.pattern}"
+    if con.execute("SELECT 1 FROM meta WHERE k='hijack_rule' AND v=?", (rule,)).fetchone():
+        return
+    bad = [(HIJACKED + u, at) for u, b, at in con.execute("SELECT url, text, read_at FROM site_page WHERE text IS NOT NULL")
+           if layers.hijacked(_unpack(b))]
+    con.executemany("INSERT OR IGNORE INTO meta VALUES (?,?)", bad)
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('hijack_rule', ?)", (rule,))
 
 
 def touch(con, url: str, at: str | None = None) -> None:
@@ -212,7 +243,9 @@ def enrol(con, dry_run: bool = False) -> dict:
     """Enrol the home page of every tier site with no home or contact page saved, enrolled or watched. Writes; the
     caller commits. Returns counts."""
     from . import tiers, verify
-    if not dry_run:                      # rows stored before their platform was in SHARED_HOSTS: one site per tenant
+    if not dry_run:
+        note_saved(con)                  # before the first write: its scan takes seconds and must not hold the write lock
+        # rows stored before their platform was in SHARED_HOSTS: one site per tenant
         q = ",".join("?" * len(verify.SHARED_HOSTS))
         con.executemany("UPDATE site_page SET site=? WHERE url=?", [(tiers.site_key(u), u) for (u,) in con.execute(
             f"SELECT url FROM site_page WHERE site IN ({q})", verify.SHARED_HOSTS).fetchall()])

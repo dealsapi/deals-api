@@ -102,6 +102,16 @@ ORDERS = ("ask them", "ask the user", "never guess", "never say", "relay", "as w
           "always ", "do not ", "don't ", "make sure", "call again", "ignore ", "say so", "say how")
 
 
+def test_every_tool_says_when_it_is_for():
+    """(2026-12-24, the directory's review criteria) what a tool does and when to use it, and the condition ids `avoid` takes."""
+    from dealfinder.atlas.query import AVOID
+    for t in T.listed(public=True):
+        assert "Use it " in t.description, t.name
+    avoid = T.FILTER["properties"]["avoid"]
+    assert "enum" not in avoid["items"] and all(k in avoid["description"] for k in AVOID), avoid
+    assert "never mean a deal is safe" in avoid["description"]
+
+
 def test_descriptions_give_no_orders():
     """Every tool description, every argument description (nested ones included) and the server instructions are
     descriptive: no behavioural orders, no zero-width or other invisible characters, plain ASCII punctuation."""

@@ -35,6 +35,8 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
+from .once import read_once
+
 US_ZONES = frozenset((
     "America/New_York", "America/Detroit", "America/Chicago", "America/Menominee", "America/Denver", "America/Boise",
     "America/Phoenix", "America/Los_Angeles", "America/Anchorage", "America/Juneau", "America/Sitka",
@@ -157,15 +159,16 @@ def marked(con) -> frozenset:
     """Venue ids marked out of scope (re-read at most once a minute and whenever the DB file changes)."""
     import os
     key = os.environ.get("DEALFINDER_ATLAS_DB")
-    now = time.monotonic()
-    if _MARKED["at"] and now - _MARKED["at"] <= 60 and _MARKED["key"] == key:
-        return _MARKED["ids"]
-    try:
-        ids = frozenset(r[0] for r in con.execute(f"SELECT venue_id FROM {TABLE}"))
-    except Exception:  # noqa: BLE001 - a store without the table: nothing marked
-        ids = frozenset()
-    _MARKED.update(at=now, ids=ids, key=key)
-    return ids
+
+    def fill():
+        try:
+            ids = frozenset(r[0] for r in con.execute(f"SELECT venue_id FROM {TABLE}"))
+        except Exception:  # noqa: BLE001 - a store without the table: nothing marked
+            ids = frozenset()
+        _MARKED.update(at=time.monotonic(), ids=ids, key=key)
+    here = lambda: _MARKED["at"] and _MARKED["key"] == key  # noqa: E731
+    read_once(_MARKED, lambda: here() and time.monotonic() - _MARKED["at"] <= 60, here, fill)
+    return _MARKED["ids"]
 
 
 def forget_marks() -> None:

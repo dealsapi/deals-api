@@ -378,7 +378,7 @@ def test_rebrand_found_under_the_new_name_renames_and_pins_and_undo_restores():
     """Crust & Brew: the map's "Crust Pizzeria" holds a stale site (another branch's page); Overture's record at the
     same spot is "Crust & Brew" with the same stale site. The new name's domain is guessed, its page names the new name
     and prints the venue's street: found, applied with a rename. A map reload that still gives the old name and old
-    site keeps the new ones (keep_pins); an Overture re-add keeps them too (reapply_pins); undo gives both back."""
+    site keeps the new ones (keep_pins); undo gives both back."""
     con = fresh([("way/1", "Crust Pizzeria", LAT, LON, "http://crustpizzeria.com/carmel-valley", CRUST_ADDR)],
                 overture=[("ovt-c", "Crust & Brew", LAT + 0.00005, LON, ["http://crustpizzeria.com/carmel-valley"], "open")],
                 dns=["crustandbrew.com", "crustpizzeria.com"])
@@ -414,11 +414,6 @@ def test_rebrand_found_under_the_new_name_renames_and_pins_and_undo_restores():
     row2 = {"venue_id": "way/1", "name": "Crust Pizzeria", "website": "https://crustbrewsd.com"}
     F.keep_pins(con, [row2])
     assert row2["website"] == "https://crustbrewsd.com"
-    # an Overture re-add put the stale site and old name back: reapply_pins restores the finder's
-    con.execute("UPDATE venues SET website='http://crustpizzeria.com/carmel-valley', name='Crust Pizzeria' WHERE venue_id='way/1'")
-    assert F.reapply_pins(con, (LAT - 0.01, LON - 0.01, LAT + 0.01, LON + 0.01)) == 2
-    assert tuple(con.execute("SELECT name, website FROM venues WHERE venue_id='way/1'").fetchone()) == \
-        ("Crust & Brew", "https://crustandbrew.com/")
     F.undo(con)
     assert tuple(con.execute("SELECT name, website FROM venues WHERE venue_id='way/1'").fetchone()) == \
         ("Crust Pizzeria", "http://crustpizzeria.com/carmel-valley")
@@ -781,6 +776,43 @@ def test_undo_never_reverts_more_than_it_was_asked_to():
         assert F.cli(ap.parse_args(["find-sites", "--undo", "--no-backup", "--all-areas"])) == 0 and left() == 0
     finally:
         onboard.LOCK = saved
+
+def test_a_name_that_only_says_the_kind_of_place_must_be_on_the_site_whole():
+    """(2026-12-25) China A Go Go Chinese, Hawaiian & Sushi, at Sushi House's address, was taken for it on "sushi"."""
+    ok = lambda name, url, title: F.name_agrees({"name": name}, url, url, f"<title>{title}</title>")
+    assert not ok("Sushi House", "http://menus.example/gogoe/", "China A Go Go Chinese, Hawaiian & Sushi")
+    assert ok("Sushi House", "http://menus.example/sushi/", "Sushi House | Las Vegas")
+    assert ok("The Pizza House", "https://pizzahousenj.example/", "Home")
+    assert not ok("Thai Kitchen", "https://bangkokthai.example/", "Bangkok Thai")
+    for name in ("Sports Bar & Grill", "The Tacos + Beer"):                    # as written, and with "and"
+        assert ok(name, "http://menus.example/x/", name) and ok(name, "http://menus.example/x/", name.replace("&", "and"))
+    assert ok("Tacos & Beer", "https://tacosandbeer.example/", "Home")
+    assert ok("Crust Pizzeria", "https://crustandbrew.example/", "Home")       # "crust" names it: as before
+
+
+def test_a_foursquare_site_needs_the_name_and_the_street_or_phone():
+    """(2026-12-25) The Southern Pecan's website was dead and Foursquare held the new one. Its site is taken with the
+    street or phone on it (the record's own where the map has none), never on the town alone or for another name."""
+    from dealfinder.atlas import fsq
+    was = fsq.latest_local, fsq.places
+    recs = [("Southern Pecan", "http://newpecan.com", "6706 Phillips Place Ct, Rego Park, NY 11374", "7045550142"),
+            ("Hinoki", "http://hinoki.example.com", "9 Main St, Rego Park, NY 11374", None)]
+    fsq.latest_local = lambda: "2026-11-17"
+    fsq.places = lambda rel, tile: [dict(zip(("name", "website", "addr", "phone"), r), id=f"f{i}", lat=LAT, lon=LON)
+                                    for i, r in enumerate(recs) if tile == V.tile_of(LAT, LON)]
+    try:
+        for body, addr, found in (("Oysters at 6706 Phillips Place Court", "", 1), ("Call 704-555-0142", None, 1),
+                                  ("Oysters in Rego Park, NY 11374", "", 0), ("6706 Phillips Place Court", "12 Elm St", 0)):
+            con = fresh([("node/1", "Southern Pecan", LAT, LON, "http://oldpecan.com", addr)])
+            calls = []
+            L._factory = _fake_factory({"http://newpecan.com": (200, "https://newpecan.com/",
+                                                                _page("Southern Pecan", body))}, calls)
+            res = F.find(con, _rows(con, ["node/1"], "dead"), "New York, NY", wall_s=30)
+            assert res["counts"]["found"] == found, (body, addr, res["counts"])
+            assert not any("hinoki" in u for u in calls)
+            assert not found or res["found"][0]["method"] == "fsq:2026-11-17"
+    finally:
+        fsq.latest_local, fsq.places = was
 
 
 if __name__ == "__main__":

@@ -362,6 +362,15 @@ def test_the_backlog_is_made_due_and_undone():
     assert dump(con) == before
 
 
+def test_a_site_on_the_old_clock_is_due_when_its_30_days_are_over():
+    con = backlog_db()                                                 # (watch.save counts the 30 days from the write)
+    with names() as U:
+        assert U.due(con, now=iso(29)) == []
+        got = {r["url"].split("/")[2] for r in U.due(con, now=iso(31))}
+        assert {"up0.test", "up2.test", "up3.test", "gone.test"} <= got, got
+        assert not got & {"parked.test", "rule.test"}, got             # a page that was read, and robots.txt: never
+
+
 def test_sites_lost_to_redirects_are_made_due_once():
     con = backlog_db()
     for h, err in (("up0.test", "too many redirects"), ("rule.test", "too many redirects")):
@@ -493,6 +502,18 @@ def test_an_unknown_network_is_paced_as_one():
     with resolver({}):                                             # really no such name: nothing to pace
         assert asyncio.run(lf._net_key("gone.test")) is None
     lf.NET_PACE_S = pace
+
+
+def test_the_coverage_reports_repair_command_works():
+    from collections import Counter
+    from dealfinder.atlas import city_health, jobs
+    con = backlog_db()
+    con.execute("UPDATE onboarded_area SET area_key='census:2' WHERE area_key='small'")
+    con.commit()
+    cmd = [*city_health.cause("reachable", Counter())[1].split(), "--area", "census:2", "--apply"]      # as report() writes it
+    with names():
+        assert jobs.main([*cmd, "--no-backup", "--log", str(TMP / f"u{_n[0]}.jsonl")]) == 0
+    assert con.execute("SELECT interval_h FROM page_watch WHERE url='https://up4.test/'").fetchone()[0] == 0
 
 
 def test_an_unknown_area_is_an_error():

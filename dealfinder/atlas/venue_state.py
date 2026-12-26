@@ -49,6 +49,7 @@ import sqlite3
 import threading
 import time
 
+from .once import read_once
 from . import store
 
 STATES = ("deal_served", "chain_branch", "offer_wording_unconfirmed", "checked_none", "unreadable",
@@ -75,7 +76,6 @@ def enabled() -> bool:
 
 
 _IDX: dict = {"until": 0.0, "db": None, "hosts": {}}
-_IDX_LOCK = threading.Lock()
 
 
 _HOST = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/?#:@\s]+)(?=[/?#:]|$)")
@@ -100,11 +100,8 @@ def host_index(force: bool = False) -> dict:
     the current one (the serving process's refresher, search.refresh_indexes, so no ask pays for the rebuild)."""
     db = os.environ.get("DEALFINDER_ATLAS_DB")
     now = time.monotonic()
-    if not force and _IDX["until"] > now and _IDX["db"] == db:
-        return _IDX["hosts"]
-    with _IDX_LOCK:
-        if not force and _IDX["until"] > now and _IDX["db"] == db:
-            return _IDX["hosts"]
+
+    def fill():
         hosts: dict = {}
         try:
             con = store.connect()
@@ -138,7 +135,8 @@ def host_index(force: bool = False) -> dict:
         except sqlite3.Error:
             hosts = {}
         _IDX.update(until=now + INDEX_TTL_S, db=db, hosts=hosts)
-        return hosts
+    read_once(_IDX, lambda: not force and _IDX["until"] > now and _IDX["db"] == db, lambda: _IDX["until"] and _IDX["db"] == db, fill)
+    return _IDX["hosts"]
 
 
 def _resting_refusals(con, hosts: dict, now: float | None = None) -> None:
@@ -321,7 +319,6 @@ def around(c: dict[str, int], near: str, short: bool = False, compact: bool = Fa
 # ---------------------------------------------------------------- the nearest checked local deal
 
 _NEAR: dict = {"until": 0.0, "db": None, "grid": {}}
-_NEAR_LOCK = threading.Lock()
 NEAREST_MAX_M = 40_000           # (review of #99; 80 km before) about 25 mi, a half-hour drive: beyond it a "nearest
                                  # deal" is no help to the person, and on foot even this is a drive (said so)
 NEAREST_VENUES = 3               # venues with a served row read for the pick, nearest first
@@ -333,11 +330,8 @@ def _grid() -> dict:
     not `unserved`: where a checked local deal may be served. Rebuilt every INDEX_TTL_S."""
     db = os.environ.get("DEALFINDER_ATLAS_DB")
     now = time.monotonic()
-    if _NEAR["until"] > now and _NEAR["db"] == db:
-        return _NEAR["grid"]
-    with _NEAR_LOCK:
-        if _NEAR["until"] > now and _NEAR["db"] == db:
-            return _NEAR["grid"]
+
+    def fill():
         grid: dict = {}
         try:
             for vid, la, lo in store.connect().execute(
@@ -348,7 +342,8 @@ def _grid() -> dict:
         except sqlite3.Error:
             grid = {}
         _NEAR.update(until=now + INDEX_TTL_S, db=db, grid=grid)
-        return grid
+    read_once(_NEAR, lambda: _NEAR["until"] > now and _NEAR["db"] == db, lambda: _NEAR["until"] and _NEAR["db"] == db, fill)
+    return _NEAR["grid"]
 
 
 def nearest_candidates(lat: float, lon: float, beyond_m: float, skip: set, n: int = NEAREST_READS,

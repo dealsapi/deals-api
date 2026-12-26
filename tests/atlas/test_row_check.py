@@ -10,6 +10,7 @@ import _nomodel  # noqa: F401  first: no test reaches a model (tests/atlas/_nomo
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -33,7 +34,7 @@ def _no_socket(*a, **k):
 
 socket.create_connection = _no_socket
 
-from dealfinder.atlas import doubt, lineage, modelpool, not_deal as N, one_day, row_check as RC, store, unit_check as C  # noqa: E402
+from dealfinder.atlas import doubt, lineage, modelpool, national, not_deal as N, one_day, row_check as RC, store, unit_check as C  # noqa: E402
 from dealfinder.atlas import unit_read as R, writer  # noqa: E402
 
 SITE = "https://kettle.test/specials"
@@ -358,8 +359,40 @@ def test_a_row_with_no_price_or_discount_fails_without_a_model_call():
     ask = answer()
     got = RC.check_row(con, did, asker=ask)
     assert got["verdict"] == "fail" and got["facts"] == ["no_price_or_discount"] and not ask.calls, got
-    for t in ("Half-off wine on Wednesdays", "Kids eat free on Mondays", "25% off pizza", "Buy one, get one tacos"):
+    for t in ("Half-off wine on Wednesdays", "Kids eat free on Mondays", "25% off pizza", "Buy one, get one tacos",
+              "2-for-1 margaritas on Fridays", "2-4-1 draft beer daily", "Two-for-one burgers on Mondays", "2x1 house wine",
+              "Buy-one-get-one pizza", "2 house liquors for the price of 1", "2-for-1s on Fridays", "Tacos: 4 for 3"):
         assert RC.priced({"title": t, "items": [{"name": "x", "price": None}]}), t
+    for t in ("Happy hour 2-4 on Mondays", "Dinner for two", "Trivia night 2-4pm, 1 team per table",
+              "Happy hour 2-4 1 drink minimum"):
+        assert not RC.priced({"title": t, "items": []}), t
+
+
+def test_a_row_failed_as_unpriced_is_checked_again_once_the_code_reads_its_saving():
+    from unittest.mock import patch
+    con = fresh_db()
+    a = _write(con, "2-for-1 tacos on Tuesdays", "taco tuesday $2 tacos all day long", items=[{"name": "tacos", "price": None}], days=[1])
+    b = _write(con, "Taco night on Tuesdays", "taco tuesday $2 tacos all day long", items=[{"name": "tacos", "price": None}], days=[1])
+    with patch.object(RC, "priced", lambda x: False):
+        RC.settle(con, [a, b], asker=answer(), workers=1)
+    assert mark(con, a)["class"] == mark(con, b)["class"] == RC.FAILED
+    assert RC.facts_failed(con) == RC.facts_failed(con, reason=RC.UNPRICED) == [a]
+    assert RC.facts_failed(con, reason=RC.FACTS_FAIL) == []
+
+
+def test_a_reason_without_recheck_facts_is_refused_before_anything_is_checked():
+    import argparse
+    from unittest.mock import patch
+    p = argparse.ArgumentParser()
+    RC.add_parser(p.add_subparsers())
+    with patch.object(store, "connect", side_effect=AssertionError("the store was opened")):
+        for more in ([], ["--dry-run"], ["--recheck-held", "--log", "x"]):
+            try:
+                RC.cli(p.parse_args(["row-check", "--reason", "states no price", *more]))
+            except SystemExit as e:
+                assert "--reason needs --recheck-facts" in str(e), e
+            else:
+                raise AssertionError(more)
 
 
 def test_the_checker_prompt_carries_the_scope_and_day_rules():
@@ -1151,6 +1184,171 @@ def _passed(con, title="Happy hour Mon-Fri 4-7pm: $5 drafts", items=None):
 
 
 QUOTE = "happy hour monday - friday 4pm - 7pm $5 drafts $7 margaritas"
+
+
+def _cleared(con):
+    """A row its check failed and the two readers then served, so it is shown."""
+    did = _write(con, "Happy hour Mon-Fri 4-7pm: $5 drafts", QUOTE, items=[{"name": "drafts", "price": 5.0}], days=[0, 1, 2, 3, 4])
+    assert RC.settle(con, [did], asker=answer(prices=False), workers=1)["fail"] == 1
+    con.execute("INSERT INTO adjudication (deal_id, reason, verdict, url, at) VALUES (?, 'not_a_deal', 'serve', ?, ?)",
+                (did, SITE, store.now_iso()))
+    con.commit()
+    assert doubt.doubts(con, [did]) == {}
+    return did
+
+
+def _unchecked(con, n):
+    """Served rows of before the row check, on one page: no verdict, no mark."""
+    from dealfinder.atlas import tiers
+    out = []
+    with On(value="0"):
+        for k in range(n):
+            did = _write(con, "Happy hour Mon-Fri 4-7pm: $5 drafts", QUOTE, items=[{"name": "drafts", "price": 5.0}],
+                         days=[0, 1, 2, 3, 4], deal_id=f"old{k}")
+            tiers.tier_deal(con, did, PAGE)
+            out.append(did)
+    con.commit()
+    return out
+
+
+def test_2026_12_25_a_served_row_is_checked_while_shown_and_held_only_when_it_fails():
+    con = fresh_db()
+    ids = _unchecked(con, 3)
+    assert RC.never_checked(con, ids[::-1]) == ids[::-1], "served, unchecked, in the order given"
+    log = str(TMP / "served.jsonl")
+    seen = []
+
+    def ask(prompt, schema, model):
+        seen.append(doubt.doubts(store.connect(), ids))
+        return answer(prices=len(seen) != 1)(prompt, schema, model)
+    was, RC.BATCH, quiet = RC.BATCH, 2, national.in_quiet
+    national.in_quiet = lambda *a: False
+    try:
+        res = RC.check_served(con, ids, log, asker=ask, workers=1)
+    finally:
+        RC.BATCH, national.in_quiet = was, quiet
+    assert (res["pass"], res["fail"]) == (2, 1) and seen[0] == {} and doubt.doubts(con, ids) == {ids[0]: "not_a_deal"}, (res, seen)
+    assert RC.never_checked(con, ids) == [], "run again, nothing is paid twice"
+    assert RC.undo_served(con, log) == {"undone": 3, "changed_since": 0} and RC.never_checked(con, ids) == ids
+
+
+def _served(con, ids, log, ask):
+    quiet, national.in_quiet = national.in_quiet, lambda *a: False
+    try:
+        return RC.check_served(con, ids, log, asker=ask, workers=1)
+    finally:
+        national.in_quiet = quiet
+
+
+def test_2026_12_25_a_served_row_without_an_answer_changed_or_decided_meanwhile_stays_as_it_was():
+    con = fresh_db()
+    one, two, three = _unchecked(con, 3)
+    log = str(TMP / "served2.jsonl")
+
+    def meanwhile(sql, *args):
+        def ask(prompt, schema, model):
+            c2 = store.connect()
+            c2.execute(sql, args)
+            c2.commit()
+            return answer(prices=False)(prompt, schema, model)
+        return ask
+    _served(con, [one], log, lambda *a: (None, {}))
+    _served(con, [two], log, meanwhile("UPDATE deals SET summary='new words' WHERE deal_id=?", two))
+    real, N._owner_decided = N._owner_decided, lambda c, ids: set(ids) & decided
+    decided = set()
+    try:
+        _served(con, [three], log, lambda *a: (decided.add(three), answer(prices=False)(*a))[1])
+    finally:
+        N._owner_decided = real
+    assert doubt.doubts(con, [one, two, three]) == {} and RC.never_checked(con, [one, two, three]) == [one, two, three]
+    assert RC.undo_served(con, log) == {"undone": 0, "changed_since": 0}
+    assert con.execute("SELECT summary FROM deals WHERE deal_id=?", (two,)).fetchone()[0] == "new words"
+
+
+def test_2026_12_25_a_row_rewritten_while_it_waits_its_turn_gets_no_verdict():
+    con = fresh_db()
+    one, two = _unchecked(con, 2)
+    log = str(TMP / "served5.jsonl")
+
+    def ask(prompt, schema, model):
+        c2 = store.connect()
+        c2.execute("UPDATE deals SET summary='new words' WHERE deal_id=?", (two,))
+        c2.commit()
+        return answer(prices=False)(prompt, schema, model)
+    _served(con, [one, two], log, ask)
+    assert RC.never_checked(con, [one, two]) == [two]
+    assert RC.undo_served(con, log) == {"undone": 1, "changed_since": 0}
+    assert con.execute("SELECT summary FROM deals WHERE deal_id=?", (two,)).fetchone()[0] == "new words"
+
+
+def test_2026_12_25_the_undo_leaves_a_row_alone_that_changed_since():
+    con = fresh_db()
+    one, two = _unchecked(con, 2)
+    log = str(TMP / "served3.jsonl")
+    assert _served(con, [one, two], log, answer(prices=False))["fail"] == 2
+    con.execute("UPDATE deals SET days='[1]' WHERE deal_id=?", (one,))
+    con.execute("DELETE FROM time_window WHERE deal_id=?", (one,))
+    assert RC.undo_served(con, log) == {"undone": 1, "changed_since": 1} and mark(con, one) and mark(con, two) is None
+
+
+def test_2026_12_25_the_served_check_stops_in_the_mornings_hours():
+    con = fresh_db()
+    ids = _unchecked(con, 1)
+    quiet, national.in_quiet = national.in_quiet, lambda *a: True
+    try:
+        res = RC.check_served(con, ids, str(TMP / "served4.jsonl"), asker=answer(), workers=1)
+    finally:
+        national.in_quiet = quiet
+    assert res["not_run"] == 1 and res["stopped"] and not res["checked"], res
+
+
+def test_2026_12_25_the_morning_script_is_seen_by_the_lock_it_holds():
+    was, national.O.LOCK = national.O.LOCK, TMP / "lock"
+    national.O.LOCK.mkdir()
+    run = subprocess.Popen(["/bin/sh", "-c", "sleep 30; : atlas-morning.sh"])
+    try:
+        assert not national.morning_runs(), "no pid"
+        for pid, seen in ((run.pid, True), (os.getpid(), False)):
+            (national.O.LOCK / "pid").write_text(str(pid))
+            assert national.morning_runs() == seen
+    finally:
+        run.kill()
+        national.O.LOCK = was
+
+
+def test_2026_12_25_a_change_of_terms_drops_the_two_readers_clearance():
+    """Ember & Eagle: cleared at $8 wine and $10 cocktails, rewritten the next day to $5 for both, and still shown."""
+    con = fresh_db()
+    did = _cleared(con)
+    old = dict(items=[{"name": "drafts", "price": 5.0}], days=[0, 1, 2, 3, 4], deal_id=did)
+    _write(con, "Mon-Fri 4-7pm happy hour: $5 drafts", QUOTE, **old)
+    assert doubt.doubts(con, [did]) == {}, "other words, the same terms"
+    _write(con, "Mon-Fri 4-7pm happy hour: $7 drafts", QUOTE, **{**old, "items": [{"name": "drafts", "price": 7.0}]})
+    assert mark(con, did)["class"] == RC.PENDING and doubt.doubts(con, [did]) == {did: "not_a_deal"}
+    assert RC.settle(con, None, asker=answer(), workers=1)["pass"] == 1 and doubt.doubts(con, [did]) == {}
+
+
+def test_2026_12_25_a_clearance_older_than_the_failed_check_counts_for_nothing():
+    con = fresh_db()
+    did = _cleared(con)
+    con.execute("UPDATE adjudication SET at='2026-12-01T00:00:00+00:00'")
+    assert doubt.doubts(con, [did]) == {did: "not_a_deal"}
+    _write(con, "$7 drafts", QUOTE, items=[{"name": "drafts", "price": 7.0}], days=[0, 1, 2, 3, 4], deal_id=did)
+    assert mark(con, did)["class"] == RC.FAILED, "not in the check again, so never shown because the model was not asked"
+
+
+def test_2026_12_25_a_cleared_row_the_model_was_not_asked_about_is_asked_next_time():
+    con = fresh_db()
+    did = _cleared(con)
+    con.execute("DELETE FROM meta WHERE k=?", (f"row_check:{did}",))         # served by a clearance alone
+    _write(con, "$7 drafts", QUOTE, items=[{"name": "drafts", "price": 7.0}], days=[0, 1, 2, 3, 4], deal_id=did)
+    real = modelpool.map_calls
+    modelpool.map_calls = lambda fn, xs, *a, **k: [None for _ in xs]
+    try:
+        RC.settle(con, None, workers=1)
+    finally:
+        modelpool.map_calls = real
+    assert mark(con, did) is None and RC.moved(con) == [did]
 
 
 def test_2026_12_22_a_passed_row_whose_terms_change_goes_back_to_the_check():

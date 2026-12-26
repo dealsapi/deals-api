@@ -1118,6 +1118,15 @@ def _site_url(website: str | None) -> str | None:
     return w if w.lower().startswith(("http://", "https://")) else "https://" + w
 
 
+def _spellings(web: str) -> list[str]:
+    """A website as the map may write it for a sister branch (http or https or neither, www. or not, a slash or not;
+    2026-12-24: 973 of 1,426 small groups with a branch without deals write theirs in more than one way)."""
+    bare = web.split("://", 1)[1].rstrip("/")
+    bare = bare[4:] if bare.lower().startswith("www.") else bare
+    return list(dict.fromkeys([web] + [f"{a}{b}{bare}{c}" for a in ("https://", "http://", "") for b in ("", "www.")
+                                       for c in ("", "/")]))
+
+
 def _net_of(url: str) -> str | None:
     """The shared network (/24) livefetch resolved for the url's host in this process (the pre-check asked it)."""
     from .. import livefetch as lf
@@ -1196,12 +1205,10 @@ def _sweep(con, escalate: list[tuple[dict, dict]], res: dict, deadline: float, m
         # site-mates: other venues listing the same website (a group's branches), as onboarding read them together
         webs = {p["url"]: _site_url(p.get("website")) or p["url"] for p, _ in chunk}
         vids = list(dict.fromkeys(owners))
-        wl = list(set(webs.values()))
-        bare = list({w.split("://", 1)[1] for w in wl})
-        for q in (wl, bare):
-            if q:
-                vids += [r[0] for r in con.execute(f"SELECT venue_id FROM venues WHERE website IN "
-                                                   f"({','.join('?' * len(q))})", q) if r[0] not in vids]
+        for w in set(webs.values()):
+            q = _spellings(w)
+            vids += [r[0] for r in con.execute(f"SELECT venue_id FROM venues WHERE website IN "
+                                               f"({','.join('?' * len(q))})", q) if r[0] not in vids]
         for p, a in chunk:
             if a.get("sitemap_links"):      # (2026-12-14) the sitemap's deal pages, read first by the screen
                 discover._SITEMAP_LINKS[discover._site_key(webs[p["url"]])] = list(a["sitemap_links"])

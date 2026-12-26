@@ -208,7 +208,7 @@ def test_class_b_and_c_values_are_mains():
     assert discover.SWEEP_SLOW_S == 180.0 and discover.SWEEP_SLOW_PAGES == 8 and discover.SWEEP_DELAY_MAX == 30.0
     assert discover.SWEEP_BRANCH_EXTRA == 6 and discover.FIND_PDFS == 4
     assert _venues.MAX_PER_MIRROR == 2 and _venues.MAX_ATTEMPTS == 3 and _venues.COOLDOWN_S == 120
-    assert _venues.TILE_TTL_S == 30 * 86400 and _venues.REFUSED_PAUSE_S == 30.0
+    assert _venues.TILE_TTL_S == 60 * 86400 and _venues.REFUSED_PAUSE_S == 30.0
     # third-party API calls: one path, its pace, policy and caps (the Nominatim robots entry is the owner's table)
     assert thirdparty.GAP_S == {thirdparty.NOMINATIM_HOST: 1.1, "overpass-api.de": 2.0, "overpass.private.coffee": 2.0,
                                 "maps.mail.ru": 2.0, "www2.census.gov": 5.0, "data.cityofnewyork.us": 1.0,
@@ -243,7 +243,7 @@ def test_class_b_and_c_values_are_mains():
     assert thirdparty.REST_ON_CONNECTION_REFUSED == {"download.geofabrik.de", thirdparty.OSM_PDS_HOST}
     # (#83) a switch blocked past a 5% drop; (2026-12-15) the planet is weekly: rebuilt at 14+ days, at most one
     # successful download per 6 days, one attempt per 24 h, persisted; one listing and one .md5 per attempt
-    assert osm_extract.MIN_AGE_DAYS == 14.0 and osm_extract.MAX_DROP_PCT == 5.0
+    assert osm_extract.MIN_AGE_DAYS == 30.0 and osm_extract.MAX_DROP_PCT == 5.0
     assert osm_extract.MIN_SUCCESS_DAYS == 6.0 and osm_extract.MIN_ATTEMPT_H == 24.0
     assert osm_extract.PART_MAX_AGE_DAYS == 14 and _venues.REMAP_M == 50.0
     # (review of #85) the download record is the shared data folder's, whatever ATLAS_DATA_DIR says; the scope admits
@@ -286,7 +286,7 @@ def test_class_b_and_c_values_are_mains():
     assert doubt.REASONS == ("dead_page", "verdict_unapplied", "rewrite_unlocated", "open_miss", "notice",
                              "map_gone", "map_renamed", "no_stated_offer", "still_on_page",
                              "terms_doubt", "not_a_deal",
-                             "other_location", "closed_day")  # (#83, #88; 2026-11-30 C44; 2026-12-07 other_location.py;
+                             "other_location", "closed_day", "hijacked")  # (#83, #88; 2026-11-30 C44; 2026-12-07 other_location.py;
     #                                                          2026-12-06 not_deal.py: one more hold each, none
     #                                                          loosened; not_a_deal reads only under ATLAS_NOT_DEAL=1)
     # (2026-12-07, docs/LIMITS.md C37b) the plain-staple hold is retired for the owner's split: plain menu prices are
