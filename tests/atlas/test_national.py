@@ -12,6 +12,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -207,9 +208,9 @@ def test_run_batches_skips_complete_and_stops_when_busy():
         calls.clear()
         r = N.run(batch=4, max_areas=3, log=lambda *_: None, report=False)
         assert r["stopped"] == "max_areas" and len(calls[0][0]) == 3, (r, calls)
-        O.morning_busy = lambda con=None: "the morning job (or an onboarding) is running"
         backups.clear()
-        r = N.run(log=lambda *_: None, report=False)
+        with O.national_lock():
+            r = N.run(log=lambda *_: None, report=False)
         assert r["stopped"].startswith("busy") and backups == [], r
     finally:
         O.run_parallel, O.morning_busy, jobs.backup_db = real_rp, real_busy, real_backup
@@ -247,23 +248,21 @@ def test_loop_yields_quiet_window_morning_wait_hold_and_default_hours():
         # inside the quiet window: nothing starts, no backup
         r = N.run(log=lambda *_: None, report=False, now=lambda: datetime(2026, 12, 15, 3, 0), quiet="02:30-06:00")
         assert r["stopped"].startswith("quiet window") and not calls and not backups, r
-        # the morning script waits for the lock: nothing starts
-        want = O.LOCK.with_name(O.LOCK.name + ".want")
-        want.write_text("1")
-        r = N.run(log=lambda *_: None, report=False, now=noon)
-        assert r["stopped"] == "the morning job is waiting for the lock" and not calls, r
-        want.unlink()
-        # one batch = --parallel areas, each batch's stop time at most hold_min ahead; a wall-cut area resumes
-        r = N.run(parallel=2, log=lambda *_: None, report=False, now=noon, hold_min=30)
+        # another national run: nothing starts
+        with O.national_lock():
+            r = N.run(log=lambda *_: None, report=False, now=noon)
+        assert r["stopped"] == "busy: another national run is going" and not calls, r
+        # one batch = --parallel areas, its stop time the run's end; a wall-cut area resumes
+        r = N.run(parallel=2, log=lambda *_: None, report=False, now=noon)
         assert r["hours"] == N.DEFAULT_HOURS and r["stopped"] == "queue done", r
         assert [c[0] for c in calls] == [["census:0700000", "census:0700010"], ["census:0700000", "census:0700020"]], calls
-        assert calls[0][1] == "12:30", calls                          # noon + 30 min hold
+        assert calls[0][1] in ("17:59", "18:00"), calls               # noon + 6 h
         # the stop time stays before the quiet window
         calls.clear()
         con.execute("DELETE FROM onboarded_area")
         con.commit()
         N.run(parallel=3, log=lambda *_: None, report=False, now=lambda: datetime(2026, 12, 15, 2, 20),
-              quiet="02:30-06:00", hold_min=30)
+              quiet="02:30-06:00")
         assert calls[0][1] == "02:30", calls
         # a restart the same day takes no second backup
         assert len(backups) == 1, backups
@@ -271,9 +270,77 @@ def test_loop_yields_quiet_window_morning_wait_hold_and_default_hours():
         O.run_parallel, O.morning_busy, jobs.backup_db = real
 
 
+def test_an_area_whose_sites_wait_for_their_networks_day_is_due_the_next_day_not_in_a_week():
+    con = fresh_db()
+    _queue(1)
+    from dealfinder.atlas import jobs
+    key, real = "census:0700000", (O.run_parallel, jobs.backup_db)
+
+    def fake_rp(specs, **kw):
+        con.execute("INSERT OR REPLACE INTO onboarded_area (area_key, name, status, sites, screened, last_run_at) "
+                    "VALUES (?,?,?,?,?,?)", (key, "Q0", "partial", 100, 97, store.now_iso()))
+        con.commit()
+        return {"areas": {key: {"status": "partial", "screen": {"net_day": 3}}}, "sites_read": 0}
+    try:
+        O.run_parallel, jobs.backup_db = fake_rp, (lambda *a, **k: "b.db")
+        N.run(parallel=1, log=lambda *_: None, report=False, quiet="off")
+    finally:
+        O.run_parallel, jobs.backup_db = real
+    due = datetime.fromisoformat(con.execute("SELECT v FROM meta WHERE k=?", (f"reopen:{key}",)).fetchone()[0])
+    assert timedelta(0) < due - datetime.now(timezone.utc) <= timedelta(days=1) and due.astimezone().hour == 3, due
+    assert key in N.done_areas(con), "not again today"
+    con.execute("UPDATE meta SET v=? WHERE k=?", (store.now_iso(), f"reopen:{key}"))
+    con.execute("UPDATE onboarded_area SET last_run_at='2026-01-01T00:00:00+00:00'")
+    assert key not in N.done_areas(con), "due"
+
+
+# another process that wants the store to itself (jobs.ALONE, morning_lock): says when it has it, and gives it back
+ALONE = """
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+from dealfinder.atlas import onboard as O
+with O.alone():
+    print("alone", flush=True)
+    sys.stdin.readline()
+"""
+
+
+def test_a_job_that_needs_the_store_alone_goes_between_two_pieces_of_the_national_jobs_work():
+    import subprocess
+    import threading
+    started = threading.Event()
+
+    def piece():
+        with O.beside():
+            started.set()
+    with O.beside(), O.beside():                 # two slices under way
+        p = subprocess.Popen([sys.executable, "-c", ALONE, str(ROOT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True, env={**os.environ, "ATLAS_MORNING_LOCK": str(O.LOCK)})
+        time.sleep(1.5)
+        t = threading.Thread(target=piece)
+        t.start()                                # a third would start: the job that waits comes first
+        assert not started.wait(1.0), "no new slice before it"
+    assert p.stdout.readline().strip() == "alone" and not started.is_set()
+    p.kill()                                     # however it ends
+    p.wait()
+    assert started.wait(5), "the national job goes on"
+    t.join()
+    with O.alone(), O.beside():                  # its own work never waits for itself
+        pass
+
+
+def test_the_national_job_reads_beside_the_morning_lock_and_an_ask_does_not_read_then():
+    con = fresh_db()
+    with O.national_lock():
+        with O.morning_lock(con):
+            assert O._alone == 1
+        assert O.morning_busy(con) == "the national job is running"
+    assert O._alone == 0 and O.morning_busy(con) is None
+
+
 def test_the_feed_gives_the_next_areas_under_the_same_stops():
     """(2026-12-21) run_parallel asks N.run's feed for the next area: queue order, never one twice, none past max_areas,
-    in the quiet window or while the morning job waits; an area cut before its screen is taken again."""
+    in the quiet window; an area cut before its screen is taken again."""
     from dealfinder.atlas import jobs
     con = fresh_db()
     _queue(6)
@@ -281,17 +348,12 @@ def test_the_feed_gives_the_next_areas_under_the_same_stops():
     real = (O.run_parallel, O.morning_busy, jobs.backup_db)
     clock = [datetime(2026, 12, 15, 12, 0)]
     calls, mode = [], ["all"]
-    want = O.LOCK.with_name(O.LOCK.name + ".want")
 
     def fake_rp(specs, parallel=2, log=None, feed=None, **kw):
         got = list(specs)
         if mode[0] == "all":
             while (s := feed()) is not None:
                 got.append(s)
-        elif mode[0] == "want":
-            got.append(feed())
-            want.write_text("1")
-            assert feed() is None
         elif mode[0] == "quiet":
             clock[0] = datetime(2026, 12, 15, 2, 31)
             assert feed() is None
@@ -318,9 +380,6 @@ def test_the_feed_gives_the_next_areas_under_the_same_stops():
         assert calls == [K] and r["stopped"] == "queue done" and r["sites_read"] == 6, (calls, r)
         r = go("all", max_areas=3)
         assert calls == [K[:3]] and r["stopped"] == "max_areas", (calls, r)
-        r = go("want")
-        assert calls == [K[:3]] and r["stopped"] == "the morning job is waiting for the lock", (calls, r)
-        want.unlink()
         r = go("mapped", max_areas=3)
         assert calls[0] == K[:2] and calls[1][0] == K[0], calls
         r = go("locked", max_areas=2)      # the store's lock cut an area off: taken once more this run, not for ever
@@ -329,7 +388,6 @@ def test_the_feed_gives_the_next_areas_under_the_same_stops():
         r = go("quiet")
         assert calls == [K[:2]] and r["stopped"].startswith("quiet window"), (calls, r)
     finally:
-        want.unlink(missing_ok=True)
         O.run_parallel, O.morning_busy, jobs.backup_db = real
 
 
@@ -373,8 +431,7 @@ def test_shell_loop_backs_off_and_stops_after_max_restarts():
     fake.chmod(0o755)
     logs = TMP / "nlogs"
     env = {**os.environ, "ATLAS_PYTHON": str(fake), "ATLAS_LOG_DIR": str(logs), "ATLAS_NATIONAL_LOOP": "1",
-           "ATLAS_NATIONAL_BACKOFF_S": "0", "ATLAS_NATIONAL_MAX_RESTARTS": "3", "ATLAS_WEB_BOT_AUTH": "0",
-           "ATLAS_NATIONAL_MORNING_PATTERN": "no-such-process-name-xyz"}
+           "ATLAS_NATIONAL_BACKOFF_S": "0", "ATLAS_NATIONAL_MAX_RESTARTS": "3", "ATLAS_WEB_BOT_AUTH": "0"}
     rc = subprocess.run(["/bin/zsh", str(ROOT / "ops" / "atlas-national.sh")], env=env, timeout=60).returncode
     assert rc == 1
     log = (logs / "national.log").read_text()

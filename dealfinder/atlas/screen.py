@@ -32,6 +32,7 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -309,7 +310,7 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
         wall_s: float = 0, usd_cap: float = float("inf"), chunk: int = 60, lanes: int = 2, extract_parallel: int = 0,
         log_path: str | None = None, pools: dict | None = None, slug: str | None = None,
         ledger_key: str | None = None, max_sites: int = 0, deep: bool = False, after_slice=None,
-        halt_if=None, screen_days: float | None = None) -> dict:
+        halt_if=None, screen_days: float | None = None, piece=nullcontext) -> dict:
     """Screen each city's pool (see the module doc). Returns per city: pool size, venues not read and why, sites
     read by verdict, deals stored, LLM calls and cost, the stated-vs-stored counts, window verdicts, wall time and
     request counts per shared network (from livefetch.STATS).
@@ -320,7 +321,8 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
     called in this thread after each slice is read (onboard keeps the pages its new deals cite).
     (2026-12-07, onboard.run_parallel) halt_if() -> a stop label or None, asked before each slice starts: several
     areas screened at once stop together (the usage limit, an operator's ceiling, the stop time).
-    (2026-12-14, atlas/ask_read.py) screen_days: a site read this recently is not read again (default SCREEN_DAYS)."""
+    (2026-12-14, atlas/ask_read.py) screen_days: a site read this recently is not read again (default SCREEN_DAYS).
+    piece: a context each slice runs in."""
     from .. import livefetch as lf
     from . import discover, layers, site_reason, watch
     con = store.connect()
@@ -387,6 +389,10 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                 stop.set()
 
             def work(part):
+                with piece():            # (2026-12-26, onboard.beside) a job that needs the store alone goes between slices
+                    return read(part)
+
+            def read(part):
                 if stop.is_set():
                     return None
                 if llm.usage_latched():
@@ -395,6 +401,9 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                     return None
                 if lf.names_down():
                     halt("names_down")      # (2026-12-22) no site can be read or judged: all stay due
+                    return None
+                if lf.PACE_LOST:
+                    halt("pace_file")
                     return None
                 why_all = halt_if() if halt_if else None
                 if why_all:
@@ -492,6 +501,8 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                             # (2026-12-07, review) its shared network had no room before the slice ended (our own
                             # queue; nothing was sent): read on a later pass or run, never counted towards 'failed'
                             res["own_wait"] = res.get("own_wait", 0) + 1
+                            if lf.net_waits(s["url"]):         # (2026-12-26) ... or has had its requests of the day
+                                res["net_day"] = res.get("net_day", 0) + 1
                         elif reason is None:
                             # the site told us nothing, or to wait: tried once more by this run's last pass, then
                             # asked again on the one schedule (AGAIN_D)
@@ -521,7 +532,7 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                             continue
                         v = c.execute("SELECT (SELECT value FROM venue_facts z WHERE z.venue_id=venues.venue_id AND "
                                       "z.field='site_check' AND z.release=venues.website ORDER BY z.at DESC LIMIT 1) "
-                                      "FROM venues WHERE venue_id=?", (p["venue_id"],)).fetchone()
+                                      ", website FROM venues WHERE venue_id=?", (p["venue_id"],)).fetchone()
                         rr = _VERDICT_REASON.get((v[0] if v else None) or "")
                         if rr:
                             _record_unread(c, city, p, rr, now_iso)
@@ -531,6 +542,8 @@ def run(cities: list[str], pool_path: str | None = None, sample: int = 0, seed: 
                             # asked again later, never counted towards 'failed'
                             layers.OWN_WAITS.discard(p["venue_id"])
                             res["own_wait"] = res.get("own_wait", 0) + 1
+                            if v and v[1] and lf.net_waits(v[1]):
+                                res["net_day"] = res.get("net_day", 0) + 1
                         elif v and v[0] == "fail:busy" and pass_no == PASSES - 1:     # throttled or slow: as above
                             _record_unread(c, city, p, "failed", now_iso)
                             res.setdefault("reasons", {})["failed"] = res.setdefault("reasons", {}).get("failed", 0) + 1

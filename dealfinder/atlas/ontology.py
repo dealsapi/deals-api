@@ -631,6 +631,12 @@ def holiday_on(day: date) -> str | None:
     return None if n is None or n.split(" (observed)")[0] in _QUIET else n
 
 
+def off_topic() -> tuple[re.Pattern, re.Pattern]:
+    """(what we hold no deals for, words that say food or drink): ontology.json `off_topic`."""
+    d = _DATA["off_topic"]
+    return (re.compile(rf"\b(?:{'|'.join(d['subjects'])})\b", re.I), re.compile(rf"\b(?:{d['food']})\b", re.I))
+
+
 # ---------------------------------------------------------------- drink-discount laws (ontology.json drink_discount_law)
 DRINK_LAW = {k: v for k, v in _DATA.get("drink_discount_law", {}).items() if not k.startswith("_")}
 

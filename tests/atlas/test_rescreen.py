@@ -10,6 +10,7 @@ a verdict per site. Times are relative to now (no fixed date). Each test runs on
 """
 import _nomodel  # noqa: F401  (review of #81) first: no test reaches a model (tests/atlas/_nomodel.py)
 import json
+import math
 import os
 import socket
 import sys
@@ -576,43 +577,33 @@ def test_review75_the_per_network_cap_is_shared_with_the_refresh():
     sites = {f"q{i}.test": home(f"Q{i}") for i in range(4)}
     con = fresh_db(sites)
     web = Web({h: {"/": b} for h, b in sites.items()})
-    real = lf._net_key
+    real, real_left = lf._net_key, lf.net_left
     lf._net_key = _net()
     try:
-        shared = {"10.9.8.0/24": 1498}          # what the refresh already sent to this network this run
-        out = run_with(web, Screen({}), sites=10, net_count=shared, net_cap=1500)
-        assert len(web.pages()) == 2 and shared["10.9.8.0/24"] == 1500, (web.pages(), shared)
+        lf.net_left = _day(3 * rescreen.NET_PRECHECK, web)          # (a quarter kept for screens) what the refresh left of this network's day
+        out = run_with(web, Screen({}), sites=10)
+        assert [x[0] for x in web.pages() if x[1] == "/"] == ["q0.test", "q1.test"], web.pages()
         # (2026-12-07) the two sites with no room are not picked (net_later: untouched, still the oldest), not
         # pre-checked and deferred
         assert out["net_later"] == 2 and not out["deferred"].get("net_cap"), out
-        # and on its own (a hand run) at most NET_CAP a network
-        con2 = fresh_db(sites)
-        web2 = Web({h: {"/": b} for h, b in sites.items()})
-        cap = rescreen.NET_CAP
-        rescreen.NET_CAP = 3
-        try:
-            run_with(web2, Screen({}), sites=10)
-        finally:
-            rescreen.NET_CAP = cap
-        assert len(web2.pages()) == 3, web2.pages()
-        del con2
     finally:
-        lf._net_key = real
+        lf._net_key, lf.net_left = real, real_left
 
 
 def test_review75_escalations_count_against_the_shared_network_cap():
     sites = {f"e{i}.test": home(f"E{i}") for i in range(3)}
     con = fresh_db(sites)
     web = Web({h: {"/": home(h, OFFER)} for h in sites})
-    real_key = lf._net_key
+    real_key, real_left = lf._net_key, lf.net_left
     lf._net_key = _net()
     lf._NET_OF.update({h: (time.time(), "10.9.8.0/24") for h in sites})
     try:
-        shared = {"10.9.8.0/24": 1500 - 3 - rescreen.EST_SWEEP + 1}     # room for the pre-checks, not the screens
-        out = run_with(web, Screen({h: "n" for h in sites}), sites=10, net_count=shared, net_cap=1500)
+        # room for the pre-checks, not the screens
+        lf.net_left = _day(3 * rescreen.NET_PRECHECK + rescreen.EST_SWEEP - 1, web)
+        out = run_with(web, Screen({h: "n" for h in sites}), sites=10)
         assert out["deferred"].get("net_cap") == 3 and out["escalated"] == 0, out
     finally:
-        lf._net_key = real_key
+        lf._net_key, lf.net_left = real_key, real_left
         for h in sites:
             lf._NET_OF.pop(h, None)
 
@@ -744,6 +735,14 @@ def screen_reason(s, stored=0):
 
 
 # ------------------------------------------------------------------ (2026-12-06, board #273) the outage guard per network
+def _day(room, web):
+    """lf.net_left: `room` requests a network, less what `web` was asked for on it and the screens cost since now."""
+    n0 = len(web.log)
+    lf.CACHE.robots.clear()             # (every run asks robots.txt again: a pre-check is two requests)
+    return lambda k: math.inf if k is None else room - lf.STATS["net"].get(k, 0) - \
+        sum((lf._NET_OF.get(h) or (0, None))[1] == k for h, *_ in web.log[n0:])
+
+
 def _nets(keys):
     """lf._net_key answering keys[host] (DNS is blocked here), and noting it in lf._NET_OF as the real one does."""
     async def k(host):
@@ -1214,7 +1213,7 @@ def _watch_home(con, vid, url, lat=40.72):
 
 
 def test_reread_bounds_sites_hosts_networks_and_requests():
-    """(review) --sites is the run's size, HOST_PER_RUN sites of one host, a shared network's sites within NET_CAP,
+    """(review) --sites is the run's size, HOST_PER_RUN sites of one host, a shared network's sites within its day's room,
     a zero request cap or wall reads nothing; refused / failed / linked rows are no candidates."""
     con = _watched_db()
     for n in range(5):
@@ -1238,8 +1237,8 @@ def test_reread_bounds_sites_hosts_networks_and_requests():
         out = reread_with(scr, sites=5, **kw)
         assert not scr.calls and out["picked"] == 2 and rs(con, "https://grp.test/loc3/") is None, (kw, out)
     # one shared network: no more of its sites than its per-run request count allows, the rest untouched
-    real_cap, real_net = rescreen.NET_CAP, dict(lf._NET_OF)
-    rescreen.NET_CAP = rescreen.EST_SWEEP          # room for one site of a network
+    real_left, real_net = lf.net_left, dict(lf._NET_OF)
+    lf.net_left = lambda k: rescreen.EST_SWEEP          # room for one site of a network
     try:
         con = _watched_db()
         for n in range(3):
@@ -1256,7 +1255,7 @@ def test_reread_bounds_sites_hosts_networks_and_requests():
         assert sum("sq" in c["url"] for c in scr.calls) == 1 and out["deferred"].get("net_cap") == 2, (out, scr.calls)
         assert len([c for c in rescreen.read_candidates(con) if "sq" in c["url"]]) == 2, "not tried: first next run"
     finally:
-        rescreen.NET_CAP = real_cap
+        lf.net_left = real_left
         lf._net_key = real_key
         lf._NET_OF.clear()
         lf._NET_OF.update(real_net)
@@ -1335,10 +1334,9 @@ def test_a_capped_network_is_reached_oldest_first_within_bounded_runs():
     con = fresh_db(sites, ages=ages)
     keys = {h: "198.185.159.0/24" for h in hosts} | {h: f"10.2.{i}.0/24" for i, h in enumerate(other)}
     web = Web({h: {"/": home(h, OFFER)} for h in sites})        # every site states an offer: all escalate
-    real_key, real_cap, real_caps = lf._net_key, rescreen.NET_CAP, rescreen.NET_CAPS
-    rescreen.NET_CAPS = {}              # (2026-12-11) the real Squarespace /24 has a ramp-sized cap: NET_CAP here
+    real_key, real_left = lf._net_key, lf.net_left
     lf._net_key = _nets(keys)
-    rescreen.NET_CAP = 2 * (rescreen.NET_PRECHECK + rescreen.EST_SWEEP) + 1        # room for 2 sites a run
+    room = 2 * (rescreen.NET_PRECHECK + rescreen.EST_SWEEP) + 1        # for 2 sites a run
     os.environ["ATLAS_RESCREEN_FULL_EVERY"] = "1"
     order, prechecks = [], {}
     try:
@@ -1346,6 +1344,7 @@ def test_a_capped_network_is_reached_oldest_first_within_bounded_runs():
             with lf._NET_LOCK:
                 lf.STATS["net"].clear()
             n0 = len(web.pages())
+            lf.net_left = _day(room, web)
             out = run_with(web, SweepCost({h: "n" for h in sites}), sites=20)
             for x in web.pages()[n0:]:
                 prechecks[x[0]] = prechecks.get(x[0], 0) + 1
@@ -1362,7 +1361,7 @@ def test_a_capped_network_is_reached_oldest_first_within_bounded_runs():
                              ["sq6.test"]], order          # oldest first, ceil(7 / 2) = 4 runs
         assert max(prechecks.values()) == 1, prechecks       # no home page asked twice
     finally:
-        lf._net_key, rescreen.NET_CAP, rescreen.NET_CAPS = real_key, real_cap, real_caps
+        lf._net_key, lf.net_left = real_key, real_left
         os.environ.pop("ATLAS_RESCREEN_FULL_EVERY", None)
         for h in keys:
             lf._NET_OF.pop(h, None)
@@ -1391,11 +1390,11 @@ def test_pick_plans_each_network_by_its_room_and_the_expected_screens():
     con.commit()
     cfg = rescreen.settings()            # full_every 3: p0's third rescreen is a full one
     net_of = lambda u: "N"      # noqa: E731
-    got, counts = rescreen.pick(con, 10, None, cfg=cfg, net_of=net_of, room=lambda k: 20)
-    # p0 is planned with its screen (1 + 10); the others at their pre-check (1) each while 5 (ESC_RESERVE of 20) stays
-    # free for the screens their home pages may ask for: p1-p4, then p5 waits
-    assert [c["url"] for c in got] == [f"https://p{i}.test/" for i in range(5)], got
-    assert counts["net_later"] == 1 and counts["net_planned"] == {"N": 15}, counts
+    got, counts = rescreen.pick(con, 10, None, cfg=cfg, net_of=net_of, room=lambda k: 24)
+    # p0 is planned with its screen (2 + 10); the others at their pre-check (2) each while 6 (ESC_RESERVE of 24) stays
+    # free for the screens their home pages may ask for: p1-p3, then p4 and p5 wait
+    assert [c["url"] for c in got] == [f"https://p{i}.test/" for i in range(4)], got
+    assert counts["net_later"] == 2 and counts["net_planned"] == {"N": 18}, counts
     got2, c2 = rescreen.pick(con, 10, None, cfg=cfg)          # no lookups (a dry run): as before
     assert len(got2) == 6 and c2["net_later"] == 0
 
@@ -1407,15 +1406,14 @@ def test_screens_beyond_a_networks_room_wait_oldest_first_and_a_chunk_counts_tog
     hosts = [f"es{i}.test" for i in range(7)]
     con = fresh_db({h: home(h) for h in hosts}, ages={h: 40 - i for i, h in enumerate(hosts)})
     web = Web({h: {"/": home(h, OFFER)} for h in hosts})
-    real_key, real_cap, real_caps = lf._net_key, rescreen.NET_CAP, rescreen.NET_CAPS
+    real_key, real_left = lf._net_key, lf.net_left
     lf._net_key = _nets({h: "198.49.23.0/24" for h in hosts})
-    rescreen.NET_CAP = 40               # 7 pre-checks, then room for 3 screens (7 + 3 x 10 = 37)
-    rescreen.NET_CAPS = {}              # (2026-12-10) this /24 has a ramp-sized cap of its own: NET_CAP here
     order = []
     try:
         for run_no in range(3):
             with lf._NET_LOCK:
                 lf.STATS["net"].clear()
+            lf.net_left = _day(47, web)         # 7 pre-checks (2 each), then room for 3 screens (14 + 3 x 10 = 44)
             out = run_with(web, SweepCost({h: "n" for h in hosts}), sites=20)
             done = [h for h in hosts if row(con, f"https://{h}/")["checked_at"] > now_minus(1)]
             order.append(sorted(set(done) - {h for d in order for h in d}, key=hosts.index))
@@ -1425,7 +1423,7 @@ def test_screens_beyond_a_networks_room_wait_oldest_first_and_a_chunk_counts_tog
                 assert out["deferred"].get("net_cap") == 4, out["deferred"]
         assert order == [hosts[:3], hosts[3:6], hosts[6:]], order
     finally:
-        lf._net_key, rescreen.NET_CAP, rescreen.NET_CAPS = real_key, real_cap, real_caps
+        lf._net_key, lf.net_left = real_key, real_left
         for h in hosts:
             lf._NET_OF.pop(h, None)
 

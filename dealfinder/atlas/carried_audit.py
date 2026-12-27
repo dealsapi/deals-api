@@ -101,7 +101,7 @@ def run(con, n: int = N, seed: int = 20261210, out_dir: str | None = None, read:
     from concurrent.futures import ThreadPoolExecutor
     picked, pool = sample(con, n, seed)
     got = watch.fetch([{"url": u, "etag": None, "last_modified": None} for u in dict.fromkeys(p["url"] for p in picked)],
-                      skip=watch.rest_skip(con), net_cap=None, net_count={})
+                      skip=watch.rest_skip(con))
     work = []
     for p in picked:
         d = dict(con.execute("SELECT d.*, (SELECT e.quote FROM evidence e WHERE e.deal_id=d.deal_id AND e.url=?) "

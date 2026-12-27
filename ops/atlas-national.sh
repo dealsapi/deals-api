@@ -1,10 +1,10 @@
 #!/bin/zsh
 # National onboarding loop (docs/DECISIONS.md 2026-12-14 "Foursquare OS Places layer and the national onboarding
 # loop"; atlas/national.py). Run by hand, in a loop, or by its LaunchAgent template (com.dealsapi.atlas.national.plist,
-# NOT installed). Each run: no start while the morning sequence runs, inside the quiet window (ATLAS_NATIONAL_QUIET,
-# default 02:30-06:00 local) or while the morning script waits for the lock; else the store is backed up (once a UTC
-# day), and the next areas of the national queue are onboarded, ATLAS_NATIONAL_PARALLEL at a time, holding the morning
-# lock for at most ATLAS_NATIONAL_HOLD_MIN (30) minutes per batch, for ATLAS_NATIONAL_HOURS hours (default 6); then the
+# NOT installed). Each run: no start inside the quiet window (ATLAS_NATIONAL_QUIET, default 02:30-06:00 local) or
+# while another national run goes; else the store is backed up (once a UTC day), and the next areas of the national
+# queue are onboarded, ATLAS_NATIONAL_PARALLEL at a time, for ATLAS_NATIONAL_HOURS hours (default 6), beside the
+# morning sequence when that runs (docs/DECISIONS.md 2026-12-26 "The national job beside the morning"); then the
 # coverage report. Once every queue area is onboarded, a run is maintenance instead (rescreen slice, stale-site
 # finder, areas with new venues) within ATLAS_NATIONAL_MAINT_HOURS (3) a day, and ends early. Every crawl rule is in the code (robots.txt, honest signed User-Agent, per-host pace and
 # Crawl-delay, per-/24 slots and spacing, the refusal ladder, opt-outs); nothing here changes them. Model calls:
@@ -13,7 +13,7 @@
 #   zsh ops/atlas-national.sh                         # one run
 #   ATLAS_NATIONAL_LOOP=1 zsh ops/atlas-national.sh   # run after run until the queue is done
 #   ATLAS_NATIONAL_PLIST=<installed plist> zsh ops/atlas-national.sh   # a scheduled run (ops/after-job.sh)
-# A scheduled run waits for the morning sequence to end instead of giving up its hours, and stops
+# A scheduled run stops
 # ATLAS_NATIONAL_MARGIN_MIN (20) minutes before the plist's next start, which launchd would otherwise skip; with less
 # than ATLAS_NATIONAL_MIN_HOURS (0.5) left it leaves the work to that start.
 # In the loop a failed run (nonzero exit) is retried after ATLAS_NATIONAL_BACKOFF_S (60) seconds, doubling each time
@@ -45,27 +45,12 @@ PLIST="${ATLAS_NATIONAL_PLIST:-}"
 OPTS=()
 [[ -n "${ATLAS_NATIONAL_PARALLEL:-}" ]] && OPTS+=(--parallel "$ATLAS_NATIONAL_PARALLEL")
 [[ -n "${ATLAS_NATIONAL_LANES:-}" ]] && OPTS+=(--lanes "$ATLAS_NATIONAL_LANES")
-# the script itself, not a shell, editor or agent whose command line only names it: a scheduled run waits on this
-MORNING="${ATLAS_NATIONAL_MORNING_PATTERN:-^([^ ]*/)?zsh ([^ ]*/)?atlas-morning\.sh( |$)}"
 BACKOFF="${ATLAS_NATIONAL_BACKOFF_S:-60}"
 MAX_RESTARTS="${ATLAS_NATIONAL_MAX_RESTARTS:-8}"
 IDLE_S="${ATLAS_NATIONAL_IDLE_S:-1800}"
 fails=0
-waited=0
 cd "$REPO" || exit 1
 while true; do
-  # the morning sequence's store-only steps after its fetching ones take the morning lock themselves: a national
-  # batch holding it then would make them exit Busy. So no run while the sequence runs (it can run the loop itself
-  # at its end, ATLAS_NATIONAL_HOURS)
-  if pgrep -f "$MORNING" >/dev/null; then
-    if [[ -n "$PLIST" ]]; then
-      (( waited++ )) || say "the morning sequence is running: waiting for it to end"
-      sleep "${ATLAS_NATIONAL_POLL_S:-60}"; continue
-    fi
-    say "the morning sequence is running: not starting"
-    [[ "${ATLAS_NATIONAL_LOOP:-0}" == "1" ]] || exit 0
-    sleep "$IDLE_S"; continue
-  fi
   hours="$HOURS"
   if [[ -n "$PLIST" ]]; then
     if ! hours=$("$PY" ops/next_start.py "$PLIST" "$HOURS" "${ATLAS_NATIONAL_MARGIN_MIN:-20}"); then
@@ -100,5 +85,5 @@ while true; do
   if print -r -- "$out" | grep -q '"stopped": "queue done"'; then exit 0; fi
   # (2026-12-15) maintenance mode: the day's budget is spent or its steps are done; the next window starts it again
   if print -r -- "$out" | grep -q '"stopped": "maintenance'; then exit 0; fi
-  if print -r -- "$out" | grep -qE '"stopped": "(busy|quiet window|the morning job|weekly_share)'; then sleep "$IDLE_S"; fi
+  if print -r -- "$out" | grep -qE '"stopped": "(busy|quiet window|weekly_share)'; then sleep "$IDLE_S"; fi
 done

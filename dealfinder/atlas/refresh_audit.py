@@ -563,7 +563,7 @@ def _extract(page: dict, venue: dict, blocks: list[str]) -> tuple[list[dict], di
 
 def run(n: int = N_PAGES, seed: int | None = None, usd: float = RUN_USD, apply: bool = False,
         thresholds: dict | None = None, report_dir: str | None = None, mix: dict | None = None,
-        parallel: int = PARALLEL, net_cap: int | None = refresh.NET_CAP) -> dict:
+        parallel: int = PARALLEL) -> dict:
     """One audit (module doc). seed defaults to the day (a new sample each week, reproducible from the report).
     Returns the summary (also meta refresh_audit:last)."""
     con = store.connect()
@@ -572,7 +572,7 @@ def run(n: int = N_PAGES, seed: int | None = None, usd: float = RUN_USD, apply: 
     with refresh.held_lock(con, by="refresh-audit") as ok:
         if not ok:
             return {"error": "a refresh or audit is running (meta refresh:lock)"}
-        return _run(con, n, seed, usd, apply, thresholds, report_dir, mix, parallel, net_cap)
+        return _run(con, n, seed, usd, apply, thresholds, report_dir, mix, parallel)
 
 
 def change_seen(prev: dict | None, now: datetime | None = None) -> str | None:
@@ -589,7 +589,7 @@ def change_seen(prev: dict | None, now: datetime | None = None) -> str | None:
     return "noise"
 
 
-def _run(con, n, seed, usd, apply, thresholds, report_dir, mix, parallel, net_cap) -> dict:
+def _run(con, n, seed, usd, apply, thresholds, report_dir, mix, parallel) -> dict:
     from concurrent.futures import ThreadPoolExecutor
     from .. import livefetch as lf
     from . import discover, jobs
@@ -605,8 +605,7 @@ def _run(con, n, seed, usd, apply, thresholds, report_dir, mix, parallel, net_ca
     pages, info = sample(con, n, seed, mix)
     prevs = {p["url"]: watch._row(con, p["url"]) for p in pages}
     got = watch.fetch([{"url": p["url"], "etag": None, "last_modified": None} for p in pages],
-                      skip=watch.rest_skip(con), net_cap=net_cap, net_count={},
-                      net_caps=refresh.net_caps_now() if net_cap == refresh.NET_CAP else None)
+                      skip=watch.rest_skip(con))
     fetch_s = round(time.monotonic() - t0, 1)
     import sqlite3
     pc = sqlite3.connect(str(stem) + ".pages.sqlite")

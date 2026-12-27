@@ -937,6 +937,7 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                 r = await stack.enter_async_context(client.stream(
                     "GET", cur, timeout=lf.httpx.Timeout(min(req_timeout_s or REQ_TIMEOUT_S, left), connect=3.0),
                     follow_redirects=False))
+                lf.note_status(cur, r.status_code)
                 if r.status_code == 429:
                     # (2026-12-06, "A throttle is not a refusal") too many requests: the host rests for its
                     # Retry-After / backoff (livefetch.throttle), never on the refusal ladder; the body is not read

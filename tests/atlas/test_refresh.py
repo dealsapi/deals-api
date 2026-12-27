@@ -574,9 +574,9 @@ def test_a_body_cut_by_our_deadline_is_never_a_miss():
 
 
 def test_pages_are_fetched_fetch_slice_at_a_time_and_committed_slice_at_a_time():
-    """(2026-12-21) one watch.fetch for FETCH_SLICE pages, a commit per SLICE; a run with a wall keeps SLICE; the same
+    """(2026-12-21) one watch.fetch for FETCH_SLICE pages, a commit per WRITE_SLICE; a run with a wall fetches SLICE; the same
     store either way."""
-    real, size = watch.fetch, (refresh.SLICE, refresh.FETCH_SLICE)
+    real, size = watch.fetch, (refresh.SLICE, refresh.FETCH_SLICE, refresh.WRITE_SLICE)
     sizes, seen = [], []
 
     def spy(items, **kw):
@@ -587,7 +587,7 @@ def test_pages_are_fetched_fetch_slice_at_a_time_and_committed_slice_at_a_time()
     def page_spy(con, t, *a, **k):
         seen.append(con.in_transaction)
         return real_page(con, t, *a, **k)
-    refresh.SLICE, refresh.FETCH_SLICE, watch.fetch, refresh._page = 2, 5, spy, page_spy
+    refresh.SLICE, refresh.FETCH_SLICE, refresh.WRITE_SLICE, watch.fetch, refresh._page = 2, 5, 2, spy, page_spy
     try:
         stores = []
         for kw in ({}, {"max_run_s": 3600.0}):
@@ -603,7 +603,7 @@ def test_pages_are_fetched_fetch_slice_at_a_time_and_committed_slice_at_a_time()
             stores.append([tuple(r) for r in con.execute("SELECT url, outcome, page_hash FROM page_watch ORDER BY url")])
         assert stores[0] == stores[1] and len(stores[0]) == 7
     finally:
-        (refresh.SLICE, refresh.FETCH_SLICE), watch.fetch, refresh._page = size, real, real_page
+        (refresh.SLICE, refresh.FETCH_SLICE, refresh.WRITE_SLICE), watch.fetch, refresh._page = size, real, real_page
 
 
 def test_a_miss_then_the_offer_back_resets_the_record():
@@ -1058,49 +1058,19 @@ def test_lock_status_and_network_cap():
 
     async def one_net(host):
         return "10.0.0.0/24"
-    lf._net_key = one_net
+    site = Site({"/hh": page(), "/menu": page()})
+    waits, lf._net_key = lf.net_waits, one_net
+    asked: list = []
+    lf.net_waits = lambda url, net=None: asked.append(url) or len(asked) > 1      # its day has room for one page
     try:
-        out = run(Site({"/hh": page(), "/menu": page()}), net_cap=1)
+        out = run(site)
     finally:
-        lf._net_key = real
+        lf._net_key, lf.net_waits = real, waits
     assert out["capped"] == 1 and out["left_due"] == 1 and out["pages"] == 1, out
     s = refresh.status(con)
     assert s["linked"] == 2 and s["without_link"] == 0 and s["last_run"]["capped"] == 1, s
     assert s["pages"]["never_read"] == 1, s["pages"]          # the capped page stays unread and due
     assert "Atlas morning refresh" in refresh.status_text(s)
-
-
-def test_limits_lift_per_network_cap():
-    """(2026-12-10, docs/DECISIONS.md "Limits lifted for recall", L1) a network in NET_CAPS gets its own cap (the
-    tolerance ramp's), scaled with the run's cap; every other network gets NET_CAP; the rescreen's count shares it."""
-    con = fresh_db()
-    for i in range(4):
-        add_deal(con, f"d{i}", f"https://bar.test/p{i}")
-    real, real_caps, real_cap = lf._net_key, dict(refresh.NET_CAPS), refresh.NET_CAP
-
-    async def one_net(host):
-        return "10.0.0.0/24"
-    lf._net_key = one_net
-    try:
-        refresh.NET_CAP, refresh.NET_CAPS = 2, {"10.0.0.0/24": 6}
-        out = run(Site({f"/p{i}": page() for i in range(4)}), net_cap=1)     # a hand cap of 1: 6 * 1 / 2 = 3
-        assert out["pages"] == 3 and out["capped"] == 1, out
-        refresh.NET_CAPS = {"10.9.9.0/24": 6}                                # another network's cap: NET_CAP binds
-        con.execute("UPDATE page_watch SET next_due=NULL")
-        con.commit()
-        out = run(Site({f"/p{i}": page() for i in range(4)}), net_cap=2)
-        assert out["pages"] == 2 and out["capped"] == 2, out
-    finally:
-        lf._net_key, refresh.NET_CAPS, refresh.NET_CAP = real, real_caps, real_cap
-    watch.SPACE_ROBOTS = False          # (2026-12-11) robots.txt unspaced: the first ramp's caps
-    try:
-        assert refresh.net_caps_now() is refresh.NET_CAPS_UNSPACED
-    finally:
-        watch.SPACE_ROBOTS = True
-    assert refresh.net_caps_now() is refresh.NET_CAPS
-    from dealfinder.atlas import rescreen
-    n = rescreen._NetCount(300, {"a": 1990}, 2100, own_caps={"b": 600}, shared_caps={"a": 2100})
-    assert n.cap("a") == 300 and n.cap("b") == 600 and n.get("a") == 190 and not n.full("a", 100) and n.full("a", 111)
 
 
 def test_cli_refresh_status_runs():

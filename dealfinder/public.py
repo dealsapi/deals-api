@@ -558,6 +558,8 @@ def deals_near(lat=None, lon=None, place=None, q=None, when=None, radius_m=None,
             _AR.SEEN.reset(h[0])
         raise
     _read_on_ask(out, _AR.end(h))
+    if free is not None:        # the outer ask: an inner search of deals_near_v2 is not told apart from it
+        _say_food_only(out, q)
     return out
 
 
@@ -578,6 +580,20 @@ def _read_on_ask(out: dict, note: dict | None, trace: dict | None = None) -> Non
                "Its website has not been read lately: reading it now; ask again in about a minute." if eta <= 60 else
                f"Its website has not been read lately: reading it shortly; ask again in about {round(eta / 60)} minutes.")
         out["say"] = f"{out.get('say') or ''} {add}".strip()
+
+
+def _say_food_only(out: dict, q) -> None:
+    """(2026-12-26, plan S5) `say` starts with "We only hold food and drink deals." when the words ask for something
+    else (intent.off_topic), in place of "No venue called 'zoo tickets' ...": the words were no name. Rows and their
+    order are as they were."""
+    from datetime import timezone
+    from .atlas import intent as I
+    m = out.get("match") or {}
+    if isinstance(q, str) and I.off_topic(q, datetime.now(timezone.utc), f"{m.get('venue') or ''} {m.get('brand') or ''}"):
+        say = out.get("say") or ""
+        if m.get("unknown"):
+            say = say.replace(f"No venue called '{m['unknown']}' is known near here.", "").strip()
+        out["say"] = f"{I.NOT_FOOD_SAY} {say}".strip()     # (not cut to SAY_MAX: no row's words are lost)
 
 
 def _who_for(*sent, **err) -> dict:
@@ -1553,6 +1569,8 @@ def deals_near_v2(near=None, q=None, filter=None, radius_mi=None, at=None, limit
         _read_on_ask(out, note, out["trace"])
         if h is not None:
             out["trace"]["ms"] = out["trace"].get("ms", 0) + int((time.monotonic() - t0) * 1000)
+    if free is not None:
+        _say_food_only(out, q if q not in (None, "") else (next_ or {}).get("q") if isinstance(next_, dict) else None)
     return out
 
 

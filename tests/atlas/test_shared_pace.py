@@ -31,8 +31,8 @@ class Client:                       # net_slot gates only a client that goes to 
         class _pool:
             _network_backend = lf.PublicOnlyBackend()
 booked, real = [], lf._shared_start
-def shared(gaps):
-    wait = real(gaps)
+def shared(gaps, net=None):
+    wait = real(gaps, net)
     if not wait and lf.rest_file():
         with open(lf.rest_file() + ".pace") as f:           # (under the lock: the other process rewrites it)
             fcntl.flock(f, fcntl.LOCK_SH)
@@ -118,7 +118,7 @@ def test_a_start_time_in_the_future_holds_a_network_for_one_pace_only():
     assert 0 < first <= PACE and second == 0.0 and third > 0, (first, second, third)
 
 
-def test_an_unusable_file_is_said_once():
+def test_an_unusable_file_stops_every_start_and_is_said_once():
     import contextlib, io
     sys.path.insert(0, str(ROOT))
     from dealfinder import livefetch as lf
@@ -128,10 +128,114 @@ def test_an_unusable_file_is_said_once():
     said = io.StringIO()
     try:
         with contextlib.redirect_stderr(said):
-            assert [lf._shared_start({"net": PACE}), lf._shared_start({"net": PACE})] == [0.0, 0.0]
+            assert [lf._shared_start({"net": PACE}), lf._shared_start({"net": PACE})] == [float("inf")] * 2
+        assert lf.PACE_LOST and said.getvalue().count("nothing is sent") == 1, said.getvalue()
+        os.rmdir(path + ".pace")
+        assert lf._shared_start({"net": PACE}) == 0.0 and not lf.PACE_LOST, "usable again"
     finally:
         os.environ.pop("ATLAS_REST_FILE") if saved is None else os.environ.update(ATLAS_REST_FILE=saved)
-    assert said.getvalue().count("within this process only") == 1, said.getvalue()
+
+
+# a process that holds as many requests open on one /24 as it can get, or that is told 429
+HOLDER = """
+import asyncio, os, sys, time
+sys.path.insert(0, sys.argv[1])
+from dealfinder import livefetch as lf
+lf.GAP_S, lf.NET_PACE_S, KEY = 0.0, 0.02, "192.0.2.0/24"
+class Client:
+    class _transport:
+        class _pool:
+            _network_backend = lf.PublicOnlyBackend()
+if sys.argv[2] == "429":
+    lf._net_429(KEY)
+    print(int(lf.net_resting(KEY)), flush=True)
+    sys.exit()
+async def one(n):
+    host = f"{os.getpid()}-{n}.example"
+    lf._NET_OF[host] = (time.time(), KEY)
+    async with lf.net_slot(Client, f"https://{host}/", time.monotonic() + float(sys.argv[3])) as ok:
+        if ok:
+            print("open", flush=True)
+            await asyncio.sleep(60)
+async def main():
+    await asyncio.gather(*(one(n) for n in range(int(sys.argv[2]))))
+asyncio.run(main())
+print("end", flush=True)
+"""
+
+
+def holder(path: str, *args):
+    return subprocess.Popen([sys.executable, "-c", HOLDER, str(ROOT), *map(str, args)], stdout=subprocess.PIPE, text=True,
+                            env=dict(os.environ, ATLAS_REST_FILE=path))
+
+
+# a process that asks for its own hosts on one /24 until it gets no more, with a day's cap of 5
+ASKER = """
+import asyncio, os, sys, time
+sys.path.insert(0, sys.argv[1])
+from dealfinder import livefetch as lf
+lf.GAP_S, lf.NET_PACE_S, lf.NET_DAY_CAP, KEY = 0.0, 0.02, 5, "192.0.2.0/24"
+class Client:
+    class _transport:
+        class _pool:
+            _network_backend = lf.PublicOnlyBackend()
+async def main():
+    sent = 0
+    for n in range(4):
+        host = f"{sys.argv[2]}{n}.example"
+        lf._NET_OF[host] = (time.time(), KEY)
+        async with lf.net_slot(Client, f"https://{host}/", time.monotonic() + 20) as ok:
+            sent += bool(ok)
+            if ok and n == 0:
+                lf.note_status(f"https://{host}/", 503)
+    print(sent, await lf.site_slot(f"https://{host}/", time.monotonic() + 20))
+asyncio.run(main())
+"""
+
+
+def test_two_processes_share_one_networks_requests_of_the_day():
+    import sqlite3
+    path = str(Path(tempfile.mkdtemp(prefix="atlas-pace-")) / "rests.json")
+    env = dict(os.environ, ATLAS_REST_FILE=path)
+    kids = [subprocess.Popen([sys.executable, "-c", ASKER, str(ROOT), name], stdout=subprocess.PIPE, text=True, env=env)
+            for name in "ab"]
+    got = [k.communicate(timeout=60)[0].split() for k in kids]
+    assert sum(int(n) for n, _ in got) == 5, got
+    con = sqlite3.connect(path + ".days")
+    con.execute("DELETE FROM net_wait")
+    con.commit()
+    t0 = time.time()
+    out = subprocess.run([sys.executable, "-c", ASKER, str(ROOT), "c"], capture_output=True, text=True, timeout=60, env=env)
+    assert out.stdout.split() == ["0", "False"] and time.time() - t0 < 15, (out, "said at once, not at the deadline")
+    assert con.execute("SELECT requests, e429 FROM net_day").fetchall() == [(5, 0)]
+    assert 1 <= con.execute("SELECT e5xx FROM net_day").fetchone()[0] <= 2
+    assert con.execute("SELECT count(*) FROM net_wait").fetchone()[0] == 4, "the sites that wait"
+    con.execute("UPDATE net_day SET day='2000-01-01'")          # the next day
+    con.commit()
+    out = subprocess.run([sys.executable, "-c", ASKER, str(ROOT), "c"], capture_output=True, text=True, timeout=60,
+                         env=dict(os.environ, ATLAS_REST_FILE=path)).stdout.split()
+    assert out[0] == "4", out
+
+
+def test_two_processes_share_the_four_places_of_a_network_and_a_killed_one_gives_its_back():
+    path = str(Path(tempfile.mkdtemp(prefix="atlas-pace-")) / "rests.json")
+    a = holder(path, 3, 20)
+    assert [a.stdout.readline().strip() for _ in range(3)] == ["open"] * 3
+    b = holder(path, 3, 30)
+    try:
+        assert b.stdout.readline().strip() == "open"
+        c = holder(path, 1, 1.5)
+        assert c.communicate(timeout=20)[0].strip() == "end", "four are open: a fifth is not sent"
+        a.kill()
+        assert b.stdout.readline().strip() == "open", "the killed process's places are free"
+    finally:
+        a.kill(), b.kill()
+
+
+def test_three_429s_in_three_processes_rest_the_network_for_all():
+    path = str(Path(tempfile.mkdtemp(prefix="atlas-pace-")) / "rests.json")
+    assert [holder(path, "429").communicate(timeout=20)[0].strip() for _ in range(3)] == ["0", "0", "1"]
+    assert holder(path, 1, 1.5).communicate(timeout=20)[0].strip() == "end", "another process sends nothing to it"
 
 
 def test_a_render_keeps_a_pace_with_no_file_and_asks_no_resting_network():

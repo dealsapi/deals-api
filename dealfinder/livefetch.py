@@ -27,11 +27,13 @@ import os
 import random
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import urllib.robotparser
+import zlib
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlparse
 
@@ -83,6 +85,13 @@ NET_CONCURRENCY = 4
 # together. A job may set it higher for its run. While it is set, a host's requests (robots.txt too) also start a full
 # host gap after its last actual start.
 NET_PACE_S = 0.5
+# (2026-12-26, docs/DECISIONS.md "The national job beside the morning") requests one shared network (/24) gets in a crawl day
+# (from 03:00 local, when the morning job starts), every job and every kind of request together (robots.txt, redirects): the
+# 1,500 pages a day the refresh was held to, at 2.24 requests a page (its seven runs of 12-19 to 12-25: 681,047 requests,
+# 303,841 pages). The two Squarespace networks: what each answered in the 12-26 ramp with no 429, 5xx or refusal (7,319 and 6,879 requests)
+NET_DAY_CAP = round(1500 * 2.24)
+NET_DAY_CAPS: dict[str, int] = {"198.185.159.0/24": 7300, "198.49.23.0/24": 6800}
+NET_DAY_H = 3
 # ... and, while it is set, sites of one shared network being read at once (the sweep's site_slot): a site waits for
 # its network's room BEFORE its own time budget starts, so the spacing above queues at most this many sites' requests
 # and never runs a site's budget out (the rescreen met that at its 0.5 s pace on 2026-12-07: 484 sites deferred
@@ -951,10 +960,81 @@ def _file_edit(fn) -> None:
         pass
 
 
-def _shared_start(gaps: dict[str, float]) -> float:
+_DAYS: dict = {"path": None, "con": None}
+_DAYS_LOCK = threading.Lock()
+
+
+def _day_sql(sql: str, *args):
+    """One statement on the daily counts of every process (SQLite beside the rest file), its first row. No shared file set
+    (off): None."""
+    path = rest_file()
+    if not path:
+        return None
+    with _DAYS_LOCK:
+        if _DAYS["path"] != path:
+            con = sqlite3.connect(path + ".days", timeout=10.0, isolation_level=None, check_same_thread=False)
+            # (no WAL: two processes that switch to it at once are told "locked" without the wait of `timeout`)
+            con.executescript("PRAGMA synchronous=OFF;"
+                              "CREATE TABLE IF NOT EXISTS net_day (day TEXT, net TEXT, requests INT DEFAULT 0, "
+                              "e429 INT DEFAULT 0, e5xx INT DEFAULT 0, PRIMARY KEY (day, net)) WITHOUT ROWID;"
+                              "CREATE TABLE IF NOT EXISTS net_wait (day TEXT, net TEXT, site TEXT, "
+                              "PRIMARY KEY (day, net, site)) WITHOUT ROWID;")
+            _DAYS.update(path=path, con=con)
+        return _DAYS["con"].execute(sql, args).fetchone()
+
+
+def crawl_day() -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(time.time() - NET_DAY_H * 3600))
+
+
+def _day_add(net: str, what: str = "requests") -> None:
+    _day_sql(f"INSERT INTO net_day (day, net, {what}) VALUES (?,?,1) ON CONFLICT DO UPDATE SET {what}={what}+1",
+             crawl_day(), net)
+
+
+def net_left(net: str | None) -> float:
+    """Requests the network still gets this crawl day. A count that cannot be read: 0, and the crawl jobs stop (PACE_LOST)."""
+    global PACE_LOST
+    if not net or not rest_file():
+        return math.inf
+    try:
+        n = _day_sql("SELECT requests FROM net_day WHERE day=? AND net=?", crawl_day(), net)
+        return max(0, NET_DAY_CAPS.get(net, NET_DAY_CAP) - (n[0] if n else 0))
+    except Exception:  # noqa: BLE001 - sqlite3.Error, OSError
+        PACE_LOST = True
+        return 0
+
+
+def net_waits(url: str, net: str | None = None) -> bool:
+    """The url's network has had its requests for this crawl day: nothing more is sent, the site is not judged and is due
+    again. Noted for the count of sites that wait, per network and day (table net_wait)."""
+    net = net or (_NET_OF.get(host_of(url)) or (0, None))[1]
+    if net_left(net) > 0:
+        return False
+    try:
+        _day_sql("INSERT OR IGNORE INTO net_wait VALUES (?,?,?)", crawl_day(), net, site_of(url))
+    except Exception:  # noqa: BLE001 - a note only
+        pass
+    return True
+
+
+def note_status(url: str, status: int) -> None:
+    """A 429 or 5xx answer, on its network's daily count (what a cap is set by)."""
+    net = (_NET_OF.get(host_of(url)) or (0, None))[1]
+    if net and (status == 429 or status >= 500):
+        try:
+            _day_add(net, "e429" if status == 429 else "e5xx")
+        except Exception:  # noqa: BLE001 - a note only
+            pass
+
+
+def _shared_start(gaps: dict[str, float], net: str | None = None) -> float:
     """(2026-12-22) The paced jobs' starts, shared by every process of this machine beside the rest file: 0 and `now`
-    booked for every key (a /24, a host), or the seconds until all are free. No file, or one that cannot be used: 0,
-    this process's own pace stands."""
+    booked for every key (a /24, a host), or the seconds until all are free. No shared file set (off): 0, this
+    process's own pace stands. (2026-12-26) A file that cannot be used: inf, and nothing is sent (PACE_LOST): jobs run
+    beside each other, and only the file holds them to one pace. net: the request also counts for this network's
+    crawl day; inf when that is used up (NET_DAY_CAP)."""
+    global PACE_LOST
     path = rest_file()
     if not path:
         return 0.0
@@ -971,21 +1051,60 @@ def _shared_start(gaps: dict[str, float]) -> float:
                 d = {}
             wait = max(d.get(k, 0.0) + g - now for k, g in gaps.items())
             if wait <= 0:
+                if net:
+                    if net_left(net) <= 0:
+                        return math.inf
+                    _day_add(net)
                 d = {k: t for k, t in d.items() if now - t < 600.0} | dict.fromkeys(gaps, now)
             f.seek(0)
             f.truncate()
             f.write(json.dumps(d))
+            PACE_LOST = False
             return max(wait, 0.0)
-    except (OSError, TypeError, AttributeError) as e:
-        global _PACE_FILE_SAID
-        if not _PACE_FILE_SAID:
-            _PACE_FILE_SAID = True
-            print(f"  ! pace file {path}.pace unusable ({type(e).__name__}): the pace holds within this process only",
-                  file=sys.stderr, flush=True)
-    return 0.0
+    except (OSError, TypeError, AttributeError, sqlite3.Error) as e:
+        if not PACE_LOST:
+            print(f"  ! pace file {path}.pace unusable ({type(e).__name__}): nothing is sent", file=sys.stderr, flush=True)
+        PACE_LOST = True
+    return math.inf
 
 
-_PACE_FILE_SAID = False
+PACE_LOST = False        # the shared pace file could not be used at the last start: a crawl job stops (screen, refresh)
+_PLACES: dict = {"path": None, "fd": None, "held": set()}      # this process's places in the shared slot file
+
+
+def _place(key: str) -> int | None:
+    """(2026-12-26) One of a /24's NET_CONCURRENCY request places, shared by every process of this machine: a locked byte
+    of one file beside the rest file, which the system frees when its process ends, however it ends. None: all are
+    taken (or the file cannot be used). -1: no shared file, this process's own count stands. The caller holds _NET_LOCK."""
+    path = rest_file()
+    if not path:
+        return -1
+    import fcntl
+    try:
+        if _PLACES["path"] != path:       # (opened once: closing any handle of the file would free every place)
+            _PLACES.update(path=path, fd=os.open(path + ".slots", os.O_RDWR | os.O_CREAT, 0o600), held=set())
+        at = zlib.crc32(key.encode()) * NET_CONCURRENCY
+        for n in range(at, at + NET_CONCURRENCY):
+            if n not in _PLACES["held"]:
+                try:
+                    fcntl.lockf(_PLACES["fd"], fcntl.LOCK_EX | fcntl.LOCK_NB, 1, n)
+                except (BlockingIOError, PermissionError):
+                    continue
+                _PLACES["held"].add(n)
+                return n
+    except OSError:
+        pass
+    return None
+
+
+def _net_free(key: str, place: int) -> None:
+    """Give back a request slot of this process and its shared place."""
+    with _NET_LOCK:
+        _NET_BUSY[key] = max(0, _NET_BUSY.get(key, 1) - 1)
+        if place in _PLACES["held"]:
+            import fcntl
+            fcntl.lockf(_PLACES["fd"], fcntl.LOCK_UN, 1, place)
+            _PLACES["held"].discard(place)
 
 
 def wait_start(url: str, deadline: float) -> float | None:
@@ -1000,12 +1119,12 @@ def wait_start(url: str, deadline: float) -> float | None:
     except (OSError, ValueError, IndexError):
         key = UNKNOWN_NET
     waited = 0.0
-    while not net_resting(key):
+    while not net_resting(key) and not net_waits(url, key):
         with _PACE_LOCK:
             t = time.monotonic()
             wait = _SENT.get(key, -1e9) + NET_PACE_S - t
             if wait <= 0 and NET_PACE_S > 0:
-                wait = _shared_start({key: NET_PACE_S})
+                wait = _shared_start({key: NET_PACE_S}, key)
             if wait <= 0:
                 _SENT[key] = t
                 return waited
@@ -1240,9 +1359,16 @@ def _net_429(key: str) -> None:
             d = STATS.setdefault("net_rest", {})
             d[key] = d.get(key, 0) + 1
 
+    def edit(d):            # (2026-12-26) the same count over every process, and the rest it leads to
+        d[f"429:{key}:{now}:{os.getpid()}"] = [now + NET_429_WINDOW_S, 429, ""]
+        if sum(k.startswith(f"429:{key}:") for k in d) >= NET_429_N:
+            d.setdefault(f"net:{key}", [round(now + NET_REST_S, 1), 429, "three 429s on one network"])
+    _file_edit(edit)
+
 
 def net_resting(key: str | None) -> bool:
-    return bool(key) and _NET_REST.get(key, 0) > time.time()
+    now = time.time()
+    return bool(key) and (_NET_REST.get(key, 0) > now or shared_rests().get(f"net:{key}", [0])[0] > now)
 
 
 UNKNOWN_NET = "unknown"      # the network of every host whose lookup failed on our side: paced and capped as one
@@ -1283,12 +1409,13 @@ async def net_slot(client, url: str, deadline: float):
                       PublicOnlyBackend)
     key = await _net_key(host_of(url)) if real else None
     got = key is None
-    if net_resting(key):            # the platform rate-limited us: no request to it until its rest ends
+    if net_resting(key) or key and net_waits(url, key):     # it rate-limited us (its rest), or has had its requests of the day
         yield False
         return
     while not got:
         with _NET_LOCK:
-            if _NET_BUSY.get(key, 0) < NET_CONCURRENCY:
+            place = _place(key) if _NET_BUSY.get(key, 0) < NET_CONCURRENCY else None
+            if place is not None:
                 _NET_BUSY[key] = _NET_BUSY.get(key, 0) + 1
                 got = True
                 break
@@ -1317,8 +1444,7 @@ async def net_slot(client, url: str, deadline: float):
                     _NET_NEXT[key], _HOST_AT[host] = at + pace, at
                     _NEXT[host] = max(_NEXT.get(host, 0.0), at + hg)
             if not got:                 # (its slot goes back at once)
-                with _NET_LOCK:
-                    _NET_BUSY[key] = max(0, _NET_BUSY.get(key, 1) - 1)
+                _net_free(key, place)
                 key = None
             else:
                 # (2026-12-22) a start whose event loop was busy comes late: the ones after it wait for it, so the gap
@@ -1333,7 +1459,7 @@ async def net_slot(client, url: str, deadline: float):
                         t = time.monotonic()
                         wait = max(at, _SENT.get(key, -1e9) + pace, _SENT.get(host, -1e9) + hg) - t
                         if wait <= 0:
-                            wait = _shared_start({key: pace, host: hg})
+                            wait = _shared_start({key: pace, host: hg}, key)
                         got = t + max(wait, 0.0) <= deadline - 0.1
                         if got and wait <= 0:
                             _SENT[key] = _SENT[host] = t
@@ -1341,8 +1467,7 @@ async def net_slot(client, url: str, deadline: float):
                         break
                     await asyncio.sleep(wait)
                 if not got:         # (or its turn moved past the deadline) the caller's next look answers from the rest
-                    with _NET_LOCK:
-                        _NET_BUSY[key] = max(0, _NET_BUSY.get(key, 1) - 1)
+                    _net_free(key, place)
                     got, key = False, None
         if got and real:
             tally("net", key)
@@ -1350,8 +1475,7 @@ async def net_slot(client, url: str, deadline: float):
         yield got
     finally:
         if got and key is not None:
-            with _NET_LOCK:
-                _NET_BUSY[key] = max(0, _NET_BUSY.get(key, 1) - 1)
+            _net_free(key, place)
 
 
 async def site_slot(url: str, deadline: float, room=None) -> str | bool | None:
@@ -1365,6 +1489,8 @@ async def site_slot(url: str, deadline: float, room=None) -> str | bool | None:
     neither is held while waiting for the other); unless the answer is False the caller releases it."""
     key = await _net_key(host_of(url)) if NET_PACE_S > 0 else None
     while key is not None or room is not None:
+        if key and net_waits(url, key):
+            return False
         cap = SITES_MAX                 # read once: room.py may lift it meanwhile
         with _NET_LOCK:
             if (key is None or _NET_SITES.get(key, 0) < NET_SITE_CONCURRENCY and
@@ -1710,6 +1836,7 @@ async def _robots_check(client, url: str, deadline: float, timeout_s: float | No
                     t = min(wait, left) if timeout_s else min(HOST_TIMEOUT_S, left)
                     async with client.stream("GET", robots_url, follow_redirects=False,
                                              timeout=httpx.Timeout(t, connect=min(t, 3.0)) if timeout_s else _timeout(t)) as r:
+                        note_status(robots_url, r.status_code)
                         body, end = bytearray(), time.monotonic() + t
                         if r.status_code == 200:  # at most MAX_ROBOTS_BYTES + 1 read, within the timeout overall
                             async for chunk in r.aiter_bytes():

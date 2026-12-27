@@ -33,8 +33,7 @@ next run takes them first; a site tried in the last RETRY_GAP_H is not tried aga
 
 Bounds per run: sites (auto PERIOD share, at most SITES_MAX), requests (`ATLAS_RESCREEN_MAX_REQUESTS`, at most
 REQUESTS_HARD, counted from livefetch.STATS: pages and robots.txt alike), wall (`ATLAS_RESCREEN_WALL_S`, at most
-WALL_HARD), per /24 requests (NET_CAP, counted together with the refresh's own per-/24 count when inside it, the
-screen's requests included: review of #75). The screen's chunks are sized by their worst case (EST_SWEEP_MAX a site)
+WALL_HARD), per /24 requests (livefetch.NET_DAY_CAP a crawl day, every job's together). The screen's chunks are sized by their worst case (EST_SWEEP_MAX a site)
 so the request cap holds when escalations fan out. Off unless `ATLAS_RESCREEN=1` (inside `jobs refresh`); `jobs
 rescreen` runs it by hand.
 """
@@ -56,23 +55,13 @@ POOL_ERROR = "no_offers"        # the screen verdict this rescreens (no_offer_st
 # hand (ATLAS_RESCREEN_SITES / _MAX_REQUESTS / _WALL_S / _USD, or the command's flags). What protects the sites is
 # unchanged: each site at most once per ATLAS_RESCREEN_DAYS (the slice is the pool's share of the period, plus the
 # catch-up of sites past it) and never within MIN_AGE_D of its last screen, HOST_PER_RUN sites of one host a run,
-# NET_CAP requests per shared /24, robots.txt, per-host pacing and the refusal ladder.
+# livefetch.NET_DAY_CAP requests per shared /24 and day, robots.txt, per-host pacing and the refusal ladder.
 SITES_MAX = float("inf")
 REQUESTS_HARD = float("inf")
 WALL_HARD = float("inf")
 RETRY_GAP_H = 20.0              # a site tried (and not screened) is not tried again sooner
 MAX_FAILS = 2                   # failed reads in a row before the site is recorded `failed` (onboarding's two passes)
 SLICE = 40                      # home pages fetched together
-NET_CAP = 300                   # pre-check requests per shared /24 per run (one in five sites is on Squarespace's)
-# (2026-12-10, docs/DECISIONS.md "Limits lifted for recall", docs/LIMITS.md L2) per-network caps from the tolerance
-# ramp (ops/net_ramp.py): the page volume each busy /24 answered after that day's refresh with no throttle, 5xx,
-# refusal or latency signal, rounded down to 50 (the five below it ran out of due pages, not out of tolerance).
-# 198.49.23.0/24 throttled at 1,200 (600 kept); 198.185.159.0/24 throttled at 300 and keeps NET_CAP; untested
-# networks keep NET_CAP. Same pace (NET_PACE_S, livefetch slots); the run reads more of a network's sites, not faster
-# (2026-12-11, "robots.txt spaced like pages") the rescreen spaces every start (NET_PACE_S 1 s, robots.txt included)
-# since 12-07; the robots-spaced ramp answered 1,082 / 1,192 more pages on the two Squarespace /24s with no signal
-NET_CAPS: dict[str, int] = {"198.185.159.0/24": 1050, "198.49.23.0/24": 1150, "146.75.93.0/24": 650,
-                            "172.66.3.0/24": 550, "162.159.143.0/24": 500, "141.193.213.0/24": 400, "23.227.38.0/24": 350}
 MIN_AGE_D = 7.0                 # a site screened more recently than this is never rescreened
 NEED_HORIZON_D = 14             # days ahead the catch-up looks (need)
 HOST_PER_RUN = 3                # sites of one host a run (a group's location pages; livefetch paces them anyway)
@@ -103,7 +92,7 @@ CANARY_TIMEOUT_S = 4.0
 # 'shared network busy' on 12-07 (our own queue ran past the budget; nothing asked). Pace unchanged; only the order
 SLICE_NET = 10
 RESERVE_SHARE = 1.0             # (fixes4) extra sites planned past the run's n, read only in place of a resting network's
-NET_PRECHECK = 1                # what a pre-check counts against its network's NET_CAP (watch.fetch: one per page asked)
+NET_PRECHECK = 2                # requests a pre-check is planned at on its network's day (robots.txt and the page)
 NET_LOOKUP_BATCH = 256          # hosts resolved together while the slice is planned (a name lookup, no request)
 ESC_RESERVE = 0.25             # share of the request cap kept for escalations when pre-checks stop
 ESC_CHUNK = 30                  # sites per screen call (one area label)
@@ -246,8 +235,7 @@ def pick(con, n: int, skip, now: datetime | None = None, cfg: dict | None = None
     Angeles sites rescreened up to 2.4 days late on 12-25 / 12-26).
 
     (2026-12-07, docs/DECISIONS.md "Rescreen shares a capped network fairly") net_of(url) -> the url's shared network
-    (/24) and room(net) -> requests that network has left in this run (NET_CAP, less what the refresh and this run
-    already sent): a network's sites are taken oldest first only while their planned requests (site_cost) fit its
+    (/24) and room(net) -> requests that network has left this crawl day (livefetch.net_left): a network's sites are taken oldest first only while their planned requests (site_cost) fit its
     room, ESC_RESERVE of it kept for unforeseen screens; the rest are not picked (untouched, so still the oldest: the next run takes them first) and the slice fills
     from other networks. Before, the slice took sites whatever their network, the capped ones were pre-checked and then
     found no room for the screen (deferred:net_cap), and the next run pre-checked the same oldest sites again: 3,106
@@ -292,7 +280,7 @@ def pick(con, n: int, skip, now: datetime | None = None, cfg: dict | None = None
                 # a site planned for its pre-check only leaves ESC_RESERVE of the room for the screens of the sites
                 # whose home page turns out to need one (taken oldest first by _sweep; any left over wait, deferred,
                 # for the next run); a full-cycle site brings its screen's room with it
-                if spent.get(k, 0) + cost + (0 if expects_sweep(c, cfg) else math.floor(ESC_RESERVE * r)) > r:
+                if spent.get(k, 0) + cost + (0 if expects_sweep(c, cfg) else ESC_RESERVE * r) > r:
                     net_later.add(c["url"])
                     continue
                 spent[k] = spent.get(k, 0) + cost
@@ -740,38 +728,19 @@ def _requests_now() -> int:
         return sum((lf.STATS.get("net") or {}).values())
 
 
-class _NetCount:
-    """(review of #75) The per-/24 request count watch.fetch keeps (net_count / net_cap), shared with the refresh that
-    runs this step: every request is counted in this run's own dict AND in the refresh's (`shared`, capped at
-    `shared_cap`), so a shared network gets at most the refresh's cap from both together and at most NET_CAP from the
-    rescreen. watch.fetch compares get(k) with the cap it is given (NET_CAP) and then sets get(k) + 1."""
+class _Nets:
+    """The room each shared network has left this crawl day (livefetch.net_left: every job's requests together); none for
+    a network this run set aside."""
 
-    def __init__(self, own_cap: int, shared: dict | None = None, shared_cap: int | None = None,
-                 own_caps: dict | None = None, shared_caps: dict | None = None):
-        self.own, self.own_cap = {}, own_cap
-        self.shared, self.shared_cap = (shared if shared is not None else {}), shared_cap or None
-        # (2026-12-10, docs/DECISIONS.md "Limits lifted for recall") per-network caps the tolerance ramp sized apart
-        # (NET_CAPS here, refresh.NET_CAPS for the shared count); every other network: own_cap / shared_cap
-        self.own_caps, self.shared_caps = dict(own_caps or {}), dict(shared_caps or {})
+    def __init__(self):
+        self.aside: set = set()
 
-    def cap(self, k) -> int:
-        return self.own_caps.get(k, self.own_cap)
-
-    def get(self, k, d=0):
-        v = self.own.get(k, d)
-        if self.shared_cap:
-            v = max(v, self.shared.get(k, 0) - (self.shared_caps.get(k, self.shared_cap) - self.cap(k)))
-        return v
-
-    def add(self, k, n: int = 1) -> None:
-        self.own[k] = self.own.get(k, 0) + n
-        self.shared[k] = self.shared.get(k, 0) + n
-
-    def __setitem__(self, k, _v) -> None:
-        self.add(k, 1)
+    def left(self, k) -> float:
+        from .. import livefetch as lf
+        return 0 if k in self.aside else lf.net_left(k)
 
     def full(self, k, more: int = 0) -> bool:
-        return k is not None and self.get(k) + more > self.cap(k)
+        return k is not None and more > self.left(k)
 
 
 def run(*a, **kw) -> dict:
@@ -809,12 +778,10 @@ def slice_net() -> int:
 
 
 def _run(con=None, sites: int | None = None, max_requests: int | None = None, wall_s: float | None = None,
-         usd: float | None = None, extract: bool = True, dry_run: bool = False, skip=None,
-         net_count: dict | None = None, net_cap: int | None = None) -> dict:
+         usd: float | None = None, extract: bool = True, dry_run: bool = False, skip=None) -> dict:
     """One rescreen run (see the module doc). extract=False: pre-checks only (sites that would be escalated are left
     as they are, tried again on a later run). dry_run: the slice and counts only (no network, no writes). Returns
-    the run summary (also meta rescreen:last on a real run). net_count / net_cap: the refresh's per-/24 count and cap,
-    when this runs inside it (review of #75: the rescreen's requests count against the refresh's cap too)."""
+    the run summary (also meta rescreen:last on a real run)."""
     con = con or store.connect()
     cfg = settings()
     t0 = time.monotonic()
@@ -842,10 +809,7 @@ def _run(con=None, sites: int | None = None, max_requests: int | None = None, wa
         res["stopped"] = "nothing to do (sites, requests or wall is 0)"
         return _finish(con, res, t0)
     skip = skip or watch.rest_skip(con)
-    from . import refresh as _refresh
-    nets = _NetCount(NET_CAP, net_count, net_cap, own_caps=NET_CAPS,
-                     shared_caps={k: max(1, int(v * net_cap / _refresh.NET_CAP)) for k, v in _refresh.net_caps_now().items()}
-                     if net_cap else None)
+    nets = _Nets()
     # (2026-12-07) each shared network's room in this run plans the slice (pick) and its order (slices)
     net_of = _NetLookup([c["url"] for c in candidates(con, now_dt, cfg)])
     # (2026-12-07, fixes4; docs/DECISIONS.md "Rescreen passes over a resting network") planned with a reserve: a
@@ -854,7 +818,7 @@ def _run(con=None, sites: int | None = None, max_requests: int | None = None, wa
     # Squarespace's two /24s. Its sites not yet reached are passed over (untouched: still the oldest, the next run
     # takes them first) and the run's other networks' next-oldest sites take their place, up to n sites read
     picked, counts = pick(con, n, skip, now_dt, cfg, net_of=net_of,
-                          room=lambda k: max(0, nets.cap(k) - nets.get(k)))
+                          room=nets.left)
     planned_net: dict = {}
     for c in picked:
         k = net_of(c["url"])
@@ -865,7 +829,7 @@ def _run(con=None, sites: int | None = None, max_requests: int | None = None, wa
     reserve, _ = pick(con, math.ceil(n * RESERVE_SHARE) if picked else 0,
                       lambda u: "planned" if u in chosen or _host(u) in chosen_hosts else (skip(u) if skip else None),
                       now_dt, cfg, net_of=net_of,
-                      room=lambda k: max(0, nets.cap(k) - nets.get(k) - planned_net.get(k, 0)))
+                      room=lambda k: max(0, nets.left(k) - planned_net.get(k, 0)))
     n = len(picked)
     res["reserve"] = len(reserve)
     res["by_city"] = _count([p["city"] or "other" for p in picked])     # (review) the planned sites only
@@ -931,9 +895,10 @@ def _run(con=None, sites: int | None = None, max_requests: int | None = None, wa
                  cfg["full_every"] - 1 for u in prevs}
         bare = fulls
         items = [{"url": u, "etag": None if bare[u] else prevs[u].get("etag"),
-                  "last_modified": None if bare[u] else prevs[u].get("last_modified")} for u in prevs]
+                  "last_modified": None if bare[u] else prevs[u].get("last_modified")}
+                 for u in prevs if _net_of(u) not in nets.aside]
         b0 = used()
-        got = watch.fetch(items, skip=skip, net_cap=NET_CAP, net_count=nets, net_caps=NET_CAPS)
+        got = {u: dict(watch.CAPPED) for u in prevs} | watch.fetch(items, skip=skip)
         res["precheck_requests"] += used() - b0
         from . import page_store
         if page_store.keep_fetched(con, got, "rescreen", {p["url"]: p.get("owner") for p in part}):  # (2026-12-07)
@@ -967,7 +932,7 @@ def _run(con=None, sites: int | None = None, max_requests: int | None = None, wa
             # this run asks that network nothing more (its sites stay oldest: the next run takes them first). Its own
             # count only: the refresh's shared count is not raised
             muted.add(key)
-            nets.own[key] = max(nets.own.get(key, 0), nets.cap(key) + 1)
+            nets.aside.add(key)
         res["set_aside_nets"] = sorted(muted)
         alive += [lf_host(u) for u, g in got.items() if int(g.get("status") or 0)][:5]
         alive = alive[-10:]
@@ -1034,15 +999,14 @@ def _run(con=None, sites: int | None = None, max_requests: int | None = None, wa
             # (2026-12-14) the sitemap probe of the slice's no-sign sites, then each one's verdict as above. A site
             # whose shared network has no room left for the probe's files is concluded as before, with no probe
             keys = _net_keys([p["url"] for p, _a, _g in probe_q])
-            room = []
+            room, held = [], {}
             for p, a, g in probe_q:
                 k_ = keys.get(p["url"])
-                if nets.full(k_, discover_sitemap_cost()):
+                if nets.full(k_, discover_sitemap_cost() * (held.get(k_, 0) + 1)):
                     res["sitemap_net_full"] = res.get("sitemap_net_full", 0) + 1
                 else:
                     room.append((p, a))
-                    if k_ is not None:
-                        nets.add(k_, discover_sitemap_cost())      # its room held before the probe goes out
+                    held[k_] = held.get(k_, 0) + 1      # its room held before the probe goes out
             b1 = used()
             got_sm = probe_sitemaps([(p["url"], a.get("final") or p["url"]) for p, a in room], deadline)
             res["sitemap_requests"] = res.get("sitemap_requests", 0) + used() - b1
@@ -1134,7 +1098,7 @@ def _net_of(url: str) -> str | None:
 
 
 def _sweep(con, escalate: list[tuple[dict, dict]], res: dict, deadline: float, max_req: int, used, usd: float,
-           nets: _NetCount | None = None) -> None:
+           nets: _Nets | None = None) -> None:
     """The onboarding screen of each escalated site (discover.read_venue_sites, deep), in chunks of one area, with the
     pre-check's home page handed over (discover._home_keep: no second request for it). Verdicts as onboarding's.
     (review of #75) A chunk starts only when its sites' worst case (EST_SWEEP_MAX each) fits under the request cap,
@@ -1144,7 +1108,7 @@ def _sweep(con, escalate: list[tuple[dict, dict]], res: dict, deadline: float, m
     from .. import livefetch as lf
     from . import discover, jobs, layers, screen
     from .screen import _area_key
-    nets = nets or _NetCount(NET_CAP, own_caps=NET_CAPS)
+    nets = nets or _Nets()
     groups: dict[tuple, list] = {}
     for p, a in escalate:
         if nets.full(_net_of(p["url"]), EST_SWEEP):
@@ -1199,8 +1163,6 @@ def _sweep(con, escalate: list[tuple[dict, dict]], res: dict, deadline: float, m
             chunk = [x for x in chunk if x not in full]
             if not chunk:
                 continue
-        with lf._NET_LOCK:
-            net_before = dict(lf.STATS.get("net") or {})
         owners = [p["owner"] for p, _ in chunk]
         # site-mates: other venues listing the same website (a group's branches), as onboarding read them together
         webs = {p["url"]: _site_url(p.get("website")) or p["url"] for p, _ in chunk}
@@ -1254,11 +1216,6 @@ def _sweep(con, escalate: list[tuple[dict, dict]], res: dict, deadline: float, m
             for p, _a in chunk:
                 discover._HOME_KEPT.pop(webs[p["url"]], None)
                 discover._KNOWN_PAGES.pop(discover._site_key(webs[p["url"]]), None)
-            with lf._NET_LOCK:
-                net_after = dict(lf.STATS.get("net") or {})
-            for k, n in net_after.items():      # the screen's requests, pages and robots.txt, per shared network
-                if k is not None and n > net_before.get(k, 0):
-                    nets.add(k, n - net_before.get(k, 0))
         cost = float(r.get("cost_usd") or 0.0)
         res["cost_usd"] = round(res["cost_usd"] + cost, 4)
         res["calls"] += int(r.get("calls") or 0)
@@ -1512,7 +1469,7 @@ def read_candidates(con, now: datetime | None = None, days: float = 30.0, urls: 
 def _net_spread(picked: list[dict], res: dict) -> list[dict]:
     """(review) The re-read has no pre-check, so livefetch has not resolved these hosts and _sweep's per-/24 count
     would start blind. Each host's shared network is looked up first (a name lookup, no request), and no more sites
-    of one network are taken than NET_CAP allows at EST_SWEEP requests each (one in five sites is on Squarespace's);
+    of one network are taken than its day has room for (livefetch.net_left) at EST_SWEEP requests each (one in five sites is on Squarespace's);
     the rest wait for a later run, untouched (still least recently read)."""
     import asyncio
     from .. import livefetch as lf
@@ -1533,7 +1490,7 @@ def _net_spread(picked: list[dict], res: dict) -> list[dict]:
     out = []
     for c in picked:
         k = _net_of(c["url"])
-        if k is not None and (per.get(k, 0) + 1) * EST_SWEEP > NET_CAPS.get(k, NET_CAP):
+        if k is not None and (per.get(k, 0) + 1) * EST_SWEEP > lf.net_left(k):
             res["deferred"]["net_cap"] = res["deferred"].get("net_cap", 0) + 1
             continue
         per[k] = per.get(k, 0) + 1
@@ -1606,7 +1563,7 @@ def reread(con=None, sites: int = 0, days: float = 30.0, max_requests: int | Non
     """`jobs rescreen --reread`: the onboarding screen again (discover.read_venue_sites, deep) over `sites` of the
     read_candidates, HOST_PER_RUN per host, resting hosts left out. A watched site only gains (_kept): the pages the
     refresh already reads are fetched for their links but not extracted again; rows come from pages not watched yet,
-    which are then enrolled. By hand only: nothing schedules it. Same bounds as run(): requests, wall, spend, NET_CAP
+    which are then enrolled. By hand only: nothing schedules it. Same bounds as run(): requests, wall, spend, NET_DAY_CAP
     per shared /24, robots.txt, pacing, the refusal ladder; the model's usage limit stops it at once. Returns the
     summary (meta rescreen:reread:last on a real run)."""
     con = con or store.connect()
@@ -1646,7 +1603,7 @@ def reread(con=None, sites: int = 0, days: float = 30.0, max_requests: int | Non
     base = _requests_now()
     prevs = {c["url"]: (watch._row(con, c["url"]) or {"url": c["url"], "owner": c["owner"]}) for c in picked}
     rss = _rs_rows(con, [c["url"] for c in picked])
-    nets = _NetCount(NET_CAP, own_caps=NET_CAPS)
+    nets = _Nets()
     picked = _net_spread(picked, res)
     escalate = [(c, {"kind": "escalate", "why": ["reread"], "prev": prevs[c["url"]], "rs": rss.get(c["url"]),
                      "keep": True, "unchanged": True}) for c in picked]

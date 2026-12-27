@@ -396,6 +396,7 @@ def meter(now: datetime | None = None, do_probe: bool = True, rows: list[dict] |
     burn, burn_src = None, None
     reads = [r for r in win if r.get("util_pct") is not None]
     recent = [r for r in reads if (now - r["_t"]).total_seconds() <= 24 * 3600]
+    before = ([r for r in reads if r not in recent][-1:] or recent[:1] or [None])[0]      # the reading a day ago
     if len(recent) >= 2 and (recent[-1]["_t"] - recent[0]["_t"]).total_seconds() >= 3600:
         burn = (float(recent[-1]["util_pct"]) - float(recent[0]["util_pct"])) / \
             ((recent[-1]["_t"] - recent[0]["_t"]).total_seconds() / 3600)
@@ -407,6 +408,7 @@ def meter(now: datetime | None = None, do_probe: bool = True, rows: list[dict] |
            "reading_at": reading["ts"] if reading else None, "status": (reading or {}).get("status"),
            "window_start": _z(start), "resets_at": _z(reset),
            "hours_to_reset": round(left_h, 1),
+           "day_pct": round(used - float(before["util_pct"]), 1) if used is not None and before else None,
            "pct_per_usd": round(k, 4), "pct_per_usd_source": k_src,
            "pipeline_usd": round(pipe_usd, 2), "pipeline_pct": pipe_pct,
            "interactive_other_pct": round(max(0.0, used - pipe_pct), 2) if used is not None else None,
@@ -494,9 +496,13 @@ def estimate(name: str, n: int, rows: list[dict] | None = None, k: float | None 
 
 
 # ---------------------------------------------------------------------------------------------------------- share
-def share_setting(default: float = 60.0) -> float | None:
-    """ATLAS_NATIONAL_WEEKLY_SHARE in percent (60, 60%, 0.6 all mean 60%); 0 / off: no share. Unset: default."""
-    v = os.environ.get("ATLAS_NATIONAL_WEEKLY_SHARE")
+LAST_DAY_H, LAST_DAY_SHARE = 24.0, 95.0      # the share in the hours before the reset (ATLAS_NATIONAL_LAST_DAY_SHARE)
+DAY_MAX_PCT = 30.0                           # ... not once this much of the week went in 24 h (the owner's rule for a day)
+
+
+def share_setting(default: float = 60.0, name: str = "ATLAS_NATIONAL_WEEKLY_SHARE") -> float | None:
+    """The setting `name` in percent (60, 60%, 0.6 all mean 60%); 0 / off: None. Unset: default."""
+    v = os.environ.get(name)
     if v is None:
         return default
     v = v.strip().rstrip("%").lower()
@@ -511,13 +517,19 @@ def share_setting(default: float = 60.0) -> float | None:
 
 def share_passed(share: float | None, m: dict | None = None) -> str | None:
     """The national loop's check before each batch: a reason once the week's total use (the real reading) is at or
-    past `share` percent, else None. No reading: None (the usage-limit answer still stops the loop)."""
+    past `share` percent, else None. No reading: None (the usage-limit answer still stops the loop).
+    (2026-12-26) In the last 24 hours before the reset the share is ATLAS_NATIONAL_LAST_DAY_SHARE (95), so the week does
+    not end unused."""
     if share is None:
         return None
     m = m if m is not None else meter()
     used = m.get("used_pct")
     if used is None:
         return None
+    name, left, day = "ATLAS_NATIONAL_WEEKLY_SHARE", m.get("hours_to_reset"), m.get("day_pct")
+    last = share_setting(LAST_DAY_SHARE, "ATLAS_NATIONAL_LAST_DAY_SHARE")
+    if left is not None and left <= LAST_DAY_H and day is not None and day < DAY_MAX_PCT and last and last > share:
+        name, share = "ATLAS_NATIONAL_LAST_DAY_SHARE", last
     if used >= share:
-        return f"weekly share: {used:.0f}% of the weekly limit used >= ATLAS_NATIONAL_WEEKLY_SHARE {share:.0f}%"
+        return f"weekly share: {used:.0f}% of the weekly limit used >= {name} {share:.0f}%"
     return None

@@ -10,6 +10,7 @@ import asyncio
 import json
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -70,6 +71,33 @@ def test_an_allergy_word_is_answered_never_dropped_in_silence():
     n = V.deals_near_v2(near=NEAR, q="dairy free dinner", at=AT, limit=1)
     assert n["next"]["q"] == "dairy free dinner"                                            # page 2 says it too
     assert "not said to be dairy free" in V.deals_near_v2(next_=n["next"])["deals"][0]["label"]
+
+
+def test_asking_for_something_else_is_told_we_only_hold_food_and_drink():
+    """(plan S5) first in `say`, on both entries; the rows are those of the same ask without it. A food ask, a venue's name
+    and a place named with the subject are not told."""
+    off = ("free museum days", "free museum days in New York", "haircut specials", "zoo tickets", "cheap oil change",
+           "gym membership deals", "where can I get a cheap pedicure", "theater tickets for Saturday", "airfare to Denver",
+           "amusement park discounts")
+    food = ("lunch near the Museum of Modern Art", "happy hour in the Museum District, Houston", "brunch at the zoo",
+            "bowling alley food specials", "kids eat free", "free coffee", "Zoo Bar", "Museum Cafe", "Cafe Sevilla", "", None,
+            "museum days and lunch deals", "tacos under $10", "family deal", "Taco Bell", "cheap dinner for two tonight",
+            "free food near me", "drinks at the Hotel Congress", "Hotel Zaza", "pizza deals near Bowling Green", "date night",
+            "bowling deals near me", "cheap hotels in Chicago", "discount movie tickets tonight")     # (we hold some of these)
+    now = datetime.now(timezone.utc)
+    for q in off:
+        assert intent.off_topic(q, now), q
+    for q in food:
+        assert not intent.off_topic(q, now), q
+    assert not intent.off_topic("Sudsy's car wash", now, "Sudsy's Car Wash")      # a place of that name, asked for
+    for run in (lambda q: V.deals_near_v2(near=NEAR, q=q, at=AT), lambda q: V.deals_near(lat=HERE[0], lon=HERE[1], q=q, when=AT)):
+        ids = lambda out: [d["id"] for k in ("deals", "chains", "also") for d in out.get(k) or []]
+        out, zoo = run("haircut specials"), run("zoo tickets")
+        for o in (out, zoo):
+            assert o["say"].startswith(intent.NOT_FOOD_SAY) and o["say"].count(intent.NOT_FOOD_SAY) == 1, o["say"]
+            assert "No venue called" not in o["say"], o["say"]
+        assert ids(out) == ids(zoo) and ids(out)
+        assert intent.NOT_FOOD_SAY not in run("lunch")["say"]
 
 
 def test_a_page_joined_from_several_engine_answers_is_near_first_as_a_whole():

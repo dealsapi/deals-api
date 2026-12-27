@@ -207,9 +207,11 @@ def wait_cause(url: str, p) -> str:
     return "robots_queue" if lf.NET_BUSY_WHY in err else "slot_queue"
 
 
+CAPPED = {"status": 0, "error": "shared network has had its requests of the day", "skipped": True, "capped": True}
+
+
 def fetch(items: list[dict], gap_s: float | None = None, host_parallel: int = HOST_PARALLEL,
-          page_budget_s: float = PAGE_BUDGET_S, skip=None, net_cap: int | None = None,
-          net_count: dict | None = None, net_caps: dict | None = None) -> dict[str, dict]:
+          page_budget_s: float = PAGE_BUDGET_S, skip=None) -> dict[str, dict]:
     """Conditional GETs for [{url, etag, last_modified}] -> {url: {status, text, etag, last_modified, bytes, error,
     final_url, wall_s, refused, skipped}}. Every request is one `verify._get` (PR #35: honest User-Agent, robots.txt
     per hop, the host's pace GAP_S / Crawl-delay, the shared network's slot, and a refusal rests the host, or on a
@@ -217,11 +219,9 @@ def fetch(items: list[dict], gap_s: float | None = None, host_parallel: int = HO
     requests to one shared network (/24) start NET_GAP_S apart (Squarespace answers 429 to bursts). skip(url) ->
     reason or None: never fetched (persistent rest periods, `rest_skip`). gap_s (optional) only ever SLOWS one host
     further than livefetch's pace (the Wayback CDX server answered 429 at 1 request/s); the default is livefetch's
-    pace alone (review of PR #37: no second pacing path). net_cap (refresh, 2026-11-20): at most this many page
-    requests to one shared network (/24) per run, counted in net_count (pass the same dict to every slice of a run);
-    pages past it are not sent ({"skipped": True, "capped": True}) and stay due for the next run. net_caps
-    (2026-12-10, docs/DECISIONS.md "Limits lifted for recall"): {network: cap} for the networks the tolerance ramp
-    sized apart (refresh.NET_CAPS, rescreen.NET_CAPS); every other network gets net_cap."""
+    pace alone (review of PR #37: no second pacing path). A page whose
+    shared network has had its requests of the crawl day (livefetch.NET_DAY_CAP) is not sent ({"skipped": True, "capped":
+    True}) and stays due."""
     from .. import livefetch as lf
 
     cond = {it["url"]: it for it in items}
@@ -249,16 +249,10 @@ def fetch(items: list[dict], gap_s: float | None = None, host_parallel: int = HO
     net_next: dict = {}
     net_lock = asyncio.Lock()
 
-    counts = net_count if net_count is not None else {}
-
     async def net_wait(u):
         keys = [(await lf._net_key(lf.host_of(u)), NET_GAP_S)]
-        if net_cap and keys[0][0] is not None:
-            cap = (net_caps or {}).get(keys[0][0], net_cap)
-            async with net_lock:
-                if counts.get(keys[0][0], 0) >= cap:
-                    return False
-                counts[keys[0][0]] = counts.get(keys[0][0], 0) + 1
+        if lf.net_waits(u, keys[0][0]):
+            return False
         if gap_s:
             keys.append(("host:" + lf.site_of(u), gap_s))
         for key, gap in keys:
@@ -283,13 +277,16 @@ def fetch(items: list[dict], gap_s: float | None = None, host_parallel: int = HO
                 out[u] = {"status": 0, "error": f"host resting ({r[0]})", "skipped": True,
                           "throttled": lf.throttle_error(r[1])}
                 return
-            if not await net_wait(u):     # this run's cap for the page's shared network is used up: stays due
-                out[u] = {"status": 0, "error": "shared network capped for this run", "skipped": True, "capped": True}
+            if not await net_wait(u):     # its shared network has had its requests of the day: stays due
+                out[u] = dict(CAPPED)
                 return
             t0 = time.monotonic()
             it = cond.get(u) or {}
             p = await verify._get(client, lf, u, time.monotonic() + (it.get("budget_s") or page_budget_s), cache=False,
                                   robots_timeout_s=12.0, req_timeout_s=it.get("req_timeout_s"))
+        if not p.status and getattr(p, "own_wait", False) and lf.net_waits(u):    # (... had them while it waited)
+            out[u] = dict(CAPPED)
+            return
         fu = getattr(p, "final_url", u) or u
         hdr = seen_hdr.get(fu) or seen_hdr.get(u) or {}
         if "(host resting)" in (p.error or "") and not hdr:

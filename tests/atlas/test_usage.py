@@ -299,6 +299,23 @@ def test_share_setting_and_check():
     assert usage.share_passed(60.0, {"used_pct": None}) is None and usage.share_passed(None, {"used_pct": 99}) is None
 
 
+def test_the_last_day_before_the_reset_has_its_own_share():
+    def at(left_h, *used):          # readings (hours before now, percent)
+        now = datetime.fromtimestamp(RESET, timezone.utc) - timedelta(hours=left_h)
+        return usage.meter(now=now, do_probe=False, rows=[row(now - timedelta(hours=h), 0, util=u) for h, u in used])
+    with env():
+        passed = lambda m, share=80.0: usage.share_passed(share, m)
+        assert at(20, (25, 70.0), (1, 85.0))["day_pct"] == 15.0
+        assert not passed(at(20, (25, 70.0), (1, 85.0))), "the last day: up to 95%"
+        assert "85% of" in passed(at(25, (25, 70.0), (1, 85.0))), "a day earlier 80% holds"
+        assert "LAST_DAY_SHARE 95%" in passed(at(20, (25, 70.0), (1, 95.0)))
+        assert "WEEKLY_SHARE 80%" in passed(at(20, (25, 54.0), (1, 84.0))), "30% of the week went in this day"
+        assert not passed(at(20, (25, 70.0), (1, 98.0)), 100.0), "never lower than the week's own share"
+        assert "80%" in passed({"used_pct": 85.0}), "a reading that names no reset"
+        os.environ["ATLAS_NATIONAL_LAST_DAY_SHARE"] = "off"
+        assert passed(at(20, (25, 70.0), (1, 85.0)))
+
+
 def test_national_stops_or_pauses_at_its_share():
     from dealfinder.atlas import national
     logs = []

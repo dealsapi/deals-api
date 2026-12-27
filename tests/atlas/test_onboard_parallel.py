@@ -400,7 +400,7 @@ def test_a_feed_replaces_a_finished_area_at_once_and_never_more_than_parallel_sc
 
 def test_an_area_cut_off_by_the_stores_lock_is_taken_again():
     """(2026-12-21) "database is locked" says nothing about an area: it is taken again at once, up to LOCK_RETRIES times,
-    and other errors are not. The run's threads wait PARALLEL_BUSY_S for the lock; other jobs wait 15 s as before."""
+    and other errors are not. The run's threads wait store.PATIENT_S for the lock; other jobs wait 15 s as before."""
     import sqlite3
     con = fresh()
     real, left, waits = onboard._onboard_close, [1], []
@@ -416,7 +416,7 @@ def test_an_area_cut_off_by_the_stores_lock_is_taken_again():
     try:
         out = onboard.run_parallel(SPECS[:2], 2, stop_at="none", report_dir=str(TMP / "rl"))
         assert all(out["areas"][x]["status"] == "complete" for x in SPECS[:2]) and len(waits) == 3, (out, waits)
-        assert set(waits) == {int(onboard.PARALLEL_BUSY_S * 1000)}, waits
+        assert set(waits) == {int(store.PATIENT_S * 1000)}, waits
         assert store.BUSY_S == 15 and con.execute("PRAGMA busy_timeout").fetchone()[0] == 15000
         assert con.execute("SELECT 1 FROM meta WHERE k='half'").fetchone() is None, "the failed try's write is undone"
         check_host_and_net_limits(list(WEB.log), dict(WEB.max_busy), "retried", robots_too=True)

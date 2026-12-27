@@ -803,16 +803,16 @@ def _kept(con, did: str) -> dict:
 
 def recheck_conditions(con, ids: list[str], log: str, asker=None, workers: int | None = None, pick=None) -> dict:
     """Check these held rows again under the rule in unit_check.PROMPT; log holds them as they were, for undo.
-    BATCH rows at a time, each batch under the morning lock, committed and logged: a stop loses at most one, and the
-    morning waits for no more than one. pick: the list's own rule, asked again for each batch: a row released, decided
+    BATCH rows at a time, each batch under the morning lock, committed and logged: a stop loses at most one. None starts
+    in the morning job's quiet hours. pick: the list's own rule, asked again for each batch: a row released, decided
     by an owner or read since the list was made is left alone."""
     from . import national, onboard
     res = {"checked": 0, "pass": 0, "fail": 0, "kept": 0, "none": 0, "not_run": 0, "rows": [], "stopped": None}
     for i in range(0, len(ids), BATCH):
         part = ids[i:i + BATCH]
         try:
-            if national.morning_wants():
-                raise onboard.Busy("the morning job is waiting for the lock")
+            if national.in_quiet():
+                raise onboard.Busy("the morning job's hours")
             with onboard.morning_lock(con), open(log, "a") as f:
                 still = set(pick(con)) if pick else set(part)
                 part = [d for d in part if d in still]
@@ -846,14 +846,13 @@ def never_checked(con, ids: list[str]) -> list[str]:
 
 def check_served(con, ids: list[str], log: str, asker=None, workers: int | None = None) -> dict:
     """Check these served rows for the first time, BATCH at a time, in the order given; each stays shown until it fails.
-    Run again, it goes on where it stopped (never_checked). It stops for the morning job (its quiet hours, or it waits for
-    the lock or holds it). log holds each row that got a verdict, before and after, for undo_served."""
+    Run again, it goes on where it stopped (never_checked). It stops for the morning job (its quiet hours, or it holds the lock). log holds each row that got a verdict, before and after, for undo_served."""
     from . import national, store
     res = {"checked": 0, "pass": 0, "fail": 0, "none": 0, "not_run": 0, "rows": [], "stopped": None}
     con.execute(f"PRAGMA busy_timeout={PAID_BUSY_S * 1000}")
     try:
         for i in range(0, len(ids), BATCH):
-            if national.morning_wants() or national.morning_runs() or national.in_quiet():
+            if national.morning_runs() or national.in_quiet():
                 return {**res, "not_run": res["not_run"] + len(ids) - i, "stopped": "the morning job's hours"}
             before = {d: _state(con, d) for d in never_checked(con, ids[i:i + BATCH])}
             got = settle(con, list(before), asker=asker, workers=workers,

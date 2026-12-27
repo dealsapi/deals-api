@@ -13,7 +13,7 @@ watch re-read, and the watch never retired an offer a page dropped. Here:
    recheck); a deal with no own-site page at all is reported (`no_link`).
 2. **One read per due page** through `watch.fetch` -> `verify._get` (honest User-Agent, robots.txt on every hop,
    per-host pace, the shared rest file, the persistent rests of `watch.rest_skip`), conditional with the stored
-   ETag / Last-Modified, which are saved from every 200. Shared networks are capped per run (NET_CAP); a page past
+   ETag / Last-Modified, which are saved from every 200. Shared networks are capped per crawl day (livefetch.NET_DAY_CAP); a page past
    the cap stays due.
 3. **Each deal on the page, no LLM.** Its stored quote and every price the quote states are still on the page ->
    confirmed with the read date (`deals.last_checked` / `last_confirmed`, the evidence row's `checked_at`, the tier
@@ -97,23 +97,7 @@ LOCK_STALE_S = 30 * 60.0
 # (2026-12-23) what a network's cap leaves for tomorrow is last in line: a page with a deal or unread offer text goes
 # before one with neither that is up to this many days longer overdue (a head start: every page still gets its turn)
 DEAL_HEAD_START_D = 3
-NET_CAP = 1500   # page requests per shared /24 per run (Squarespace) -- protects the shared platform: unchanged
-# (2026-12-10, docs/DECISIONS.md "Limits lifted for recall", docs/LIMITS.md L1) per-network caps from the tolerance
-# ramp (ops/net_ramp.py; data/logs/net-ramp-2026-12-10.json): on top of that day's refresh (1,500 pages a Squarespace
-# /24), 198.49.23.0/24 answered 600 more pages at the same pace with no throttle and throttled (robots.txt 429) at
-# 1,200; 198.185.159.0/24 throttled at 300 more, so it keeps NET_CAP. Other networks never reach NET_CAP in a run
-NET_CAPS_UNSPACED: dict[str, int] = {"198.49.23.0/24": 2100}
-# (2026-12-11, docs/DECISIONS.md "robots.txt spaced like pages") with robots.txt spaced like pages (watch.SPACE_ROBOTS)
-# both Squarespace /24s answered every due page the second ramp had (198.185.159: 1,082 more pages answered, 198.49.23:
-# 1,192 more, on top of the 12-10 refresh and the first ramp) with no throttle, 5xx or refusal: caps 1,500 + that,
-# rounded down to 50. SPACE_ROBOTS off: NET_CAPS_UNSPACED (the first ramp's), as robots.txt bursts again
-NET_CAPS: dict[str, int] = {"198.185.159.0/24": 2550, "198.49.23.0/24": 2650}
 RUN_USD = float("inf")
-
-
-def net_caps_now() -> dict[str, int]:
-    """The refresh's per-network caps for this run: the robots-spaced ramp's while watch.SPACE_ROBOTS is on."""
-    return NET_CAPS if watch.SPACE_ROBOTS else NET_CAPS_UNSPACED
 ABOVE, BELOW = 3, 1         # context blocks sent with each new offer block
 ENROL_FROM = ("no_offers", "no_offer_stored")   # screen verdicts a stored deal's page overrides
 OVERDUE_H = 26              # a page past due by this long is overdue (the service level: re-read within 26 h)
@@ -124,7 +108,8 @@ SUBPAGES_PER_SITE = 3   # per site over all runs: what one host is asked for -- 
 # (2026-11-27, "Pacing limits removed") was 300 new enrolments a run ("the first run's catch-up spreads over several
 # mornings"): no run cap; each site still gets at most SUBPAGES_PER_SITE
 SUBPAGE_RUN_CAP = float("inf")
-SLICE = 200                 # pages written together (one commit), and fetched together in a run with a wall
+SLICE = 200                 # pages fetched together in a run with a wall
+WRITE_SLICE = 20              # (2026-12-26) pages a commit: 200 held the store for 11 to 35 s, and the national job writes beside this
 # (2026-12-21, docs/DECISIONS.md "A faster crawl and morning") pages fetched together: a slice waits for its slowest
 # page, so 193 slices of 200 spent most of their 53 s each with a few requests in flight. The 9% timeouts seen at 500
 # in November came from pages waiting for their network inside their own time budget; since watch.HOST_PARALLEL at most
@@ -802,6 +787,7 @@ def link(con, dry_run: bool = False) -> dict:
     out = {"deals": len(ids), "linked": 0, "coverage_before": 0, "enrolled_new": 0, "enrolled_from_screen": 0,
            "blocked": {}, "no_link": 0, "no_link_ids": []}
     enrol: dict[str, str] = {}
+    writes: list[tuple] = []        # (2026-12-26) at the end: the national job writes beside this, and waits 90 s at most
     for did in ids:
         e = tiers.cited(ev.get(did, []))
         if not e:
@@ -833,15 +819,18 @@ def link(con, dry_run: bool = False) -> dict:
             continue
         old = have.get(did)
         if not old:
-            con.execute("INSERT INTO deal_refresh (deal_id, url, linked_at, blocked) VALUES (?,?,?,?)", (did, u, now, blocked))
+            writes.append(("INSERT OR IGNORE INTO deal_refresh (deal_id, url, linked_at, blocked) VALUES (?,?,?,?)", (did, u, now, blocked)))
         elif old != (u, blocked):
             # another cited page: the old page's verdict says nothing about this one
-            con.execute("UPDATE deal_refresh SET url=?, blocked=?, linked_at=?, verdict=CASE WHEN url=? THEN verdict END, "
+            writes.append((
+                        "UPDATE deal_refresh SET url=?, blocked=?, linked_at=?, verdict=CASE WHEN url=? THEN verdict END, "
                         "how=CASE WHEN url=? THEN how END, page_hash=CASE WHEN url=? THEN page_hash END, "
                         "misses=CASE WHEN url=? THEN misses ELSE 0 END, first_miss_at=CASE WHEN url=? THEN first_miss_at END, "
                         "last_miss_at=CASE WHEN url=? THEN last_miss_at END WHERE deal_id=?",
-                        (u, blocked, now, u, u, u, u, u, u, did))
+                        (u, blocked, now, u, u, u, u, u, u, did)))
     if not dry_run:
+        for sql, args in writes:
+            con.execute(sql, args)
         # a deal found again after the refresh expired it starts with a clean record
         con.execute("UPDATE deal_refresh SET verdict=NULL, how=NULL, misses=0, first_miss_at=NULL, last_miss_at=NULL "
                     "WHERE verdict='expired' AND deal_id IN (SELECT deal_id FROM deals WHERE status='active')")
@@ -1138,7 +1127,7 @@ def held_lock(con, by: str | None = None, wait_s: float | None = None):
 
 def run(due_only: bool = True, extract: bool = True, usd: float = RUN_USD, max_run_s: float = MAX_RUN_S,
         dry_run: bool = False, report: str | None = None, save_pages: str | None = None,
-        net_cap: int | None = NET_CAP, identity_cap: int | None = None,
+        identity_cap: int | None = None,
         page_set_max: int | None = None) -> dict:
     """One morning run (see the module doc). dry_run: link counts and due pages only (no network, no writes).
     report: JSON lines of every deal found absent or expired (deal, page, quote, reason). save_pages: a SQLite file of
@@ -1151,22 +1140,20 @@ def run(due_only: bool = True, extract: bool = True, usd: float = RUN_USD, max_r
     if dry_run:
         lk = link(con, dry_run=True)
         return {"dry_run": True, "link": lk, "due": len(targets(con, due_only))}
-    with held_lock(con) as ok:
+    with held_lock(con) as ok, store.patient(con):
         if not ok:
             return {"error": "another refresh is running (meta refresh:lock)"}
-        return _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
+        return _run(con, due_only, extract, usd, max_run_s, report, save_pages,
                     site_pages.RUN_CAP if identity_cap is None else identity_cap,
                     page_set.max_pages(con) if page_set_max is None else page_set_max)
 
 
-def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
+def _run(con, due_only, extract, usd, max_run_s, report, save_pages,
          identity_cap: int = site_pages.RUN_CAP, page_set_max: int | None = None) -> dict:
     from .. import livefetch as lf
     from . import discover, jobs, tiers
     t_start = time.monotonic()
     started = store.now_iso()
-    # (2026-12-10) the ramp's per-network caps scale with the run's cap: a hand-set --net-cap keeps them in proportion
-    caps = {k: max(1, int(v * net_cap / NET_CAP)) for k, v in net_caps_now().items()} if net_cap else None
     for d in lf.STATS.values():
         d.clear()
     res: dict = {"started": started, "link": link(con)}
@@ -1199,7 +1186,6 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
         pc = sqlite3.connect(save_pages)
         pc.execute("CREATE TABLE IF NOT EXISTS page (url TEXT PRIMARY KEY, text TEXT, blocks TEXT, at TEXT)")
     queue: list[tuple] = []          # (target, text for extraction, second-miss deals waiting on it or None, raw page)
-    net_count: dict = {}
     now_dt = datetime.now(timezone.utc)
 
     def item(t):
@@ -1217,8 +1203,10 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
                 "last_modified": None if full else p.get("last_modified")}
 
     def read(chunk):
+        if lf.PACE_LOST:
+            raise RuntimeError("the shared pace file cannot be used: no page is read")
         lock_beat(con)
-        got = watch.fetch([item(t) for t in chunk], skip=skip, net_cap=net_cap, net_count=net_count, net_caps=caps)
+        got = watch.fetch([item(t) for t in chunk], skip=skip)
         if render.ON:
             # (2026-12-10, atlas/render.py) a page that carries a stored deal and answered 200 with a script shell is
             # rendered once in headless Chromium (robots.txt per request, our User-Agent, the host's pace) and read
@@ -1226,9 +1214,9 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
             # (only where the plain body lacks a stored quote: THIN_MATCH confirms the others from it)
             want = {t["url"] for t in chunk if linked.get(t["url"]) and not t["held"]}
             render.upgrade(got, want, res, quotes={u: [d.get("r_quote") or "" for d in linked[u]] for u in want})
-        for i in range(0, len(chunk), SLICE):       # a commit per SLICE pages: other writers wait 15 s at most
+        for i in range(0, len(chunk), WRITE_SLICE):
             lock_beat(con)
-            write(chunk[i:i + SLICE], got)
+            write(chunk[i:i + WRITE_SLICE], got)
 
     def write(chunk, got):
         for t in chunk:
@@ -1286,7 +1274,8 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
     res.pop("_sib_owners")
     res.pop("_sib_sites")
     def sib_fetch(items):
-        g = watch.fetch(items, skip=skip, net_cap=net_cap, net_count=net_count, net_caps=caps)
+        con.commit()            # (2026-12-26) never a write lock held across a request or a model call
+        g = watch.fetch(items, skip=skip)
         page_store.keep_fetched(con, g, "refresh_sibling")       # (2026-12-07) the sibling pages read, kept too
         return g
     sib_state = sib_fetch_state()       # (review of #65) the caps are per venue and per run, across all its pages
@@ -1438,6 +1427,7 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
                 again = [p for p in pending if p["deal_id"] in ids]
                 verdicts = None
                 if pending and gate and not room():
+                    con.commit()
                     asked = [p["row"] for p in rest] + [_stored_row(con, p) for p in again]
                     verdicts, vm = ask_verdicts(dict(v), t["url"], asked, gate["text"], gate["kind"], local)
                     (guard.ok() if verdicts is not None else guard.fail(vm.get("error") or "no verdict"))
@@ -1478,8 +1468,7 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
     if identity_cap > 0:
         res["identity"].update(site_pages.enrol(con))
         con.commit()
-        res["identity"].update(site_pages.read_due(con, skip, t_start + max_run_s, net_cap=net_cap, net_count=net_count,
-                                                   net_caps=caps, cap=identity_cap))
+        res["identity"].update(site_pages.read_due(con, skip, t_start + max_run_s, cap=identity_cap))
     res["cost_usd"] = round(res["cost_usd"], 4)
     res["requests"] = sum((lf.STATS.get("net") or {}).values())
     res["refusals"] = sum((lf.STATS.get("refused") or {}).values())
@@ -1496,9 +1485,8 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages, net_cap,
     from . import rescreen
     if rescreen.enabled():
         try:
-            # --no-extract: pre-checks only. (review of #75) net_count / net_cap: the rescreen's requests count against
-            # this run's per-/24 cap together with the refresh's own, not beside them
-            res["rescreen"] = rescreen.run(con, skip=skip, extract=extract, net_count=net_count, net_cap=net_cap)
+            # --no-extract: pre-checks only
+            res["rescreen"] = rescreen.run(con, skip=skip, extract=extract)
         except Exception as ex:  # noqa: BLE001 - the refresh's own work is written; the rescreen resumes next run
             res["rescreen"] = {"error": f"{type(ex).__name__}: {str(ex)[:160]}"}
     # (review of #58) the owner's decisions hold over whatever this run re-activated or re-tiered (overrides.reapply:

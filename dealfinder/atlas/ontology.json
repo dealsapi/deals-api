@@ -723,5 +723,16 @@
  "curated_links": {
   "_doc": "Hand-set links by item name (lower-case, spaces collapsed): name -> dish id, or null = reviewed, no dish. They win over the rules and the model (atlas/dishes.py, via 'curated'). Add one when the hand check finds a rule or the model wrong."
  },
+ "off_topic": {
+  "_doc": "Things we hold no deals for. An ask that names one and nothing to eat or drink (intent.off_topic) is told so first in `say`; rows and order stay. A subject we hold active deals on stays off the list, or the sentence is false above them: bowling, hotel stays, movie and concert tickets, laser tag, massages and yoga classes (2026-12-26). Phrases, not bare words: 'Zoo Bar', 'Museum Cafe', 'the Museum District' and beer 'flights' are food asks. `food` are words that say food or drink is wanted and that no facet reads.",
+  "food": "eat(?:s|ing)?|food|drinks?|menu|restaurants?|din(?:e|ing)|meals?|snacks?|buffet|appetizers?|hungry",
+  "subjects": [
+   "museums", "museum (?:days?|tickets?|admission|pass(?:es)?)", "(?:zoo|aquarium) (?:days?|tickets?|admission|pass(?:es)?)",
+   "(?:theat(?:er|re)|plane|airline) tickets?", "airfare", "(?:theme|amusement) parks?",
+   "escape rooms?",
+   "haircuts?", "manicures?", "pedicures?", "nail salons?", "spa (?:days?|deals?|treatments?|packages?)",
+   "oil changes?", "car wash(?:es)?", "gym (?:memberships?|deals?|pass(?:es)?)"
+  ]
+ },
  "beer_brands": ["modelos?", "tecates?", "coronas?", "pacificos?", "sapporos?", "asahi", "bud(?:weiser)?(?: lights?)?\\b", "coors", "miller", "pbrs?\\b", "pabst", "heinekens?", "stellas?\\b(?! rosa)", "guinness", "michelob", "narragansett", "high life", "kirin", "dos equis", "peroni", "bitburger", "yuengling", "lone star"]
 }

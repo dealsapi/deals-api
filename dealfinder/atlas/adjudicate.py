@@ -500,6 +500,7 @@ def run(con, ids: list[str] | None = None, limit: int | None = None, sample: int
     if not on():
         res["off"] = "ATLAS_ADJUDICATE=0"
         return res
+    now_s = store.now_iso()         # (2026-12-26) a hold another job puts on a row while it is read here is not lifted (lifts)
     tg = targets(con, now, ids=ids, reasons=reasons, redo=redo, servable_only=servable_only)
     if ids is None and not sample:
         # (review of #268) the rows ATLAS_ADJ_PAGESET_ABSENT made eligible (714 on the 12-15 copy) are read at most
@@ -550,7 +551,6 @@ def run(con, ids: list[str] | None = None, limit: int | None = None, sample: int
     finally:
         if rep:
             rep.close()
-    now_s = store.now_iso()
     for t, g in got:
         v = g.get("verdict") or "none"
         res["read"] += 1

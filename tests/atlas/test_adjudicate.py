@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -207,6 +208,22 @@ def test_a_still_on_page_row_both_readers_serve_is_lifted_and_a_newer_miss_holds
     still_on_page(con, did, at="2099-01-01T00:00:00+00:00")
     assert doubt.doubts(con, [did]) == {did: "still_on_page"}
     assert [t["deal_id"] for t in A.targets(con, servable_only=False)] == [did]
+
+
+def test_a_hold_another_job_puts_on_the_row_while_it_is_read_stands():
+    """(2026-12-26) the national job writes beside this one: its hold is newer than what the readers read."""
+    con = fresh_db()
+    did = _write(con, "Taco Tuesday: $2 tacos", "taco tuesday $2 tacos all day long", days=[1])
+    still_on_page(con, did)
+    b = ask_b()
+
+    def held_meanwhile(prompt, schema, model):
+        time.sleep(1.1)                                     # (the store's times are whole seconds)
+        still_on_page(store.connect(), did, at=store.now_iso())
+        time.sleep(1.1)
+        return b(prompt, schema, model)
+    assert A.run(con, asker_a=ask_a(), asker_b=held_meanwhile, workers=1, apply=True, servable_only=False)["serve"] == 1
+    assert doubt.doubts(con, [did]) == {did: "still_on_page"}
 
 
 def test_a_lifted_row_still_meets_the_content_rules():

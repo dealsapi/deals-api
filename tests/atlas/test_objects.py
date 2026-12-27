@@ -110,7 +110,8 @@ def raises(fn, *a, **k) -> bool:
 
 
 # tables of other files: scratch copies, and derived or operational databases of their own
-ELSEWHERE = {"page", "place", "spot", "el", "held_offer", "pace", "request_log", "run", "parked", "robots_override", "opt_out"}
+ELSEWHERE = {"page", "place", "spot", "el", "held_offer", "pace", "request_log", "run", "parked", "robots_override", "opt_out",
+             "net_day", "net_wait"}         # (livefetch: requests per shared network and day, and the sites that wait)
 
 
 def test_everything_we_keep_is_labelled_and_nothing_unlabelled_can_be_sold():

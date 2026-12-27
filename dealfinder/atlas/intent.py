@@ -726,6 +726,27 @@ def parse(text: str | None, local_now: datetime, fuzzy: bool = True) -> dict:
     return out
 
 
+NOT_FOOD_SAY = "We only hold food and drink deals."
+_OFF_TOPIC = _lex.off_topic()
+
+
+def off_topic(text: str | None, local_now: datetime, named: str = "") -> bool:
+    """The ask names something we hold no deals for (ontology.json `off_topic`) and nothing to eat or drink. A named
+    place is not the subject ("lunch near the Museum of Modern Art"), and words it cannot judge are a food ask: missing
+    one of these costs less than telling a person who asked for food that we do not hold it. named: the venue or chain the
+    answer took the words to mean; one called by the subject ("Sudsy's Car Wash") was asked for by name."""
+    subjects, food = _OFF_TOPIC
+    low = str(text or "").lower()[:300]
+    if not subjects.search(low) or subjects.search(named):
+        return False
+    p = parse(low, local_now, fuzzy=False)
+    if p["items"] or p["cuisines"] or p["categories"] or p["daypart_source"] == "text":
+        return False
+    if p["place_explicit"]:
+        low = low.replace(p["place"], " ")
+    return bool(subjects.search(low)) and not food.search(low)
+
+
 # ---- a follow-up ask (search `context` = the words of the ask before it; docs/ATLAS.md "Follow-ups")
 _FOLLOW_LEAD = re.compile(
     r"^\s*(?:(?:ok(?:ay)?|and|so|well|hmm+|cool|nice|great|thanks|then|but|or|no|nah|yes|yeah)[,!. ]+)*"

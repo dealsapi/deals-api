@@ -5455,7 +5455,10 @@ async def _sweep_site(get, site: dict, locks: dict, sem, t_end: float, focus, na
 
                 async def fetch(u, _deadline=None):     # (pace and stop-on-refusal: verify._get, every path)
                     out["requests"] += 1
-                    return await get(u, deadline)
+                    p = await get(u, deadline)
+                    if getattr(p, "own_wait", False) and lf.net_waits(u):     # (2026-12-26) not sent, its network's day is
+                        out["own_wait"] = True                                # used up: no verdict on the site without it
+                    return p
 
                 if any(verify.host_of(site["url"]) == x or verify.host_of(site["url"]).endswith("." + x)
                        for x in MENU_ORDER_HOSTS):      # (an ordering marketplace's storefront: never swept)

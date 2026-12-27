@@ -1042,7 +1042,7 @@ _ALCOHOL = re.compile(r"martinis?|cocktails?|\bbeers?\b|\bwines?\b|\bshots?\b|ma
 _FEE = re.compile(r"\bfees?\b|\bdelivery\b|\bshipping\b|\bsurcharge\b|\bdeposit\b|\bgratuity\b|\bcover(?: charge)?\b|"
                   r"\bcorkage\b|\bparking\b", re.I)
 _PROFILES: dict = {}
-_PROFILE_MAX = 30000
+_PROFILE_MAX = 200_000     # above the store's active deals (95,187 on 2026-12-24): when the cap is below them, warm() empties what it fills
 
 
 def profile(deal: dict) -> dict:

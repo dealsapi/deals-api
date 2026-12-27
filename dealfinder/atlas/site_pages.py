@@ -303,8 +303,7 @@ def contact_link(raw: str, url: str) -> str | None:
     return best[1] if best else None
 
 
-def read_due(con, skip, deadline: float, net_cap=None, net_count=None, cap: int = RUN_CAP, slice_n: int = 100,
-             net_caps=None) -> dict:
+def read_due(con, skip, deadline: float, cap: int = RUN_CAP, slice_n: int = 100) -> dict:
     """Read the due identity pages (at most `cap` requests, none started after `deadline`, time.monotonic()), save
     their text, and enrol one linked contact page per site from a home page read. Writes and commits."""
     from . import watch
@@ -322,8 +321,7 @@ def read_due(con, skip, deadline: float, net_cap=None, net_count=None, cap: int 
             if time.monotonic() >= deadline or left <= 0:
                 break
             chunk = rows[i:i + min(slice_n, left)]
-            got = watch.fetch([{"url": r["url"]} for r in chunk], skip=skip, net_cap=net_cap, net_count=net_count,
-                              net_caps=net_caps)
+            got = watch.fetch([{"url": r["url"]} for r in chunk], skip=skip)
             for r in chunk:
                 g = got.get(r["url"]) or {"status": 0, "error": "not fetched", "skipped": True}
                 if g.get("capped"):

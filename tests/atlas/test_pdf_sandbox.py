@@ -128,6 +128,27 @@ def test_no_sandbox_means_no_pdf_and_it_is_said_once():
     assert nested.stderr.count("!! PDF: not read") == 1, nested.stderr
 
 
+def test_a_site_whose_networks_day_ends_halfway_gets_no_verdict():
+    """(2026-12-26) the home page came, its linked page or its sitemap was not sent (livefetch.net_waits): not 'read,
+    nothing posted'."""
+    home = "<html><body><h1>Vee Bar</h1><p>Welcome to the neighborhood, come and see us.</p>%s</body></html>"
+    link = "<a href='/happy-hour'>Happy Hour</a>"
+
+    async def get(u, deadline):
+        p = verify._P(u, 200 if u.endswith("/") else 0, home % link if u.endswith("/") else "", error=None if u.endswith("/") else "timeout")
+        p.own_wait = bool(p.error)
+        return p
+    real = lf.net_waits
+    try:
+        for full, verdict, link in ((True, None, link), (False, "no_offers", link), (True, None, ""), (False, "no_offers", "")):
+            lf.net_waits = lambda url, net=None: full
+            r = asyncio.run(discover._sweep_site(get, {"url": "https://vee.test/", "venues": [{"venue_id": "v", "name": "Vee Bar"}]}, {},
+                                                 asyncio.Semaphore(1), time.monotonic() + 20, None, []))
+            assert bool(r.get("own_wait")) is full and screen.reason_of(r, 0) == verdict, (full, link, r)
+    finally:
+        lf.net_waits = real
+
+
 def test_a_reader_of_ours_that_does_not_run_is_our_own_wait():
     """The home page is a PDF, or only its linked menu is: no verdict on the site, unless the PDF itself gives no text."""
     pdf = b"%PDF-1.4 x"

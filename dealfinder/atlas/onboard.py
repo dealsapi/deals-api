@@ -32,6 +32,7 @@ resumable and idempotent, safe for a city already partly screened:
 from __future__ import annotations
 
 import hashlib
+import fcntl
 import json
 import math
 import os
@@ -683,6 +684,63 @@ def until_stop(stop_at: str | None, now: datetime | None = None) -> float | None
     return max(0.0, ts(stop, True) - ts(now, False))
 
 
+# (2026-12-26, docs/DECISIONS.md "The national job beside the morning") the national job reads beside the morning refresh;
+# a job that must have the store to itself (every holder of morning_lock, jobs.ALONE) takes its turn between the national
+# job's pieces of work. Two flocks beside LOCK: `alone` holds the turn while it waits for the pieces under way, so none
+# starts before it. The system frees both when a process ends, however it ends.
+_alone = 0                       # this process has the store to itself: its own pieces of work do not wait for it
+
+
+@contextmanager
+def _flock(name: str, how: int):
+    fd = os.open(LOCK.with_name(f"{LOCK.name}.{name}"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, how)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def beside():
+    """One piece of the national job's work on the store (a map, a slice of sites, an area's close)."""
+    if _alone:
+        yield
+        return
+    with _flock("turn", fcntl.LOCK_SH):
+        work = _flock("work", fcntl.LOCK_SH)
+        work.__enter__()
+    try:
+        yield
+    finally:
+        work.__exit__(None, None, None)
+
+
+@contextmanager
+def alone():
+    """The store without the national job: waits for its pieces under way (a slice of sites: seconds to minutes)."""
+    global _alone
+    if _alone:
+        yield
+        return
+    with _flock("turn", fcntl.LOCK_EX), _flock("work", fcntl.LOCK_EX):
+        _alone += 1
+        try:
+            yield
+        finally:
+            _alone -= 1
+
+
+@contextmanager
+def national_lock():
+    """One national run at a time (its own lock: it does not hold the morning's)."""
+    try:
+        with _flock("national", fcntl.LOCK_EX | fcntl.LOCK_NB):
+            yield
+    except BlockingIOError:
+        raise Busy("another national run is going")
+
+
 @contextmanager
 def morning_lock(con=None):
     """The morning job's lock directory (ops/atlas-morning.sh: one holder, its PID inside, a dead holder's lock taken
@@ -752,7 +810,8 @@ def morning_lock(con=None):
             raise Busy(f"{LOCK} was taken by another process")
     (LOCK / "pid").write_text(str(os.getpid()))
     try:
-        yield
+        with alone():
+            yield
     finally:
         try:
             if (LOCK / "pid").read_text().strip() == str(os.getpid()):
@@ -768,6 +827,11 @@ def morning_busy(con=None) -> str | None:
     morning_lock to take over."""
     from . import refresh
     con = con or store.connect()
+    try:
+        with _flock("national", fcntl.LOCK_SH | fcntl.LOCK_NB):
+            pass
+    except BlockingIOError:
+        return "the national job is running"
     try:
         h = refresh.lock_holder(con)
     except Exception:  # noqa: BLE001 - an unreadable meta is not a reason to fetch: busy
@@ -904,7 +968,8 @@ def _onboard_area(con, area, tiles, started, max_sites, usd, outside_circle, dea
     gate = shared.gate if shared else nullcontext()
     with lf._NET_LOCK:
         ref0 = _refusal_counts(lf)
-    with gate:
+    work = beside if shared else nullcontext
+    with gate, work():
         mp = load_map(area, tiles, log)
         vs = stored_venues(con, area)
         before = summarise(con, vs)
@@ -933,11 +998,11 @@ def _onboard_area(con, area, tiles, started, max_sites, usd, outside_circle, dea
         else:
             st = screen.run([area.name], pools={area.name: rows}, slug=slug, ledger_key=ledger_key, usd_cap=usd,
                             wall_s=left or 0, chunk=chunk, lanes=lanes, max_sites=max_sites, deep=True, sample=0,
-                            after_slice=_page_saver(save_pages, saved),
+                            after_slice=_page_saver(save_pages, saved), piece=work,
                             halt_if=shared.stopped if shared else None).get(area.name) or {}
     if shared and st.get("stopped") in ALL_STOP:
         shared.stop(st["stopped"])       # the usage limit, a ceiling or the stop time: every area stops with it
-    with gate:
+    with gate, work():
         return _onboard_close(con, area, tiles, started, t0, st, st0, mp, vs, before, rows, ids, deals0, saved, ref0,
                               led0, ledger_key, max_sites, outside_circle, report_dir, shared, lent)
 
@@ -982,6 +1047,7 @@ def _onboard_close(con, area, tiles, started, t0, st, st0, mp, vs, before, rows,
                       "reasons": _delta(tot.get("reasons") or {}, st0.get("reasons") or {}),
                       "verdict_reused": int(tot.get("verdict_reused", 0)) - int(st0.get("verdict_reused", 0)),
                       "retry": int(tot.get("retry", 0)) - int(st0.get("retry", 0)),
+                      "net_day": int(tot.get("net_day", 0)) - int(st0.get("net_day", 0)),
                       "llm_calls": int(tot.get("calls", 0)) - int(st0.get("calls", 0)),
                       "cost_usd": round(float(tot.get("cost_usd", 0)) - float(st0.get("cost_usd", 0)), 4),
                       "deep_pages": int(tot.get("deep_pages", 0)) - int(st0.get("deep_pages", 0)),
@@ -1150,8 +1216,8 @@ def run_queue(path: str, log=_log, **kw) -> dict:
 
 
 # ------------------------------------------------------------------------------- several areas at once (2026-12-07)
-# docs/DECISIONS.md "Several areas onboarded at once"; docs/LIMITS.md B62-B65. ONE process, still under one hold of the
-# morning lock (one fetching job at a time, B30, unchanged): livefetch paces every host and counts every /24's
+# docs/DECISIONS.md "Several areas onboarded at once"; docs/LIMITS.md B62-B65. ONE process, under one hold of the morning
+# lock, or the national job's own (2026-12-26, B30): livefetch paces every host and counts every /24's
 # requests in flight per process, so the areas' screens run as threads of this process and every request of every
 # area passes the same per-host turn (GAP_S / Crawl-delay), the same per-/24 slots (NET_CONCURRENCY), the same
 # robots.txt cache, rests and refusal ladder as one area's did. What several screens at once could raise is how often
@@ -1181,13 +1247,9 @@ PARALLEL_NET_PACE_S = _net_pace()
 # the ones reading sites may load their map or close, so a finished area's place is taken at once (never more than
 # PARALLEL_MAX read sites: Shared.screens)
 MAP_AHEAD = 2
-# How long a thread of a parallel run waits for the store's write lock (store.BUSY_S, 15 s, everywhere else). With many
-# areas writing, a 15 s wait ran out: the run of 2026-12-21 lost four areas and some read batches to "database is
-# locked". Waiting costs one thread some time; giving up costs the read.
-PARALLEL_BUSY_S = 90.0
 LOCK_RETRIES = 2                 # times an area cut off by the store's lock is taken again at once (what it read is stored)
 STOP_ASK_S = 60.0                # the caller's own stop (stop_if: the weekly share) is asked at most this often in a hold
-ALL_STOP = ("usage_limit", "upkeep_daily", "wall", "names_down")    # a screen's stop that stops every area
+ALL_STOP = ("usage_limit", "upkeep_daily", "wall", "names_down", "pace_file")    # a screen's stop that stops every area
 #                                                                        (usd_cap: its own share)
 
 
@@ -1247,7 +1309,7 @@ def _settle_shared(con, todo, out: dict) -> None:
 
 def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, stop_if=None, slots=None, **kw) -> dict:
     """`jobs onboard --areas "A; B; C" --parallel N` (or --queue FILE --parallel N): up to N areas' screens at once,
-    in this one process, under one hold of the morning lock. Same reads, same stores and reports as the queue's; no
+    in this one process, under one hold of the morning lock (lock=False: the caller's own). Same reads, same stores and reports as the queue's; no
     host asked faster than alone, a /24 at most once per PARALLEL_NET_PACE_S (see above). Stops every area at the first usage-limit answer,
     ceiling or stop time (an area cut short stays 'partial' and resumes on the next run; a model failure is never a
     verdict). --usd, when given, is split evenly between the areas (never more in all). An area that raises is
@@ -1352,11 +1414,9 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, stop_
             out["areas"][item[0]] = one(item)[1]
 
     try:
-        with morning_lock(con) if kw.get("lock", True) else nullcontext():
+        with morning_lock(con) if kw.get("lock", True) else nullcontext(), store.patient(con):
             pace0, lf.NET_PACE_S = lf.NET_PACE_S, max(lf.NET_PACE_S, PARALLEL_NET_PACE_S)
-            busy0, store.BUSY_S = store.BUSY_S, max(store.BUSY_S, PARALLEL_BUSY_S)      # (each area's threads are new)
             iso0, store.ISOLATION = store.ISOLATION, "IMMEDIATE"
-            con.execute(f"PRAGMA busy_timeout={int(store.BUSY_S * 1000)}")
             workers = (slots.high if slots else n) + (MAP_AHEAD if feed else 0)
             ex, over = ThreadPoolExecutor(workers, thread_name_prefix="onboard-area"), threading.Event()
             try:
@@ -1383,8 +1443,7 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, stop_
                     except KeyboardInterrupt:
                         shared.stop("interrupted")
                 over.set()
-                lf.NET_PACE_S, store.BUSY_S, store.ISOLATION = pace0, busy0, iso0
-                con.execute(f"PRAGMA busy_timeout={int(busy0 * 1000)}")
+                lf.NET_PACE_S, store.ISOLATION = pace0, iso0
             _settle_shared(con, todo, out)
     except Busy as ex:
         out["error"] = f"busy: {ex}"

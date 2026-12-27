@@ -39,4 +39,4 @@ tests/live_acceptance_holdout/
 deploy/hf/
 .swarm/
 data/bot-site.directory-headers.txt
-data/.morning.lock.want
+data/.morning.lock.*

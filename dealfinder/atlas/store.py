@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -911,7 +912,11 @@ def drop_empty_triggers(con: sqlite3.Connection) -> bool:
     return True
 
 
-BUSY_S = 15.0        # how long a statement waits for another writer; onboard.run_parallel raises it for its own threads
+BUSY_S = 15.0        # how long a statement waits for another writer
+# ... in a job that writes beside others (patient: the refresh, a parallel onboarding). With many areas writing, a 15 s wait
+# ran out: the run of 2026-12-21 lost four areas and some read batches to "database is locked". Waiting costs one thread
+# some time; giving up costs the read
+PATIENT_S = 90.0
 # How a write transaction opens. "" (Python's default): at the first write, without the lock; a write that then fails
 # leaves the transaction open, the thread's next read pins a snapshot, and every later write there fails at once with
 # SQLITE_BUSY_SNAPSHOT, which no wait helps. "IMMEDIATE" takes the lock first, or fails with nothing open; set by
@@ -935,6 +940,19 @@ def err(ex: BaseException) -> str:
     the transaction read before another writer committed, and must start again)."""
     name = getattr(ex, "sqlite_errorname", None)
     return f"{type(ex).__name__}: {str(ex)[:160]}" + (f" [{name}]" if name else "")
+
+
+@contextmanager
+def patient(con):
+    """A job that writes beside other writers waits PATIENT_S for the lock; so do the threads it starts."""
+    global BUSY_S
+    was, BUSY_S = BUSY_S, max(BUSY_S, PATIENT_S)
+    con.execute(f"PRAGMA busy_timeout={int(BUSY_S * 1000)}")
+    try:
+        yield
+    finally:
+        BUSY_S = was
+        con.execute(f"PRAGMA busy_timeout={int(was * 1000)}")
 
 
 def connect() -> sqlite3.Connection:

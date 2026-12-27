@@ -185,19 +185,14 @@ def test_class_b_and_c_values_are_mains():
     assert watch.HOST_PARALLEL == 12 and watch.PAGE_BUDGET_S == 20.0 and watch.FULL_EVERY == 7
     assert watch.BACKFILL_MAX_LEVEL == 2 and watch.SCREENED_NONE_H == 30 * 24
     # per-run request counts per network and per site, revisit periods
-    assert refresh.NET_CAP == 1500 and refresh.SUBPAGES_PER_SITE == 3 and refresh.DAILY_H == 20.0
-    # (2026-12-10, L1 / L2) per-network caps from the tolerance ramp (docs/DECISIONS.md "Limits lifted for recall")
-    # (2026-12-11) robots.txt spaced: the second ramp's caps; unspaced, the first ramp's
-    assert refresh.NET_CAPS == {"198.185.159.0/24": 2550, "198.49.23.0/24": 2650}
-    assert refresh.NET_CAPS_UNSPACED == {"198.49.23.0/24": 2100} and refresh.net_caps_now() == refresh.NET_CAPS
-    assert rescreen.NET_CAPS == {"198.185.159.0/24": 1050, "198.49.23.0/24": 1150, "146.75.93.0/24": 650,
-                                 "172.66.3.0/24": 550, "162.159.143.0/24": 500, "141.193.213.0/24": 400,
-                                 "23.227.38.0/24": 350}
+    assert refresh.SUBPAGES_PER_SITE == 3 and refresh.DAILY_H == 20.0
+    # (2026-12-26) requests a shared network gets in a crawl day, every job together; more only after a ramp answered it
+    assert lf.NET_DAY_CAP == 3360 and lf.NET_DAY_CAPS == {"198.185.159.0/24": 7300, "198.49.23.0/24": 6800}
     assert refresh.HELD_CHECK_H == 24 * 7 and refresh.HELD_HOLD_H == 24 * 30 and refresh.HELD_REREAD_H == 24 * 14.0
     assert refresh.REREAD_MAX_FAILS == 3 and refresh.DEAD_READS == 3 and refresh.DEAD_H == 72.0
     assert siblings.FETCH_PER_VENUE == 2 and siblings.PER_VENUE == 4 and siblings.HELD_FRESH_H == 24.0 * 7
     assert site_pages.PER_SITE == 2 and site_pages.REREAD_D == 30 and site_pages.FAILED_D == 7 and site_pages.REST_H == 72
-    assert rescreen.NET_CAP == 300 and rescreen.HOST_PER_RUN == 3 and rescreen.MIN_AGE_D == 7.0
+    assert rescreen.HOST_PER_RUN == 3 and rescreen.MIN_AGE_D == 7.0
     assert rescreen.RETRY_GAP_H == 20.0 and rescreen.MAX_FAILS == 2 and rescreen.settings()["period_d"] == 30
     assert rescreen.NO_ANSWER_MIN == 8 and rescreen.NO_ANSWER_SHARE == 0.8 and not rescreen.enabled()
     assert discover.BRAND_BLOCKED_DAYS == 7 and discover.BRAND_BLOCKED_MAX_DAYS == 28
@@ -374,17 +369,24 @@ def _scenario(workers: int) -> dict:
 
     async def net(host):          # every host but lantern on one shared /24
         return "10.0.0.0/24" if host != "lantern.test" else "10.9.9.0/24"
+    real_waits, asked = lf.net_waits, []
     lf._net_key = net
+    # a day with room for 3 pages of the shared network
+    lf.net_waits = lambda url, k=None: k == "10.0.0.0/24" and (asked.append(url) or len(asked) > 3)
+
+    def morning():
+        asked.clear()
+        return run(site)
     try:
-        runs = [run(site, net_cap=3)]
+        runs = [morning()]
         site.pages["lantern.test/specials"] = page()
         ANSWER.clear()
         ANSWER.update({"offers": [HH, TACO]})
-        runs.append(run(site, net_cap=3))                  # the page-set read: rewrite, new, a first absence
+        runs.append(morning())                  # the page-set read: rewrite, new, a first absence
         age(con, refresh.MISS_GAP_H + 1)
-        runs.append(run(site, net_cap=3))                  # the second page-set read after the gap: retired
+        runs.append(morning())                  # the second page-set read after the gap: retired
     finally:
-        lf._net_key = real_net
+        lf._net_key, lf.net_waits = real_net, real_waits
         os.environ.pop("ATLAS_MODEL_WORKERS", None)
     by_host: dict[str, list[float]] = {}
     for t, u in site.log:
@@ -419,7 +421,7 @@ def test_one_worker_and_32_workers_send_the_same_requests_and_end_in_the_same_st
     # the refusing host: asked once, then rested on the ladder's first step (72 h), in both runs
     assert sum(1 for u in one["requests"] if u == "willow.test/hh") == 1
     assert one["ladder"]["level"] == 1 and many["ladder"]["level"] == 1, (one["ladder"], many["ladder"])
-    # the per-/24 cap of 3 page requests a run held on the shared network every morning
+    # the shared network's room for 3 pages a day held on the shared network every morning
     assert one["capped"][0] >= 1 and one["capped"] == many["capped"], one["capped"]
 
 

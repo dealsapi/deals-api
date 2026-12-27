@@ -18,10 +18,10 @@ what order, and runs them without a person:
   older than QUEUE_MAX_AGE_D.
 * **Loop** (`run`): the areas not yet complete, in queue order, PARALLEL at a time through onboard.run_parallel (one
   process, every crawl rule of livefetch / verify._get unchanged: robots.txt, honest User-Agent, per-host pace and
-  Crawl-delay, per-/24 slots and spacing, the refusal ladder). Each batch takes the morning lock for at most HOLD_MIN
-  minutes and releases it, so the morning job gets in between batches; no batch starts in the QUIET window or while
-  the morning script waits for the lock (2026-12-21: inside a hold, a finished area is replaced at once from the
-  queue, onboard.run_parallel's feed, under those same conditions); a held lock ends the run (exit 0, "busy"), never waits on it. The store is
+  Crawl-delay, per-/24 slots and spacing, the refusal ladder). No batch starts in the QUIET window
+  (2026-12-21: a finished area is replaced at once from the queue, onboard.run_parallel's feed). (2026-12-26) It runs
+  beside the morning job: its own lock, and the limits per host and per /24 are shared between processes (livefetch);
+  a job that needs the store alone goes between two slices (onboard.alone). The store is
   backed up (jobs.backup_db) once a UTC day. Runs until the queue, `--hours` (default DEFAULT_HOURS) or
   `--max-areas` is done, or the model's usage limit answers (a model failure is never a verdict).
 * **Maintenance** (`maintain`, 2026-12-15): once every queue area is onboarded, a run spends at most MAINT_HOURS a
@@ -78,7 +78,6 @@ LANES = 4                       # slices in flight per area (2 until 2026-12-21;
 FEED = _switch("ATLAS_NATIONAL_FEED")    # a finished area is replaced at once (off: a batch waits for its slowest area)
 BATCH = None                    # areas handed to one run_parallel call (default: PARALLEL, one area per lane of it)
 DEFAULT_HOURS = 6.0             # a run without --hours stops after this
-HOLD_MIN = float(os.environ.get("ATLAS_NATIONAL_HOLD_MIN") or 30)   # longest hold of the morning lock per batch
 # local hours no batch starts in (and a batch's stop time stays before): around the morning run (03:00 template)
 QUIET = os.environ.get("ATLAS_NATIONAL_QUIET", "02:30-06:00")
 FOOD = O.FOOD
@@ -231,9 +230,17 @@ def settled(report: str | None, sites: int | None) -> bool:
 
 
 def reopened(con) -> set[str]:
-    """(2026-12-22) Areas `jobs unreached` found due sites in (meta reopen:<area_key>, when) and no run took since."""
+    """(2026-12-22) Areas `jobs unreached` found due sites in (meta reopen:<area_key>, when) and no run took since; a time
+    ahead: from then on."""
     return {k for k, in con.execute("SELECT area_key FROM onboarded_area a JOIN meta m ON m.k='reopen:' || a.area_key "
-                                    "WHERE m.v > COALESCE(a.last_run_at, '')")}
+                                    "WHERE m.v > COALESCE(a.last_run_at, '') AND m.v <= ?", (store.now_iso(),))}
+
+
+def next_crawl_day() -> str:
+    from ..livefetch import NET_DAY_H
+    t = datetime.now().astimezone()
+    t = t.replace(hour=NET_DAY_H, minute=0, second=0, microsecond=0) + timedelta(days=t.hour >= NET_DAY_H)
+    return t.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 def weakest_first(con, q: dict) -> dict[str, int]:
@@ -480,16 +487,6 @@ def minutes_to_quiet(now: datetime | None = None, spec: str | None = None) -> fl
     return (w[0] - m) % 1440
 
 
-def morning_wants() -> bool:
-    """The morning script is waiting for the lock (it writes "<lock>.want" while it waits; a stale file, over two hours
-    old, is ignored)."""
-    p = O.LOCK.with_name(O.LOCK.name + ".want")
-    try:
-        return time.time() - p.stat().st_mtime < 7200
-    except OSError:
-        return False
-
-
 def morning_runs() -> bool:
     """The morning script holds the lock now (it runs on for hours after QUIET). Reads only."""
     try:
@@ -636,7 +633,7 @@ def maintain(con, q: dict, budget_h: float | None = None, parallel: int = PARALL
     out["new_venue_areas"] = len(areas)
     if areas and left() >= 60:
         t0 = time.monotonic()
-        stop_at = (now() + timedelta(seconds=min(left(), HOLD_MIN * 60))).strftime("%H:%M")
+        stop_at = (now() + timedelta(seconds=left())).strftime("%H:%M")
         r = O.run_parallel([c["spec"] for c in areas[:parallel * 2]], parallel=parallel, log=log, lanes=lanes,
                            stop_at=stop_at)
         out["steps"]["new_venues"] = {"areas": len(r.get("areas") or {}), "sites_read": r.get("sites_read"),
@@ -684,18 +681,25 @@ def weekly_share_stop(out: dict, log=_log, meter=None) -> bool:
 
 def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, hours: float | None = None,
         max_areas: int | None = None, min_venues: int = 0, backup: bool = True, log=_log, report: bool = True,
-        hold_min: float | None = None, now=None, quiet: str | None = None, mode: str = "auto",
+        now=None, quiet: str | None = None, mode: str = "auto",
         maint_hours: float | None = None) -> dict:
     """The national loop (see the module doc). Returns what it did; `stopped` says why it ended.
-    (2026-12-15, review of #257) It yields to the morning job: each batch holds the morning lock for at most hold_min
-    minutes (HOLD_MIN; run_parallel's stop time, so the areas cut short stay partial and resume next batch), no batch
-    starts inside the quiet window (QUIET, local time, around the morning run) or while the morning script waits for
-    the lock, and a run without `hours` stops after DEFAULT_HOURS."""
+    No batch starts inside the quiet window (QUIET, local time, around the start of the morning run) or reads into it, and
+    a run without `hours` stops after DEFAULT_HOURS. (2026-12-26) It runs beside the morning job, under its own lock; a job
+    that needs the store alone goes between two slices of sites (onboard.alone)."""
+    try:
+        with O.national_lock():
+            return _loop(parallel, lanes, batch, hours, max_areas, min_venues, backup, log, report, now, quiet, mode,
+                         maint_hours)
+    except O.Busy as ex:
+        return {"started": store.now_iso(), "batches": 0, "areas": {}, "sites_read": 0, "stopped": f"busy: {ex}"}
+
+
+def _loop(parallel, lanes, batch, hours, max_areas, min_venues, backup, log, report, now, quiet, mode, maint_hours) -> dict:
     now = now or datetime.now
     con = store.connect()
     q = load_queue(log=log)
     hours = DEFAULT_HOURS if hours is None else hours
-    hold = (HOLD_MIN if hold_min is None else hold_min) * 60
     batch = batch or parallel
     deadline = time.monotonic() + hours * 3600
     out: dict = {"started": store.now_iso(), "batches": 0, "areas": {}, "sites_read": 0, "parallel": parallel,
@@ -703,11 +707,6 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
     qspec = QUIET if quiet is None else quiet
     if in_quiet(now(), qspec):
         return {**out, "stopped": f"quiet window {qspec}"}
-    if morning_wants():
-        return {**out, "stopped": "the morning job is waiting for the lock"}
-    busy = O.morning_busy(con)
-    if busy:
-        return {**out, "stopped": f"busy: {busy}"}
     if weekly_share_stop(out, log):
         return out
     if backup:
@@ -721,7 +720,7 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         return out
     t0 = time.monotonic()
     q["turn"] = weakest_first(con, q)
-    slots = room.Slots(parallel, O.PARALLEL_MAX)      # one for the run: a new hold goes on where the last was
+    slots = room.Slots(parallel, O.PARALLEL_MAX)      # one for the run: a new batch goes on where the last was
     tried: set[str] = set()
     locked: set[str] = set()
     while True:
@@ -735,9 +734,6 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         if in_quiet(now(), qspec):
             out["stopped"] = f"quiet window {qspec}"
             break
-        if morning_wants():
-            out["stopped"] = "the morning job is waiting for the lock"
-            break
         if weekly_share_stop(out, log):
             break
         todo = to_read(con, q, tried, min_venues)
@@ -746,19 +742,19 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
             break
         take = todo[:min(batch, max_areas - len(tried)) if max_areas is not None else batch]
         tried.update(c["key"] for c in take)
-        # the batch's stop time: the run's end, the hold limit or the quiet window, whichever is first
+        # the batch's stop time: the run's end or the quiet window, whichever is first
         until_quiet = minutes_to_quiet(now(), qspec)
-        span = min(left_s, hold, until_quiet * 60 if until_quiet is not None else float("inf"))
+        span = min(left_s, until_quiet * 60 if until_quiet is not None else float("inf"))
         stop_at = (now() + timedelta(seconds=max(60.0, span))).strftime("%H:%M")
         log(f"  national: batch {out['batches'] + 1} (until {stop_at}, {open_files()}): "
             + "; ".join(c["name"] for c in take))
         fed: list[dict] = []
 
         def feed():
-            """(2026-12-21) the next queue area while this hold lasts (run_parallel asks one caller at a time), under
-            the same conditions a batch starts on; None ends the hold's intake."""
+            """(2026-12-21) the next queue area while this batch lasts (run_parallel asks one caller at a time), under
+            the same conditions a batch starts on; None ends the batch's intake."""
             if (max_areas is not None and len(tried) >= max_areas) or deadline - time.monotonic() <= 0 or \
-                    in_quiet(now(), qspec) or morning_wants() or weekly_share_stop(out, log):
+                    in_quiet(now(), qspec) or weekly_share_stop(out, log):
                 return None
             c = next(iter(to_read(store.connect(), q, tried, min_venues)), None)
             if c is None:
@@ -769,13 +765,13 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
             return c["spec"]
 
         def share_stop() -> str | None:
-            """(2026-12-22) The share is asked during a hold too: once passed, no slice and no Claude call starts."""
+            """(2026-12-22) The share is asked during a batch too: once passed, no slice and no Claude call starts."""
             if not weekly_share_stop(out, log):
                 return None
             llm.pause_claude(out["weekly_share"])
             return out["stopped"]
 
-        r = O.run_parallel([c["spec"] for c in take], parallel=parallel, log=log, lanes=lanes, stop_at=stop_at,
+        r = O.run_parallel([c["spec"] for c in take], parallel=parallel, log=log, lanes=lanes, stop_at=stop_at, lock=False,
                            feed=feed if FEED else None, stop_if=share_stop, slots=slots if FEED else None)
         take = take + fed
         out["batches"] += 1
@@ -788,6 +784,9 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
             if key in q["turn"] and ((got or {}).get("stopped") or (got or {}).get("error")):
                 # (2026-12-25) not read to its end: reopened again, so the next run gives it its turn too
                 con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"reopen:{key}", store.now_iso()))
+            elif key and ((got or {}).get("screen") or {}).get("net_day"):
+                # (2026-12-26) sites whose network had its requests of the day: due the next crawl day, not in RETRY_D days
+                con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"reopen:{key}", next_crawl_day()))
             if (got or {}).get("stopped") in ("wall", "stop time (after mapping)") or \
                     (got or {}).get("not_started") == "wall" or \
                     (store.lock_error((got or {}).get("error")) and spec not in locked):
@@ -797,7 +796,7 @@ def run(parallel: int = PARALLEL, lanes: int = LANES, batch: int | None = None, 
         out["sites_read"] += int(r.get("sites_read") or 0)
         _progress(con, out, t0)
         why = out.get("stopped") or r.get("stopped")       # (set here only by the share: its pause reads as a usage limit)
-        if why in ("weekly_share", "usage_limit", "upkeep_daily", "interrupted", "names_down"):
+        if why in ("weekly_share", "usage_limit", "upkeep_daily", "interrupted", "names_down", "pace_file"):
             out["stopped"] = why
             break
     out["wall_s"] = round(time.monotonic() - t0, 1)
@@ -1015,7 +1014,7 @@ def add_parser(sub) -> None:
     p.add_argument("action", choices=["plan", "run", "queue", "throughput"])
     p.add_argument("--parallel", type=int, default=PARALLEL)
     p.add_argument("--lanes", type=int, default=LANES)
-    p.add_argument("--batch", type=int, default=BATCH, help="areas per lock hold (default: --parallel)")
+    p.add_argument("--batch", type=int, default=BATCH, help="areas per batch (default: --parallel)")
     p.add_argument("--hours", type=float, default=None, help=f"stop starting areas after this many hours (default "
                                                                 f"{DEFAULT_HOURS:g})")
     p.add_argument("--mode", choices=["auto", "first-pass", "maintenance"], default="auto",
@@ -1024,8 +1023,6 @@ def add_parser(sub) -> None:
                                                                    f"ATLAS_NATIONAL_MAINT_HOURS or {MAINT_HOURS:g})")
     p.add_argument("--quiet", default=None, help="HH:MM-HH:MM local hours no batch starts in, or 'off' (default "
                                                  "ATLAS_NATIONAL_QUIET or 02:30-06:00; the morning job passes off)")
-    p.add_argument("--hold-min", type=float, default=None, help=f"longest hold of the morning lock per batch "
-                                                                 f"(default {HOLD_MIN:g} min)")
     p.add_argument("--max-areas", type=int, default=None)
     p.add_argument("--min-venues", type=int, default=0)
     p.add_argument("--no-backup", action="store_true")
@@ -1054,7 +1051,6 @@ def cli(a) -> int:
         print(json.dumps(plan(), indent=1))
         return 0
     r = run(parallel=a.parallel, lanes=a.lanes, batch=a.batch, hours=a.hours, max_areas=a.max_areas,
-            min_venues=a.min_venues, backup=not a.no_backup, hold_min=a.hold_min,
-            quiet=a.quiet, mode=a.mode, maint_hours=a.maint_hours)
+            min_venues=a.min_venues, backup=not a.no_backup, quiet=a.quiet, mode=a.mode, maint_hours=a.maint_hours)
     print(json.dumps(r, indent=1, default=str))
     return 0

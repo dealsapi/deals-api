@@ -1926,6 +1926,7 @@ def review(con, model: str = REVIEW_MODEL, max_items: int | None = None, usd: fl
         if (why_not := jobs.upkeep_room(con, start=True)):
             res["stopped"] = why_not
             break
+        con.commit()            # (2026-12-26) never a write lock held across a model call: the national job writes beside this
         meta: dict = {}
         try:
             out = call(REVIEW_PROMPT.format(items=json.dumps(items, ensure_ascii=False, indent=1)), meta)

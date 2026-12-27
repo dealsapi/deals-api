@@ -31,7 +31,7 @@
 # model calls run on the owner's fixed-price subscription, so the morning reads every due page and extracts every
 # queued one, and a failing model is stopped by the consecutive-failure guard (atlas/modelpool.py), not by dollars.
 # What protects the sites is unchanged and not set here: per-host pacing, robots.txt, the per-/24 caps, the refusal
-# ladder, one fetching job at a time (this script's lock). To bound one run by hand, export ATLAS_REFRESH_USD,
+# ladder, each shared with the national job, which runs beside this one from 07:00 (docs/LIMITS.md B30). To bound one run by hand, export ATLAS_REFRESH_USD,
 # ATLAS_REFRESH_WALL_S, ATLAS_PAGE_SET_MAX or ATLAS_UPKEEP_DAILY_USD before running it.
 set -u
 REPO=${0:A:h:h}
@@ -80,29 +80,25 @@ fi
 
 say() { print -r -- "== $(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
 
-# (2026-12-15, review of #257) a job holding the lock (an onboarding or the national loop, which holds it for at most
-# ATLAS_NATIONAL_HOLD_MIN per batch) is waited for, up to ATLAS_MORNING_WAIT_S (default 1 h), instead of skipping the
-# morning: the "$LOCK.want" file asks the national loop to start no new batch meanwhile
+# (2026-12-15, review of #257) a job holding the lock (an onboarding by hand) is waited for, up to ATLAS_MORNING_WAIT_S
+# (default 1 h), instead of skipping the morning. (2026-12-26) The national job holds its own and runs beside this one
 WAIT_S="${ATLAS_MORNING_WAIT_S:-3600}"
 waited=0
 while ! mkdir "$LOCK" 2>/dev/null; do
   holder=$(cat "$LOCK/pid" 2>/dev/null)
   if [[ -z "$holder" ]] || ! kill -0 "$holder" 2>/dev/null; then
     say "taking over a stale lock (pid ${holder:-unknown} is gone)"
-    rm -rf "$LOCK" && mkdir "$LOCK" || { say "cannot take the lock"; rm -f "$LOCK.want"; exit 1; }
+    rm -rf "$LOCK" && mkdir "$LOCK" || { say "cannot take the lock"; exit 1; }
     break
   fi
   if (( waited >= WAIT_S )); then
     say "another job holds $LOCK (pid $holder) after ${waited}s of waiting: not starting"
-    rm -f "$LOCK.want"
     exit 0
   fi
   (( waited == 0 )) && say "another job holds $LOCK (pid $holder): waiting up to ${WAIT_S}s"
-  print -r -- $$ > "$LOCK.want"
   sleep 30
   waited=$(( waited + 30 ))
 done
-rm -f "$LOCK.want"
 print -r -- $$ > "$LOCK/pid"
 # INT and TERM end the script, once the step that is running has ended (2026-12-22: they removed the lock and went on)
 trap 'rm -rf "$LOCK"' EXIT

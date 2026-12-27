@@ -13,6 +13,7 @@
   <a href="https://dealsapi.dev/limits"><img src="https://img.shields.io/badge/price-free-1a1a1c?labelColor=5c5f63" alt="Price: free"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/dealsapi/deals-api?color=1a1a1c&labelColor=5c5f63" alt="License"></a>
   <a href="https://dealsapi.dev/quickstart"><img src="https://img.shields.io/badge/docs-dealsapi.dev-1a1a1c?labelColor=5c5f63" alt="Docs: dealsapi.dev"></a>
+  <a href="https://m8ven.ai/mcp/dealsapi-deals-api-9md7cz?s=readme"><img src="https://m8ven.ai/badge/mcp/dealsapi-deals-api-9md7cz?v=5fa2ec2141e5f7a5dc8c166508cf93c4&variant=verified" alt="M8ven Score: independently scored"></a>
 </p>
 
 <p align="center">

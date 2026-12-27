@@ -700,7 +700,6 @@ def main(argv=None) -> int:
     x.add_argument("--no-extract", action="store_true", help="no LLM: new offer blocks stay queued (needs_extract)")
     x.add_argument("--wall", type=float, default=0, help="stop starting pages and calls after this many seconds "
                                                          "(default: none, every due page is read; was 3 h)")
-    x.add_argument("--net-cap", type=int, default=None, help="page requests per shared /24 per run (default 1500)")
     x.add_argument("--report", default="", help="append every deal found absent or expired as JSON lines")
     x.add_argument("--save-pages", default="", help="SQLite file: visible text of pages where a deal was absent")
     x.add_argument("--identity-cap", type=int, default=None,
@@ -1088,13 +1087,29 @@ def main(argv=None) -> int:
                                                             "page-set-replay --second-look", "unit-read",
                                                             "unit-check", "row-check", "one-day", "carried-recheck",
                                                             "adjudicate", "restore-retired", "menu-items")):
-                return _usage_exit(a, _run(a, ap))
-        return _usage_exit(a, _run(a, ap))
+                return _usage_exit(a, _go(a, ap))
+        return _usage_exit(a, _go(a, ap))
     finally:
         if was is None:
             os.environ.pop("ATLAS_REPLAY", None)
         else:
             os.environ["ATLAS_REPLAY"] = was
+
+
+# (2026-12-26) the national job waits between two slices of sites until these are done (onboard.alone), as for every holder
+# of the morning lock. tiers: it judges a row by a list it loaded at its start. The morning's other steps may run beside
+# it: chain pages, chain-review and chain-lists write chain rows and their own marks, menu-items its own table,
+# closed-sites its own list; catch-up and row-check look at the row's version again before they write; adjudicate's verdict
+# never lifts a hold put on a row after its run began; carried-recheck only asks for re-reads
+ALONE = ("tiers",)
+
+
+def _go(a, ap) -> int:
+    from . import onboard
+    if a.cmd not in ALONE:
+        return _run(a, ap)
+    with onboard.alone():
+        return _run(a, ap)
 
 
 def _usage_exit(a, rc) -> int:
@@ -1784,7 +1799,7 @@ def _run(a, ap) -> int:
                 reports = {"error": f"{type(ex).__name__}: {ex}"}
         out = refresh.run(due_only=not a.all, extract=not a.no_extract, usd=a.usd, dry_run=a.dry_run,
                           max_run_s=a.wall or refresh.MAX_RUN_S, report=a.report or None,
-                          save_pages=a.save_pages or None, net_cap=a.net_cap or refresh.NET_CAP,
+                          save_pages=a.save_pages or None,
                           identity_cap=a.identity_cap, page_set_max=a.page_set_max)
         if pre is not None:
             out["prelude"] = pre
