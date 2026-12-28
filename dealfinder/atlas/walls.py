@@ -30,6 +30,8 @@ from . import store
 from .site_finder import DNS_THREADS
 
 FEW, GROW, READ_SHARE, REFUSED_SHARE = 10, 5, 0.8, 0.1
+# walls that are the hosting company's own, whoever built the site
+WALL_OWNER = {"sg-captcha": "SiteGround", "vercel challenge": "Vercel"}
 SEED = Path(__file__).resolve().parents[2] / "data" / "seed" / "site_builders.json"
 
 
@@ -64,13 +66,12 @@ def name_builders(held: dict[str, dict], dns: dict | None = None) -> dict[str, s
     """{host: builder} of the waiting hosts whose builder is known and not stored yet."""
     builders = json.loads(SEED.read_text())["builders"]
     dns = dict(dns or {})
-    todo = [k for k in held if k.split("/")[0] not in dns and kind_of(held[k]) != "sg-captcha"]
+    todo = [k for k in held if k.split("/")[0] not in dns and kind_of(held[k]) not in WALL_OWNER]
     with ThreadPoolExecutor(DNS_THREADS) as ex:
         dns.update(zip([k.split("/")[0] for k in todo], ex.map(lambda k: dns_of(k.split("/")[0]), todo)))
     out = {}
     for k, s in held.items():
-        # (the captcha is the hosting company's own, whoever built the site)
-        b = "SiteGround" if kind_of(s) == "sg-captcha" else builder_of(dns.get(k.split("/")[0]) or [], builders)
+        b = WALL_OWNER.get(kind_of(s)) or builder_of(dns.get(k.split("/")[0]) or [], builders)
         if b and s.get("builder") != b:
             out[k] = b
     return out

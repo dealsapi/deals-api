@@ -1877,7 +1877,7 @@ def test_item_asks_fit_the_item_and_venue_matches_are_labelled():
     riki = [a for a in (r.get("alternatives") or []) + (r.get("nearby_other") or []) if a["venue"]["name"] == "Riki Sushi"]
     assert riki and riki[0]["label"].startswith(("not sushi: ", "does not name sushi: ")), r.get("alternatives")
     r = go("pizza")
-    assert titles(r) == ["Bar happy hour: oysters, arancini, calamari"], titles(r)
+    assert titles(r) == ["$9 margherita pizza (part of: Bar happy hour: oysters, arancini, calamari)"], titles(r)
     assert r["deals"][0]["matched_item"] == {"name": "margherita pizza", "price": 9.0}
     assert r["say"].split(" at Lucrezia")[0].endswith("$9 margherita pizza (part of: Bar happy hour: oysters, arancini, calamari)"), r["say"]
     r = go("sushi under $10")
@@ -3671,6 +3671,49 @@ def test_a_page_filled_with_chain_deals_has_no_other_day_or_times_vary_alternati
             con.execute("DELETE FROM venues WHERE venue_id=?", (v,))
         for d in ds:
             con.execute("DELETE FROM deals WHERE deal_id=?", (d,))
+        con.commit()
+
+
+def test_the_row_shown_names_the_food():
+    """(2026-12-27) a title that leaves the food out names it first, from the stored item: the asked dish, or any food
+    under a drinks-only title; never for a drinks ask, only an item with its own positive price."""
+    row = lambda title, items, **d: ({"title": title, "venue": {"name": "Bar"}, **d.pop("row", {})},  # noqa: E731
+                                     {"items": items, **d})
+
+    def said(title, items, drinks_ask=False, **d):
+        r, raw = row(title, items, **d)
+        S.food_first(r, raw, drinks_ask)
+        return r["title"]
+
+    drafts = [{"name": "drafts", "price": 6}, {"name": "bites", "price": 5}]
+    assert said("$6 drafts, $7 wines", drafts) == "$5 bites (part of: $6 drafts, $7 wines)"
+    for item in ({"name": "half-priced apps"}, {"name": "taco", "price": 0}):            # no price of its own
+        assert said("$6 drafts", [item]) == "$6 drafts"
+        assert said("$6 drafts", [], row={"matched_item": item}) == "$6 drafts"
+    assert said("$4 lagers", [{"name": "lagers", "price": 4}, {"name": "fry basket"}, {"name": "empanadas", "price": 8}]) \
+        == "$8 empanadas (part of: $4 lagers)"
+    assert said("$6 drafts", drafts, drinks_ask=True) == "$6 drafts"
+    assert said("$1 off drafts", [{"name": "appetizers", "price": 3}], summary="$3 off appetizers") \
+        == "$1 off drafts"
+    assert said("$6 drafts", [{"name": "empanadas (beef, chicken, spinach &", "price": 4}]) \
+        == "$4 empanadas (part of: $6 drafts)"
+    for title, items in (("$5 wings and drafts", [{"name": "nachos", "price": 9}]),      # the title names food
+                         ("Happy hour", [{"name": "nachos", "price": 9}]),              # ... or no drink either
+                         ("$6 drafts", [{"name": "chocolate martini", "price": 9}])):   # no item that is only food
+        assert said(title, items) == title
+    pizza = {"matched_item": {"name": "personal pizza", "price": 7}}
+    assert said("$5 apps and beers", [], row=pizza) == "$7 personal pizza (part of: $5 apps and beers)"
+    assert said("$7 pizza and beers", [], row=pizza) == "$7 pizza and beers"
+    v = venue((33.4, -111.9), 100, 0, "Food Named Tap")
+    did = deal(v, "$4 drafts", cats=("food", "drinks"), items=[{"name": "drafts", "price": 4}, {"name": "nachos", "price": 8}])
+    try:
+        for ask in ("happy hour", "nachos"):
+            r = S.search(33.4, -111.9, when=local((33.4, -111.9), 17), intent=ask)
+            assert titles(r) == ["$8 nachos (part of: $4 drafts)"], (ask, titles(r))
+        assert r["say"].count("(part of:") == 1, r["say"]                  # `say` is not told twice
+    finally:
+        con.execute("DELETE FROM deals WHERE deal_id=?", (did,))
+        con.execute("DELETE FROM venues WHERE venue_id=?", (v,))
         con.commit()
 
 

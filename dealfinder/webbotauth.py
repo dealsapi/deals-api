@@ -645,11 +645,12 @@ def request_hook():
 async def count_answer(response) -> None:
     """httpx response hook beside request_hook: feeds note_answer. robots.txt, redirects and throttles say nothing."""
     st, h = response.status_code, response.headers
-    if response.request.url.path == "/robots.txt" or 300 <= st < 400 or st == 429:
+    vercel = "challenge" in h.get("x-vercel-mitigated", "")        # (answered 429, and no rate limit)
+    if response.request.url.path == "/robots.txt" or 300 <= st < 400 or st == 429 and not vercel:
         return
     if "Signature" not in response.request.headers:
         return
-    refused = st in (401, 403, 451) or "challenge" in h.get("cf-mitigated", "") or "sg-captcha" in h
+    refused = st in (401, 403, 451) or "challenge" in h.get("cf-mitigated", "") or "sg-captcha" in h or vercel
     note_answer(str(response.request.url), refused)
 
 

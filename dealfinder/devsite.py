@@ -1377,6 +1377,29 @@ way from what this policy said when we collected it, unless you agree. Questions
     return "/privacy", "privacy.html", title, desc, body, None
 
 
+def page_support(inp: dict) -> tuple:
+    """(2026-12-27) The support page a directory listing links to. In no menu, sitemap or llms-full.txt."""
+    body = f"""<h1>Help with Deals API</h1>
+<p>Email <a href="mailto:{SUPPORT}">{SUPPORT}</a>. That goes for the website, the API and the assistant
+connections.</p>
+<h2 id=wrong>A taco special that isn't there?</h2>
+<p>Send us the restaurant's name and city, what we said, and what's actually true. A link to the restaurant's own page
+helps. We check it and fix it or take it down.</p>
+<p>Deals come from what restaurants and chains publish, and from other sites' reports.
+Every row has its source link.</p>
+<h2 id=venues>Your restaurant?</h2>
+<p>Same address, to correct a deal, remove one or keep us off your site. More under
+<a href="/data#opt-out">opt out or correct a deal</a>.</p>
+<h2 id=data>Questions about your data</h2>
+<p>The <a href="/privacy">privacy policy</a> says what we keep and for how long. To ask about or delete something tied
+to you, such as an email you sent us, write to the same address. We answer within 45 days.</p>
+<p>Through our ChatGPT directory connection we keep no search log and no client code: our count is one number a day.
+Cloudflare, which carries the traffic, still sees IP addresses, and your conversation is covered by ChatGPT's own
+policy.</p>"""
+    return ("/support", "support.html", "Support — Deals API", "How to reach us, report a wrong food deal or ask about "
+            "your data.", body, None)
+
+
 def page_404(inp: dict) -> tuple:
     body = ('<h1>Not found</h1><p>No page here. Try <a href="/nyc">NYC happy hours today</a>, the '
             '<a href="/">home page</a>, the <a href="/quickstart">quickstart</a>, the <a href="/reference">tool '
@@ -1633,6 +1656,10 @@ def write_pages(out_dir: str, inp: dict) -> list[str]:
             put(name[:-5] + ".md", page_md(page))
             paths.append(path)
             full.append(f"<!-- {SITE}{path} -->\n" + _main_text(page))
+    path, name, title, desc, body, ld = page_support(inp)
+    page = layout(path, title, desc, body, ld, inp.get("built", ""))
+    put(name, page)
+    put(name[:-5] + ".md", page_md(page))
     # pages another module made (dealfinder/geopages.py: inp["extra_pages"], same tuples as PAGES): in the sitemap;
     # in llms-full.txt only those inp["extra_full"] names
     extra_full = set(inp.get("extra_full") or [])

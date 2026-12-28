@@ -315,11 +315,12 @@ def metros(path: Path | None = None) -> list:
 
 
 def metro_rank(rows: list[dict], first: list[dict]) -> dict[str, int]:
-    """{area key: its metro's place in the queue}: the metros of the `priority` cities in FIRST's order, then the
-    TOP_METROS by population. An area, a block too, is in the metro its venues are in (their mean position, `at`)."""
+    """{area key: its metro's place in the queue}: the metros of the `priority` cities in FIRST's order, then those of
+    its `next` areas in its order (2026-12-27: the weakest first), then the TOP_METROS by
+    population. An area, a block too, is in the metro its venues are in (their mean position, `at`)."""
     ms = metros()
     of = {c["key"]: next((i for i, m in enumerate(ms) if m.contains(*c["at"])), None) for c in rows if c.get("at")}
-    lead = [of.get(a["key"]) for a in first if a.get("priority")]
+    lead = [of.get(a["key"]) for flag in ("priority", "next") for a in first if a.get(flag)]
     turn = dict.fromkeys([m for m in lead if m is not None] + list(range(len(ms))[:TOP_METROS]))
     rank = {m: n for n, m in enumerate(turn)}
     return {k: rank[m] for k, m in of.items() if m in rank}

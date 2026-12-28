@@ -206,6 +206,60 @@ def test_city_ask_searches_the_city_extent_and_says_so():
     assert r["location"]["radius_m"] == 1000                     # the caller's radius stands
 
 
+def test_a_town_that_is_no_census_place_needs_its_state_and_yields_to_a_place():
+    seed = TMP / "us_places.json"
+    seed.write_text(json.dumps({"places": {"TX": [["Alpha", "i", 30.0, -97.0, 5]], "CA": [["Hollywood Park", "i", 1, 1, 1]]},
+                                "towns": {"NJ": [["Alpha", 40.5, -74.4, 9]], "TX": [["Alpha", 31.0, -98.0, 2]],
+                                          "CA": [["North Hollywood", 34.17, -118.38, 3]]}}))
+    was, PL.SEED = PL.SEED, seed
+    PL._table.cache_clear()
+    try:
+        assert [p["kind"] for p in PL.find("Alpha", "NJ")] == ["t"] and PL.find("Alpha Township", "NJ")
+        assert [p["kind"] for p in PL.find("Alpha", "TX")] == ["i"]                 # the Census place wins
+        assert [p["state"] for p in PL.find("Alpha")] == ["TX"]                     # a bare name never means a town
+        assert resolve("Alpha, NJ")[2] == "Alpha, NJ"
+        # a town is not the neighbourhood whose name is inside its own ("Hollywood", built in)
+        assert resolve("North Hollywood, CA") == (34.17, -118.38, "North Hollywood, CA")
+    finally:
+        PL.SEED = was
+        PL._table.cache_clear()
+
+
+def test_the_towns_an_address_names():
+    sys.path.insert(0, str(ROOT / "ops" / "seeds"))
+    import sqlite3
+    import build_us_places as B
+    assert B.address_town("1 A St, Alpha, NJ 08817, USA") == ("Alpha", "NJ")
+    assert B.address_town("1 A St, Alpha") == ("Alpha", None)
+    assert B.address_town("1 A St, Suite 5") == B.address_town("Alpha, NJ 08817") == (None, None)
+    db = TMP / "addr.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE venues (addr TEXT, lat REAL, lon REAL)")
+    few, enough = B.ADDRESS_MIN - 1, B.ADDRESS_MIN
+    for town, n, step in (("Few", few, 0), ("Near", enough, .001), ("Scattered", enough, 1), ("Across", enough, 0),
+                          ("Taken", enough, 0)):
+        con.executemany("INSERT INTO venues VALUES (?,?,?)",
+                        [(f"{i} A St, {town}, NY", 41 + i * step, -74.0) for i in range(n)])
+    con.commit()
+    con.close()
+    got = B.address_towns(B.venue_towns(db), {("taken", "NY")}, [["NJ", "Across", 41.05, -74.0, 3]])   # the next state's
+    assert list(got) == [("near", "NY")] and got[("near", "NY")][1][0] == "Near", got
+
+
+def test_of_two_townships_of_one_name_the_addresses_say_which_or_neither():
+    sys.path.insert(0, str(ROOT / "ops" / "seeds"))
+    import build_us_places as B
+    east, west = ["Alpha", 40.0, -75.0, 5], ["Alpha", 40.0, -78.0, 5]
+    subs = {("alpha", "PA"): [west, east]}
+
+    def named(*at):
+        return B.named_subdivisions(subs, {("alpha", "PA"): [(la, lo, "Alpha") for la, lo in at]})
+    near, bad = (40.01, -75.01), (40.0, -78.0)                        # one venue with the other township's coordinates
+    assert named(near, near, bad) == {("alpha", "PA"): ("PA", east)}
+    assert named((40.0, -76.5), (40.0, -76.5)) == {}                  # near neither: not found, never the other one
+    assert B.address_town("1 A Road, East") == (None, None)
+
+
 def test_seed_file_is_small_cited_and_complete():
     raw = PL.SEED.read_bytes()
     assert len(raw) < 1_500_000, len(raw)

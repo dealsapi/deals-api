@@ -1,14 +1,23 @@
 """Write data/seed/us_places.json: every Census place (incorporated city, town, village, borough, and census-designated
 place) in the 50 states and DC, with a centre and a size, for typed "City, ST" places (atlas/places.py; docs/DECISIONS.md
-"US cities and towns offline").
+"US cities and towns offline"), and under "towns" the names people give their town that are no Census place (docs/
+DECISIONS.md "Town names that are no Census place"): Census county subdivisions that are towns and townships and lie where
+the venue addresses of ours that name them are, then the other towns our venue addresses name.
 
     .venv/bin/python ops/seeds/build_us_places.py [PLACE_ZIP] [OSM_EXTRACT] [--downloaded YYYY-MM-DD]
+        [--cousub=COUSUB_ZIP] [--venues=ATLAS_DB] [--keep-places]
+
+--keep-places writes the towns again and leaves the places as the seed file has them (a newer extract moves centres).
+
+COUSUB_ZIP is the county subdivision file of the same family, by default next to PLACE_ZIP:
+https://www2.census.gov/geo/tiger/GENZ2024/shp/cb_2024_us_cousub_500k.zip. ATLAS_DB (default data/atlas.db) is opened
+read-only.
 
 PLACE_ZIP is the Census Bureau's 2024 cartographic boundary file of places, 1:500,000, the file `jobs onboard` already
 downloads (onboard.census_file, data/cache/census/cb_2024_us_place_500k.zip; U.S. Census Bureau, public domain):
 https://www2.census.gov/geo/tiger/GENZ2024/shp/cb_2024_us_place_500k.zip. OSM_EXTRACT is the local OpenStreetMap
 extract the map already uses (data/cache/osm_extract.sqlite, built by `jobs osm-extract` from the Geofabrik US file;
-ODbL). Nothing is downloaded here: both files must already be on disk. Stdlib only.
+ODbL). Nothing is downloaded here: the files must already be on disk. Stdlib only.
 
 Each place gets:
   * its name and aliases (the Census name without "(balance)" or a government type, a name in brackets, the first
@@ -23,23 +32,35 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import sys
 import unicodedata
 import zipfile
+from collections import Counter
 from datetime import date
 from pathlib import Path
+from statistics import median
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from dealfinder.atlas import onboard  # noqa: E402  (read_dbf / read_shp: the stdlib shapefile reader)
+from dealfinder.atlas.places import norm as places_norm  # noqa: E402
 
 OUT = ROOT / "data" / "seed" / "us_places.json"
 CELL_DEG = 0.01            # about 1.1 km of latitude
 DENSE_MIN = 15             # venues in the densest cell, else the outline's own centre
 NEAR_M = 700               # the centre is the mean of the venues this close to the densest cell's middle
 STATES = set(onboard._STATES) - {"PR"}
+# LSAD: plantation, town, township, charter township. The others (CCDs, districts, precincts) are no town's name
+SUBDIVISIONS = {"39", "43", "44", "49"}
+ADDRESS_MIN = 10                     # venues naming a town in their address before it is one
+ADDRESS_SPREAD_KM = 12               # ... with four in five of them this close to their median point, else no one place;
+                                     # and a subdivision is that town only with its centre this close to it
+BORDER_KM = 25                       # ... and not beside that name in another state: that is it, with the state wrong
+_STREET = re.compile(r"(?i)^(?:suite|ste|unit)\b|^(?:north|south|east|west)$|\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|suite|mall|plaza)\.?$")
+_STATE_ZIP = re.compile(r"(?:^|\s)([A-Z]{2})(?:\s+\d{5}(?:-\d{4})?)?$")
 INCORPORATED_NOT = {"57"}  # LSAD 57: census-designated place (not incorporated)
 GOV_WORDS = (" city (balance)", "consolidated government", "metropolitan government", "metro government", "unified government",
              "urban county", "(balance)")
@@ -232,6 +253,105 @@ def merge_cores(rows: list) -> int:
     return len(gone)
 
 
+def subdivisions(zpath: Path, taken: set, grid, pts) -> dict:
+    """{(norm name, state): [row]} of the county subdivisions that are towns or townships, without the names a Census
+    place has in the state (the place wins)."""
+    z = zipfile.ZipFile(zpath)
+    base = next(n[:-4] for n in z.namelist() if n.endswith(".shp"))
+    out: dict = {}
+    for d, rings in zip(onboard.read_dbf(z.read(base + ".dbf")), onboard.read_shp(z.read(base + ".shp"))):
+        st, lsad, name = d.get("STUSPS"), d.get("LSAD", ""), fix_text(d.get("NAME", ""))
+        key = (places_norm(name), st)
+        if st not in STATES or lsad not in SUBDIVISIONS or not rings or key in taken or any(c.isdigit() for c in name):
+            continue
+        lat, lon = (dense_centre(rings, grid, pts) or inner_point(rings))[:2]
+        r_km = math.sqrt(max(0, int(d.get("ALAND") or 0)) / math.pi) / 1000
+        out.setdefault(key, []).append([name, round(lat, 3), round(lon, 3), round(r_km, 1)])
+    return out
+
+
+def named_subdivisions(subs: dict, said: dict) -> dict:
+    """{(norm name, state): (state, row)} of the subdivisions the venue addresses mean: of those with the name in the
+    state, the one nearest the median point of the venues naming it (so one bad coordinate moves nothing), and only
+    within ADDRESS_SPREAD_KM of that point. A name no address has, or only far from each of its subdivisions, is left
+    to address_towns: a township elsewhere in the state is a wrong place. Pure."""
+    out = {}
+    for (name, st), rows in subs.items():
+        at = said.get((name, st), []) + said.get((f"{name} township", st), [])
+        if not at:
+            continue
+        lat, lon = median(a[0] for a in at), median(a[1] for a in at)
+        row = min(rows, key=lambda r: _km(lat, lon, r[1], r[2]))
+        if _km(lat, lon, row[1], row[2]) <= ADDRESS_SPREAD_KM:
+            out[(name, st)] = (st, row)
+    return out
+
+
+def address_town(addr: str) -> tuple[str | None, str | None]:
+    """(town, state or None) a venue's address names: "1 A St, Edison, NJ 08817" -> ("Edison", "NJ"); "1 A St, Kent" ->
+    ("Kent", None); (None, None) when it names no town. Pure."""
+    parts = [p.strip(" .") for p in addr.split(",") if p.strip(" .")]
+    if parts and parts[-1].lower() in ("us", "usa", "united states"):
+        parts.pop()
+    state = None
+    m = _STATE_ZIP.search(parts[-1]) if parts else None
+    if m:
+        state = m[1]
+        parts[-1] = parts[-1][:m.start()].strip()
+        parts = [p for p in parts if p]
+    elif parts and re.fullmatch(r"\d{5}(?:-\d{4})?", parts[-1]):
+        parts.pop()
+    if len(parts) < 2 or any(c.isdigit() for c in parts[-1]) or len(parts[-1]) < 3 or _STREET.search(parts[-1]):
+        return None, None
+    return parts[-1], state
+
+
+def venue_towns(db: Path) -> dict:
+    """{(norm name, state): [(lat, lon, spelling)]} of the towns the store's venue addresses name."""
+    from dealfinder.atlas import chain_regions
+    got: dict = {}
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    for addr, lat, lon in con.execute("SELECT addr, lat, lon FROM venues WHERE addr LIKE '%,%'"):
+        town, st = address_town(addr)
+        if not town:
+            continue
+        st = st or chain_regions.state_at(round(lat, 3), round(lon, 3))
+        if st in STATES:
+            got.setdefault((places_norm(town), st), []).append((lat, lon, town))
+    con.close()
+    return got
+
+
+def address_towns(got: dict, taken: set, rows: list) -> dict:
+    """{(norm name, state): (state, row)} of the towns of `got` (venue_towns) that ADDRESS_MIN or more venues name,
+    centred on the venues' median point, without the names already `taken`, and without a name another state has
+    beside it, as a Census row or with more venues (a venue across a state line whose address names no state:
+    "Hoboken, NY", "Bronx, NJ"). `rows`: the Census rows, [state, name, lat, lon, r_km]."""
+    census: dict = {}
+    for r in rows:
+        census.setdefault(places_norm(r[1]), []).append(r)
+    middle = {k: (median(a[0] for a in at), median(a[1] for a in at), len(at)) for k, at in got.items()}
+    states: dict = {}
+    for name, st in got:
+        states.setdefault(name, []).append(st)
+    out = {}
+    for key, at in got.items():
+        if len(at) < ADDRESS_MIN or key in taken or not key[0]:
+            continue
+        lat, lon, n = middle[key]
+        far = sorted(_km(lat, lon, a[0], a[1]) for a in at)[n * 4 // 5]
+        if far > ADDRESS_SPREAD_KM or any(r[0] != key[1] and _km(lat, lon, r[2], r[3]) <= r[4] + BORDER_KM
+                                          for r in census.get(key[0], ())):
+            continue
+        if any(m > n and _km(lat, lon, la, lo) <= BORDER_KM
+               for la, lo, m in (middle[(key[0], st)] for st in states[key[0]])):
+            continue
+        spelt = Counter(a[2] for a in at)
+        name = max(sorted(spelt), key=lambda s: (not s.isupper() and not s.islower(), spelt[s]))
+        out[key] = (key[1], [name, round(lat, 3), round(lon, 3), round(far, 1)])
+    return out
+
+
 def main(argv: list[str]) -> None:
     args = [a for a in argv if not a.startswith("--")]
     day = next((argv[i + 1] for i, a in enumerate(argv) if a == "--downloaded" and i + 1 < len(argv)), None)
@@ -294,6 +414,19 @@ def main(argv: list[str]) -> None:
         merged += merge_cores(rows)
         rows.sort(key=lambda r: r[0])
     day = day or date.fromtimestamp(zpath.stat().st_mtime).isoformat()
+    opt = dict(a[2:].split("=", 1) for a in argv if a.startswith("--") and "=" in a)
+    taken = {(places_norm(n), st) for st, rows in places.items() for r in rows
+             for n in (r[0], *(r[6] if len(r) > 6 else []))}
+    said = venue_towns(Path(opt.get("venues") or ROOT / "data" / "atlas.db"))
+    subs = subdivisions(Path(opt.get("cousub") or zpath.with_name("cb_2024_us_cousub_500k.zip")), taken, grid, pts)
+    # only those an address of ours means: a town we hold nothing in gains little, and the file stays small
+    more = named_subdivisions(subs, said)
+    taken |= set(more) | {(f"{n} township", st) for n, st in more}
+    named = address_towns(said, taken, [[st, r[0], *r[2:5]] for st, rows in places.items() for r in rows] +
+                          [[st, *r] for (_, st), rows in subs.items() for r in rows])
+    towns: dict[str, list] = {}
+    for st, row in sorted([*more.values(), *named.values()], key=lambda x: (x[0], x[1][0])):
+        towns.setdefault(st, []).append(row)
     out = {"source": onboard.CENSUS_URL, "downloaded": day,
            "licence": "Census: U.S. Government work, no copyright (17 U.S.C. 105), U.S. Census Bureau, "
                       "cb_2024_us_place_500k, 2024 Cartographic Boundary Files. Centres from OpenStreetMap food and "
@@ -303,10 +436,18 @@ def main(argv: list[str]) -> None:
                      "population_2024 (benchmark cities, else 0; only when aliases or a population follow), "
                      "[aliases]]]; centre = the densest food-and-drink square km inside the outline, else a point "
                      "inside the outline near its centroid (ops/seeds/build_us_places.py)",
-           "places": places}
+           "towns_source": "state -> [[name, lat, lon, radius km]]. U.S. Census Bureau cb_2024_us_cousub_500k (public "
+                           "domain) towns and townships where our venue addresses name them, centres as for places; other names: the "
+                           f"median point of the {ADDRESS_MIN} or more venues of our store naming the town in their address "
+                           "(OpenStreetMap ODbL 1.0; Overture Maps places; Foursquare OS Places, Apache 2.0)",
+           "places": places,
+           "towns": towns}
+    if "--keep-places" in argv:
+        out = {**json.loads(OUT.read_text()), "towns_source": out["towns_source"], "towns": towns}
     OUT.write_text(json.dumps(out, separators=(",", ":"), ensure_ascii=False))
     n = sum(len(v) for v in places.values())
-    print(f"{n:,} places in {len(places)} states (DC counted); centres {used}; {merged} cores merged -> {OUT} ({OUT.stat().st_size:,} bytes)")
+    print(f"{n:,} places in {len(places)} states (DC counted); centres {used}; {merged} cores merged; "
+          f"towns: {len(more):,} subdivisions, {len(named):,} from addresses -> {OUT} ({OUT.stat().st_size:,} bytes)")
     if cmp_path:
         Path(cmp_path).write_text(json.dumps(compare, indent=0))
 

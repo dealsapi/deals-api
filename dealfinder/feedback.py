@@ -19,6 +19,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import directory
 from . import growth, nolink, policy
 
 KINDS = ("helped", "wrong_price", "wrong_hours", "ended", "closed_venue", "nothing_nearby", "missing_feature")
@@ -128,7 +129,7 @@ def invite(out: dict, post: str | None = None) -> str | None:
     says a report can be made: about its deals when it has any, and about nothing fitting when it is empty or thin. None while
     send_feedback is not offered, or outside the area served. post: the address, for a caller with no tool list."""
     from .tools import started
-    if not started("FEEDBACK_EFFECTIVE") or (out.get("coverage") or {}).get("status") == "out_of_scope":
+    if directory.ON.get() or not started("FEEDBACK_EFFECTIVE") or (out.get("coverage") or {}).get("status") == "out_of_scope":
         return None
     n = len(out.get("deals") or []) + len(out.get("chains") or [])
     named = n and out.get("match")                  # the venue or chain asked for, with all it has: not thin

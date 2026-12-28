@@ -494,7 +494,30 @@ for n, (title, days, st, en) in enumerate((("$5 anchor burger", [2], "17:00", "2
     T.con.execute("INSERT OR REPLACE INTO deal_tier (deal_id, tier, at, page_checked) VALUES (?, 'confirmed', ?, ?)",
                   (T.deal(vid, title, dayparts=(), cats=("food",), start=st, end=en, days=days, deal_type="special",
                           items=[{"name": "burger", "price": 5 + n}]), T.store.now_iso(), T.store.now_iso()))
+SUBURB = (36.1000, -96.4000)        # eleven chains within 2 miles, one local place there and three more about 4 miles out
+for n, (key, name) in enumerate(list(T._TEST_CHAINS.items())[:11]):
+    T.con.execute("INSERT OR IGNORE INTO brands (brand_key, name, n_venues) VALUES (?,?,1)", (key, name))
+    T.venue(SUBURB, 300 + 200 * n, 0, name, brand=key, amenity="fast_food", oh="24/7")
+    T.deal(None, f"${5 + n} burger meal", scope="brand", brand=key, start=None, end=None, dayparts=(), cats=("food",),
+           deal_type="special", items=[{"name": "burger meal", "price": 5 + n}])
+SUBURB_LOCAL = [T.deal(T.venue(SUBURB, -m, 0, f"{name} Kitchen", amenity="restaurant", website=f"https://{name.lower()}.example"),
+                       f"${m // 100} {name.lower()} burger plate", start="11:00", end="22:00", cats=("food",),
+                       items=[{"name": "burger plate", "price": m // 100}]) for name, m in (("Maple", 900), ("Nettle", 6300), ("Oak", 6600), ("Poplar", 6900))]
 T.con.commit()
+
+
+def test_chain_rows_do_not_fill_the_count_of_the_nearby_circle():
+    """(2026-12-26, owner) ten chain offers within 3 miles are no reason to stop there: the search goes on to 5 miles for
+    local ones, which stand first; not for an ask about chains, or one with a radius."""
+    at = T.on_weekday(SUBURB, 1, 17)
+    ask = lambda **k: V.deals_near_v2(near={"lat": SUBURB[0], "lon": SUBURB[1]}, at=at, **k)  # noqa: E731
+    for k in ({"q": "burger"}, {}, {"filter": {"food": ["burger"]}}):
+        r = ask(**k)
+        assert set(ids(r)[:4]) == set(SUBURB_LOCAL) and all(d.get("chain") for d in r["deals"][4:]), (k, [d["title"] for d in r["deals"]])
+        assert len(r["deals"]) == 10 and r["trace"]["radius"]["used_mi"] == 5, r["trace"]
+        assert r["radius_note"].startswith("Fewer than 10 local options within 3 miles"), r["radius_note"]
+    for k in ({"filter": {"food": ["burger"], "chain": "chain"}}, {"q": "burger", "radius_mi": 3}):
+        assert ask(**k)["trace"]["radius"]["used_mi"] == 3, k
 
 
 def test_a_filled_row_is_called_over_only_when_it_is():

@@ -223,6 +223,7 @@ def collect(con, build_date: str | None = None) -> dict:
         else:
             keep.append(d)
     own = keep
+    from ..store import SHOWN_DIMS
     ids = [d["deal_id"] for d in own]
     tags: dict = {}
     evid: dict = {}
@@ -231,7 +232,7 @@ def collect(con, build_date: str | None = None) -> dict:
     for i in range(0, len(ids), 500):
         chunk = ids[i:i + 500]
         marks = ",".join("?" * len(chunk))
-        for a, dim, val in con.execute(f"SELECT deal_id, dim, value FROM tags WHERE deal_id IN ({marks})", chunk):
+        for a, dim, val in con.execute(f"SELECT deal_id, dim, value FROM tags WHERE deal_id IN ({marks}) AND {SHOWN_DIMS}", chunk):
             tags.setdefault(a, {}).setdefault(dim, []).append(val)
         for row in con.execute("SELECT deal_id, url, host, kind, quote, source_date, page_confirmed, checked_at "
                                f"FROM evidence WHERE deal_id IN ({marks})", chunk):

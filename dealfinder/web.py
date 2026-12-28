@@ -1094,7 +1094,7 @@ async def openapi(request: Request):
                           "400": {"description": "bad_query: an unknown key or id, said in words with the closest ones"}}}}
     from . import tools as T
     doc["paths"].update(T.openapi_paths(_PUBLIC))      # one POST per tool, body = its schema (the one registry)
-    return JSONResponse(doc, headers=HDR)
+    return JSONResponse(T.openapi_finish(doc), headers=HDR)
 
 
 async def tools_json(request: Request):
@@ -1198,10 +1198,16 @@ async def sitemap(request: Request):
                     media_type="application/xml")
 
 
+async def openai_challenge(request: Request):
+    token = policy.OPENAI_APPS_CHALLENGE
+    return PlainTextResponse(token or "Not Found", status_code=200 if token else 404)
+
+
 def register(mcp):
     for path, fn in [("/", page_home), ("/v2/deals", api_v2_deals),
                      ("/llms.txt", llms_txt), ("/openapi.json", openapi), ("/robots.txt", robots), ("/sitemap.xml", sitemap),
                      ("/.well-known/api-catalog", on_site), ("/.well-known/ai-catalog.json", on_site),
+                     ("/.well-known/openai-apps-challenge", openai_challenge),
                      ("/v2/ontology", api_v2_ontology),   # public too (owner decision 2026-12-04)
                      ("/v2/object/{type}/{id:path}", api_v2_object),
                      ("/v2/tools/{name}", api_tool_get),   # before the hood pages, whose three parts would take it

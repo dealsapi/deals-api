@@ -223,6 +223,9 @@ fi
 if [[ -n "$FIND_PID" ]]; then
   wait $FIND_PID || failed=1
 fi
+# (2026-12-27) the reads are done: is each new or reworded offer alcohol only? Only /mcp/chatgpt-directory reads the
+# answer (an offer without one is not shown there). Haiku, many rows a call; non-fatal
+step only-alcohol only-alcohol --usd 1
 # (plan PR 24) the graph is rebuilt last, from a snapshot of what every step above wrote; it writes only data/graph/.
 # The ask path reads its candidates from it (plan PR 27: on by default, ATLAS_GRAPH_READ=0 off). A failed check keeps
 # yesterday's build; with no build, or one older than 36 h, the store's own read serves (trace.read says why).

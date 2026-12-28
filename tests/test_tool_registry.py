@@ -173,8 +173,8 @@ def test_http_surfaces_match_the_registry():
             assert op["requestBody"]["content"]["application/json"]["schema"] == t.input_schema()
             assert op["operationId"] == t.name
             # (review of #188) a function-calling client reads the tool's words from these two fields
-            assert op["summary"] == t.title and op["description"] == t.description, (t.name, sorted(op))
-            assert op["description"], t.name
+            said = t.description + ("\nRead-only." if t.read_only else "")
+            assert op["summary"] == t.title and op["description"] == said, (t.name, sorted(op))
         ops = [v[m]["operationId"] for v in doc["paths"].values() for m in v]
         assert len(ops) == len(set(ops)), ops                  # operation ids unique across old and new routes
         r = c.post("/v2/tools/describe_ontology", json={})
@@ -194,6 +194,78 @@ def test_http_surfaces_match_the_registry():
         assert c.get("/v2/tools/describe_ontology").status_code == 405
         assert c.post("/v2/deals", json={}).status_code == 405          # POST stays limited to the tool calls
         assert c.post("/v2/tools/describe_ontology", json={}).status_code == 200
+
+
+def _shape(example, live, where):
+    """Every key of an example is in the live answer, with the same JSON type (the first of a list stands for all)."""
+    if isinstance(example, dict):
+        assert isinstance(live, dict) and set(example) <= set(live), (where, sorted(example), live)
+        for k, v in example.items():
+            _shape(v, live[k], f"{where}.{k}")
+    elif isinstance(example, list):
+        assert isinstance(live, list) and (not example or live), (where, live)
+        for v in example[:1]:
+            _shape(v, live[0], where + "[0]")
+    else:
+        number = lambda x: int if isinstance(x, float) else type(x)  # noqa: E731
+        assert number(example) is number(live), (where, example, live)
+
+
+def test_openapi_says_errors_limits_examples_and_hints():
+    """Every operation: its errors in the one schema, 429 with the rate-limit headers, x-annotations, "Read-only." on
+    all but the writing tools, and examples that fit the schemas and the shape of the live answers."""
+    import jsonschema
+    from starlette.testclient import TestClient
+    from dealfinder import mcp_server as M, serve
+    from dealfinder.atlas import market, store as A
+    harden, app = serve.build_app()
+    with TestClient(app, raise_server_exceptions=False) as c:
+        doc = c.get("/openapi.json").json()
+    ok = lambda value, schema: jsonschema.validate(value, {**schema, "components": doc["components"]})  # noqa: E731
+    for path, item in doc["paths"].items():
+        for method, op in item.items():
+            res, hints = op["responses"], op["x-annotations"]
+            assert hints["readOnlyHint"] == ("Read-only." in op.get("description", "")), path
+            assert {"200", "429", "503", "default"} <= set(res), path
+            assert set(res["429"]["headers"]) == {"Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining"}, path
+            for code, r in res.items():
+                if code != "200":
+                    assert r["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/Error"}, (path, code)
+            answer = res["200"]["content"]["application/json"]
+            ok(answer["example"], answer["schema"])
+            if method == "post":
+                body = op["requestBody"]["content"]["application/json"]
+                ok(body["example"], body["schema"])
+            else:
+                assert all("example" in p for p in op.get("parameters", []) if p.get("required")), path
+    assert [n for n, i in doc["paths"].items() for o in i.values() if not o["x-annotations"]["readOnlyHint"]] == \
+        [f"/v2/tools/{t.name}" for t in T.listed(False) if not t.read_only]
+
+    # the examples against the live answers, on a store with one invented place
+    name, at = "Example Taqueria (invented)", T.OPENAPI["deals_near_me"][1]
+    con = A.connect()
+    con.execute("INSERT OR REPLACE INTO venues (venue_id,name,norm_name,amenity,lat,lon,cell,website,source,fetched_at) "
+                "VALUES (?,?,?,'restaurant',?,?,?,'https://taqueria.example/','osm',?)",
+                ("node/example1", name, A.norm(name), at["lat"], at["lon"], A.cell_of(at["lat"], at["lon"]), A.now_iso()))
+    did = A.upsert_deal(con, {"scope": "venue", "venue_id": "node/example1", "title": "$2 tacos", "deal_type": "price_point",
+                        "trust": "confirmed", "value": 0.8, "items": [{"name": "tacos", "price": 2}]}, {"category": ["food"]},
+                  [{"url": "https://taqueria.example/specials", "host": "taqueria.example", "kind": "venue_site",
+                    "quote": "$2 tacos all day", "page_confirmed": True}])
+    con.commit()
+    market.INTERNAL.set(True)                      # our own check: send_feedback answers and counts nothing
+    for tool, (schema, args, example) in T.OPENAPI.items():
+        if tool not in T.callable_names(False):
+            continue
+        args = {**args, "deal_id": did} if "deal_id" in args else args
+        res = asyncio.run(M.mcp.call_tool(tool, args))
+        text = res.content[0].text
+        if tool == "locate" and res.is_error:        # a typed place is not looked up in a test: the same call by point
+            res = asyncio.run(M.mcp.call_tool(tool, {k: at[k] for k in ("lat", "lon")}))
+            text = res.content[0].text
+        assert not res.is_error, (tool, text)
+        live = json.loads(text)
+        ok(live, schema)
+        _shape(example, live, tool)
 
 
 def test_public_mode_lists_only_public_tools_everywhere():

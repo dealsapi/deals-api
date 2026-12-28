@@ -6,6 +6,7 @@ maintenance commands over the stored graph, with the upkeep budget class they sh
     python -m dealfinder.atlas.jobs windows | dishes [--llm-usd N] [--dry-run]   (typed time windows, dish links)
     python -m dealfinder.atlas.jobs housekeep [--apply] [--keep-days 30]     (the operator's DB tidy-up)
     python -m dealfinder.atlas.jobs retag [--llm-usd N] [--dims D] [--add-only] [--dry-run]
+    python -m dealfinder.atlas.jobs only-alcohol [--usd N] [--dry-run]   (is each offer alcohol only? stored once)
     python -m dealfinder.atlas.jobs drop-non-us [--dry-run | --apply] [--sample N] [--undo [--venue ID]]   (US-only scope; no fetch)
     python -m dealfinder.atlas.jobs page-set (--url U | --deal D) [--file F] [--answer A.json | --ask] --dry-run
                                             (one page's stored rows, its new set and the reconcile decisions; no writes)
@@ -531,6 +532,10 @@ def main(argv=None) -> int:
     x.add_argument("--add-only", action="store_true", help="add tags the tagger now finds, remove none (tags "
                    "the extraction model or an older tagger set stay)")
     x.add_argument("--log", default="", help="append one JSON line per changed deal and dimension (old, new) to this file")
+    x = sub.add_parser("only-alcohol", help="store whether each offer is alcohol only (dealfinder/directory.py): the "
+                       "offers with no answer or new words, many rows a call")
+    x.add_argument("--usd", type=float, default=2.0, help="spend at most this much (default 2)")
+    x.add_argument("--dry-run", action="store_true", help="count only")
     x = sub.add_parser("revalidate", help="re-validate stored venue deals against the page each cites with today's "
                                           "ingest rules (page_checks) and expire what the page rules out: another "
                                           "country's site, a footnote keeping it from this branch, a passed date or "
@@ -2011,6 +2016,10 @@ def _run(a, ap) -> int:
             d = dishes_backfill(store.connect())
             out["dishes"] = {k: d.get(k) for k in ("changed", "linked", "kind_only", "unlinked", "orphans_removed")}
         print(json.dumps(out))
+        return 0
+    if a.cmd == "only-alcohol":
+        from . import discover
+        print(json.dumps(discover.llm_only_alcohol(a.usd, dry_run=a.dry_run)))
         return 0
     if a.cmd == "closed-sites":
         from . import offer_checks

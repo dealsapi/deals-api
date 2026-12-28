@@ -4012,6 +4012,25 @@ def off_label(x: dict, now: datetime) -> str:
 FAR_M = 16093         # ten miles
 
 
+def reach_m(deals: list[dict], walk_m: float, radius: float) -> float:
+    """How far one goes for a deal here anyway: to the CHAIN_FILL_LOCALS-th local deal around the point, whatever it is for
+    (or `radius`, where fewer are known); at least the walk."""
+    far = sorted((d.get("venue") or {}).get("distance_m") or 0 for d in deals if _local_count([d]))
+    return max(walk_m, far[CHAIN_FILL_LOCALS - 1] if len(far) >= CHAIN_FILL_LOCALS else radius)
+
+
+def locals_first(rows: list[dict], reach: float) -> list[dict]:
+    """(2026-12-26, owner: chain rows fill up) A local row within `reach` stands above every chain row it answers the ask as
+    closely as (`_ask_key`: the ranking's own order without distance and who offers it). Nothing else moves."""
+    out, rest = [], rows
+    while (i := next((i for i, x in enumerate(rest) if chain_key(x)), None)) is not None:
+        up = [x for x in rest[i:] if not chain_key(x) and x["_dist"] <= reach and x["_ask_key"] <= rest[i]["_ask_key"]]
+        moved = {id(x) for x in up}
+        out += rest[:i] + up + [rest[i]]
+        rest = [x for x in rest[i + 1:] if id(x) not in moved]
+    return out + rest
+
+
 def near_first(rows: list[dict]) -> list[dict]:
     """(2026-12-25) No row over ten miles away stands above a nearer one usable that day: a family pizza offer 17 miles
     out stood over a pizza place at 7. Such rows move to just after the last nearer usable row; the rest keep their
@@ -5695,6 +5714,10 @@ def rank_find(deals: list[dict], ctx: dict | None = None) -> dict:
                     places = sorted(rows[i]["_slot"] for i in idx)      # (the chain's slot priority stays its own)
                     for i, x, sl in zip(idx, sorted((rows[i] for i in idx), key=pick), places):
                         rows[i], x["_slot"] = x, sl
+        for x in rows:
+            x["_ask_key"] = (gkey({**x, "group": x["_sub"] if x["group"] == "farther" else x["group"]}, demote=False), x["_fkey"][:1],
+                             rel_rank(x), x["_fkey"][1:3], x["_fkey"][6:12])
+        rows[:] = locals_first(rows, ctx.get("reach_m", math.inf))
         if not ctx.get("far_ok"):
             rows[:] = near_first(rows)
         # one business, one offer: a venue at most FIND_PER_VENUE times (once per group), a brand once per group and

@@ -852,6 +852,8 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                 cz["robots"] = _robots_kind(err, getattr(lf, "NET_BUSY_WHY", None))
                 if "sg-captcha" in err:      # SiteGround's wall on robots.txt (livefetch.SG_CHALLENGE_WHY)
                     cz["edge"] = cz["challenge"] = "siteground"
+                if lf.VERCEL_WHY in err:
+                    cz["edge"] = cz["challenge"] = "vercel"
                 if cz["robots"] == "unreachable":
                     cz["net_error"] = getattr(lf, "ROBOTS_NET", {}).get(lf.host_of(cur))
             if exc is not None:
@@ -910,6 +912,8 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                                 kind="robots", page=not whole)
                     if lf.SG_CHALLENGE_WHY in (why or ""):        # an "are you human" page in place of robots.txt
                         lf.rest(cur, 0, f"{lf.WALL_WHY} (sg-captcha)", kind="wall")
+                    if lf.VERCEL_WHY in (why or ""):
+                        lf.rest(cur, 0, lf.VERCEL_WHY, kind="wall")
                     out = _P(url, error=why or "robots")
                     if "unreachable" in (why or ""):
                         out.unreached = getattr(lf, "ROBOTS_NET", {}).get(lf.host_of(cur))
@@ -938,23 +942,24 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                     "GET", cur, timeout=lf.httpx.Timeout(min(req_timeout_s or REQ_TIMEOUT_S, left), connect=3.0),
                     follow_redirects=False))
                 lf.note_status(cur, r.status_code)
-                if r.status_code == 429:
+                status = lf.answered(r.status_code, r.headers)
+                if status == 429:
                     # (2026-12-06, "A throttle is not a refusal") too many requests: the host rests for its
                     # Retry-After / backoff (livefetch.throttle), never on the refusal ladder; the body is not read
                     lf.throttle(cur, 429, "HTTP 429", lf.retry_after_s(r.headers.get("retry-after")))
                     out = _P(url, 429, error=f"{lf.THROTTLE_WHY}: HTTP 429")
                     out.throttled = True
                     return noted(out, "throttled", r)
-                if r.status_code in lf.REFUSED:      # (at once: requests in flight must see it; its words are read below)
-                    lf.rest(cur, r.status_code, f"HTTP {r.status_code}", lf.retry_after(r.headers.get("retry-after")))
-                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                if status in lf.REFUSED:      # (at once: requests in flight must see it; its words are read below)
+                    lf.rest(cur, status, f"HTTP {status}", lf.retry_after(r.headers.get("retry-after")))
+                if status in (301, 302, 303, 307, 308) and r.headers.get("location"):
                     cur = urljoin(cur, r.headers["location"])
                     continue
                 ctype = (r.headers.get("content-type") or "").lower()
                 if "pdf" in ctype or "image/" in ctype:
                     cap = pdf_cap(url, cur)
                     big = int(re.sub(r"\D", "", r.headers.get("content-length") or "") or 0) >= cap
-                    if "pdf" in ctype and r.status_code == 200 and not big:   # (never downloaded)
+                    if "pdf" in ctype and status == 200 and not big:   # (never downloaded)
                         # a text PDF menu: read its text (pdftotext); an image-only scan gives none and stays 'pdf'
                         import asyncio
                         buf, text, cut = bytearray(), None, False
@@ -981,7 +986,7 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                             out = _P(url, error="ReadTimeout (PDF cut off at our deadline)")
                             out.cut = True
                             return noted(out, "pdf_cut")
-                    return noted(_P(url, r.status_code, "", ctype, error="pdf" if "pdf" in ctype else "image"),
+                    return noted(_P(url, status, "", ctype, error="pdf" if "pdf" in ctype else "image"),
                                  "pdf" if "pdf" in ctype else "image", r)
                 buf, got, dropped_at, cut = bytearray(), 0, -max_bytes, False
                 async for chunk in r.aiter_bytes():
@@ -1003,29 +1008,29 @@ async def _get(client, lf, url: str, deadline: float, max_bytes: int | None = No
                     with contextlib.suppress(zlib.error):
                         buf = zlib.decompressobj(31).decompress(buf, max_bytes)
                 text = buf.decode(r.encoding or "utf-8", "replace")
-                hold = lf.hold_of(r.status_code, r.headers, text, ctype)
+                hold = lf.hold_of(status, r.headers, text, ctype)
                 if hold:
-                    lf.rest(cur, r.status_code, hold[1], kind=hold[0])
-                    if r.status_code not in lf.REFUSED:      # (a wall that answers 200, 202, 405 or 503)
-                        return noted(_P(url, r.status_code, error="blocked: bot wall"), "challenge", r, text=text, ctype=ctype,
+                    lf.rest(cur, status, hold[1], kind=hold[0])
+                    if status not in lf.REFUSED:      # (a wall that answers 200, 202, 405 or 503)
+                        return noted(_P(url, status, error="blocked: bot wall"), "challenge", r, text=text, ctype=ctype,
                                      **({"error": hold[1]} if hold[0] == "never" else {}))
-                if r.status_code == 503 and not hold and lf.is_throttle(503, r.headers):
+                if status == 503 and not hold and lf.is_throttle(503, r.headers):
                     # (2026-12-06) a 503 that names when to come back (Retry-After) and is no challenge: a throttle
                     lf.throttle(cur, 503, "HTTP 503 Retry-After", lf.retry_after_s(r.headers.get("retry-after")))
                     out = _P(url, 503, error=f"{lf.THROTTLE_WHY}: HTTP 503")
                     out.throttled = True
                     return noted(out, "throttled", r, text=text, ctype=ctype)
                 # (br, sent unasked: control characters; an old charset not named gives odd letters, never these)
-                if r.status_code == 200 and len(re.findall(r"[\x00-\x08\x0e-\x1f]", text[:2000])) > 0.02 * len(text[:2000]):
+                if status == 200 and len(re.findall(r"[\x00-\x08\x0e-\x1f]", text[:2000])) > 0.02 * len(text[:2000]):
                     enc = r.headers.get("content-encoding") or "no encoding named"
                     return noted(_P(url, 200, "", ctype, error=f"unreadable body ({enc})"), "http", r)
-                p = lf.Page(url, r.status_code, cur, text, time.time(), 0.0, content_type=ctype,
-                            error=None if r.status_code == 200 else f"HTTP {r.status_code}")
+                p = lf.Page(url, status, cur, text, time.time(), 0.0, content_type=ctype,
+                            error=None if status == 200 else f"HTTP {status}")
                 if cache:
                     lf.CACHE.put(p)   # in memory, <= 15 minutes: several deals of one venue share a page
                 if ov_any and hasattr(lf, "override_keep"):
                     lf.override_keep((url, cur), p)
-                out = _P(url, r.status_code, text, ctype, p.error)
+                out = _P(url, status, text, ctype, p.error)
                 out.final_url = cur
                 # (review of PR #46) a body cut off by our own deadline is not the whole page: the morning refresh
                 # never counts a deal missing from it as a miss

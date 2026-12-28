@@ -2158,7 +2158,7 @@ def test_chain_filler_gives_way():
             D(3, "$9 lunch special: sandwich and soup", dist=1800, **on)]
     res = R.rank_find(rows, {"now": now, "intent": I.parse("lunch", now), "near_m": 1200})
     got = [int(d["deal_id"], 16) for d in res["deals"]]
-    assert got == [2, 1, 3], ("chain combo, then the order-wide discount (near), then the farther local special", got)
+    assert got == [3, 2, 1], ("the farther local special (2026-12-26), then the chain combo, then the order-wide discount", got)
     # no local offer on at the time: the discount keeps its place
     res = R.rank_find(rows[:2], {"now": now, "intent": I.parse("lunch", now), "near_m": 1200})
     assert [int(d["deal_id"], 16) for d in res["deals"]] == [2, 1]
@@ -2196,7 +2196,7 @@ def test_round8_near_first_then_farther_and_one_row_per_chain():
     res = R.rank_find(rows, {"now": now, "intent": I.parse("burrito", now), "near_m": 1200})
     got = [(int(d["deal_id"], 16), d["group"]) for d in res["deals"]]
     groups = [g for _, g in got]
-    assert groups == sorted(groups, key=R.FIND_GROUPS.index), got
+    assert [i for i, _ in got] == [5, 2, 1, 6, 3, 4], ("(2026-12-26) the far local row on now above the chain's", got)
     assert [i for i, g in got if g == "farther"] == [1, 4], ("far rows trail, on-now first", got)
     assert all(d["venue"]["distance_m"] <= 1200 for d in res["deals"] if d["group"] != "farther")
     assert got[0][0] == 5, ("the nearest on-now row leads; a certain one 900 m away is in a farther band", got)
@@ -3726,6 +3726,18 @@ def test_chain_fill_find_mode_sparse_fills_dense_keeps_the_cap():
     jres = R.rank_find(_jc_sandwich_rows(), {"now": jq, "ref_now": jq, "near_m": 1600, "area_locals": 600,
                                              "intent": I.parse("best deal on sandwiches near me", jq)})
     assert sum(1 for d in jres["deals"] if R.chain_key(d)) == R.CHAIN_ROWS_MAX
+
+
+def test_chain_rows_fill_up_after_the_local_ones():
+    """(2026-12-26, owner) a local row within reach stands above every chain row it answers the ask as closely as."""
+    row = lambda i, m=900, key=0, **k: {"id": i, "_dist": m, "_ask_key": key, "scope": "venue", **k}  # noqa: E731
+    chain = lambda i, key=0: row(i, 200, key, scope="brand", brand="dominos")  # noqa: E731
+    ids = lambda *rows: [x["id"] for x in R.locals_first(list(rows), 5000)]  # noqa: E731
+    assert ids(row(1), chain(2), chain(3), row(4, 4900), row(5, 5100), row(6)) == [1, 4, 6, 2, 3, 5]
+    assert ids(chain(1), chain(2, 2), row(3, key=1), row(4, key=3)) == [1, 3, 2, 4]            # fits less than the first, more than the second
+    # how far one goes here: to the hundredth local deal, whatever it is for; the circle where fewer are known
+    near = [D(i, "$5 taco", dist=10 * i) for i in range(1, 151)]
+    assert R.reach_m(near, 500, 8000) == 1000 and R.reach_m(near, 1600, 8000) == 1600 and R.reach_m(near[:99], 1600, 8000) == 8000
 
 
 def test_near_first_and_the_holiday_warning():

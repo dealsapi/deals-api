@@ -18,6 +18,9 @@ What a text resolves to (`read`):
     benchmark population (any place not in the list is smaller than that). "Portland" is Oregon's, "Columbus" is
     Ohio's; "Springfield" and "Kansas City" are not decided here (`candidates` lists them, so a caller with no
     other reading can ask for the state).
+A town that is no Census place (a township, "Edison, NJ"; a postal name, "Van Nuys, CA") is read only WITH its state,
+and only when no Census place there has the name (`find`; the seed's "towns", docs/DECISIONS.md "Town names that are no
+Census place"). A bare name never means one.
 Nicknames ("Vegas", "NYC", "Philly", "the Strip") are one explicit table, ALIASES, below.
 `abroad(text)` says when the words name a place outside the US ("Toronto, ON", "Paris, France", "London").
 """
@@ -164,15 +167,17 @@ def norm(s: str | None) -> str:
 
 @lru_cache(maxsize=1)
 def _table() -> dict:
-    """{"by_name": {norm name: [place]}, "floor": smallest benchmark population}. A place: {name, state, kind,
-    lat, lon, r_km, pop}. Empty when the seed file is missing (every city then falls through to the old path)."""
+    """{"by_name": {norm name: [place]}, "towns": {(norm name, state): [name, lat, lon, r_km]} of the towns that are no
+    Census place, "floor": smallest benchmark population}. A place: {name, state, kind, lat, lon, r_km, pop}. Empty
+    when the seed file is missing (every city then falls through to the old path)."""
     by: dict[str, list] = {}
     pops = []
     try:
-        data = json.loads(SEED.read_text())["places"]
+        data = json.loads(SEED.read_text())
+        places = data["places"]
     except (OSError, ValueError, KeyError, TypeError):
-        return {"by_name": {}, "floor": 0, "big": []}
-    for st, rows in data.items():
+        return {"by_name": {}, "towns": {}, "floor": 0, "big": []}
+    for st, rows in places.items():
         for r in rows:
             p = {"name": r[0], "state": st, "kind": r[1], "lat": float(r[2]), "lon": float(r[3]),
                  "r_km": float(r[4]), "pop": int(r[5]) if len(r) > 5 and r[5] else 0}
@@ -182,7 +187,8 @@ def _table() -> dict:
                 if n:
                     by.setdefault(n, []).append(p)
     big = {(p["name"], p["state"]): p for ps in by.values() for p in ps if p["pop"]}
-    return {"by_name": by, "floor": min(pops) if pops else 0, "big": list(big.values())}
+    towns = {(norm(r[0]), st): r for st, rows in data.get("towns", {}).items() for r in rows}
+    return {"by_name": by, "towns": towns, "floor": min(pops) if pops else 0, "big": list(big.values())}
 
 
 # (2026-11-30, the owner: "if someone puts Vegas, it should know") Nicknames and short forms people say instead of a
@@ -297,10 +303,16 @@ def reach_km(p: dict) -> float:
 
 def find(name: str, state: str | None = None) -> list[dict]:
     """Places of that name (or alias), in one state when given; best first: incorporated, then population, then
-    land area. Pure but for the bundled table."""
-    got = _table()["by_name"].get(norm(name), [])
+    land area. With a state that has no Census place of the name, its town of that name (module docstring). Pure but
+    for the bundled table."""
+    n = norm(name)
+    got = _table()["by_name"].get(n, [])
     if state:
         got = [p for p in got if p["state"] == state]
+        towns = _table()["towns"]
+        r = None if got else towns.get((n, state)) or towns.get((n.removesuffix(" township"), state))
+        if r:
+            got = [{"name": r[0], "state": state, "kind": "t", "lat": r[1], "lon": r[2], "r_km": r[3], "pop": 0}]
     seen, out = set(), []
     for p in sorted(got, key=lambda p: (p["kind"] != "i", -p["pop"], -p["r_km"])):
         k = (p["name"], p["state"], p["lat"], p["lon"])

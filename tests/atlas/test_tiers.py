@@ -374,14 +374,11 @@ def _row(did, tier, chain=False, at="on_now", group=None, **kw):
     return {"deal_id": did, "serve_tier": tier, "scope": "brand" if chain else "venue", "at_status": at, "group": group, **kw}
 
 
-def test_stated_never_leads_over_confirmed_or_chain():
+def test_stated_never_leads_over_confirmed():
     rows = [_row("s1", "stated"), _row("s2", "stated"), _row("c1", "confirmed", at="later_today"), _row("x", None)]
     assert [r["deal_id"] for r in S.tier_lead(rows)] == ["c1", "s1", "s2", "x"]
-    rows = [_row("s1", "stated"), _row("b1", None, chain=True)]
-    assert [r["deal_id"] for r in S.tier_lead(rows)] == ["b1", "s1"]
-    # an uncertain chain offer, a third party's report, another day's row: none takes the lead
-    rows = [_row("s1", "stated"), _row("u", None, chain=True, offer={"status": "uncertain"}),
-            _row("t", None, chain=True, third_party=True), _row("o", "confirmed", at="other_day")]
+    # a chain offer (2026-12-26: filler), another day's row: neither takes the lead
+    rows = [_row("s1", "stated"), _row("b1", None, chain=True), _row("o", "confirmed", at="other_day")]
     assert S.tier_lead(rows)[0]["deal_id"] == "s1"
     # a confirmed row already first, or the venue the ask named, keeps its place
     rows = [_row("c1", "confirmed"), _row("s1", "stated")]
@@ -394,10 +391,9 @@ def test_panel_v1_an_offer_for_a_group_never_leads_one_persons_answer():
     """(2026-11-21, panel v1) Pizza Hut's two-pizza box and Popeyes' 6-piece led one person's asks because nothing else
     answered. tier_lead never lifts one over a one-person row, and party_out moves them to the alternatives when they
     would still come first."""
+    rows = [_row("s1", "stated"), _row("c1", "confirmed", _for_group=True)]
+    assert [r["deal_id"] for r in S.tier_lead(rows)] == ["s1", "c1"], "a group's offer fits one person worse"
     box = _row("b1", None, chain=True, _for_group=True)
-    rows = [_row("s1", "stated"), box]
-    assert [r["deal_id"] for r in S.tier_lead(rows)] == ["s1", "b1"], "a group's offer fits one person worse"
-    assert [r["deal_id"] for r in S.tier_lead([_row("s1", "stated"), _row("b2", None, chain=True)])] == ["b2", "s1"]
     ranked, chains, moved = S.party_out([box, _row("b3", None, chain=True, _for_group=True)], [])
     assert ranked == [] and chains == [] and [m["deal_id"] for m in moved] == ["b1", "b3"]
     # best mode: the lead may be in `chains`
@@ -413,23 +409,12 @@ def test_fit_to_the_ask_comes_before_trust():
     well, not be past a ten-minute walk while the head is within one."""
     near = lambda did, tier, d, rt=2, tf=1.0, inf=1.0, **kw: _row(did, tier, rank_tier=rt, _dist=d,  # noqa: E731
                                                                   why={"time_fit": tf, "intent_fit": inf}, **kw)
-    # a 2 km generic chain offer never leads a 150 m bar whose site states the asked happy hour
-    rows = [near("s1", "stated", 150, rt=1), near("b1", None, 2000, chain=True, tf=0.8)]
-    assert S.tier_lead(rows)[0]["deal_id"] == "s1"
-    rows = [near("s1", "stated", 150, rt=2, tf=0.8), near("b1", None, 2000, chain=True, tf=0.8)]
-    assert S.tier_lead(rows)[0]["deal_id"] == "s1"
-    # ... nor does a walkable chain offer lead a walkable local row on now by its stated hours (the near tier)
-    rows = [near("s1", "stated", 150, rt=1), near("b1", None, 300, chain=True, tf=0.8)]
-    assert S.tier_lead(rows)[0]["deal_id"] == "s1"
-    # a walkable chain offer that fits as well does (its time fit is always "hours not listed")
-    rows = [near("s1", "stated", 150, rt=2), near("b1", None, 300, chain=True, tf=0.8)]
-    assert S.tier_lead(rows)[0]["deal_id"] == "b1"
     # a confirmed row not yet on (a later tier), or with a worse time fit, or not the asked kind: the stated head stays
     assert S.tier_lead([near("s1", "stated", 300), near("c1", "confirmed", 400, rt=5)])[0]["deal_id"] == "s1"
     assert S.tier_lead([near("s1", "stated", 300), near("c1", "confirmed", 400, tf=0.8)])[0]["deal_id"] == "s1"
     assert S.tier_lead([near("s1", "stated", 300), near("c1", "confirmed", 400, dtype_note="not half price")])[0][
         "deal_id"] == "s1"
-    # equal fit: trust decides within a walk (the near tier counts as the now tier between local rows), not past it
+    # equal fit: trust decides within a walk (the near tier counts as the now tier), not past it
     assert S.tier_lead([near("s1", "stated", 190, rt=1), near("c1", "confirmed", 720)])[0]["deal_id"] == "c1"
     assert S.tier_lead([near("s1", "stated", 360, rt=1), near("c1", "confirmed", 1170)])[0]["deal_id"] == "s1"
     # a better fit leads from anywhere: a lunch prix fixe at 19:00 (time fit 0.8) loses to a dinner deal 970 m away

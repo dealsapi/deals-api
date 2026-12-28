@@ -284,6 +284,7 @@ class Renderer:
             if extra:
                 html = html.replace("</body>", "".join(extra) + "</body>") if "</body>" in html else html + "".join(extra)
             ch = lf.challenge_of(st, resp.headers if resp else {}, html)
+            st = lf.answered(st, resp.headers if resp else {})
             if ch or st in (401, 403, 451, 429):
                 self.stats["challenge" if ch else "refused"] += 1
                 out["challenge"], out["error"] = ch, f"render refused: HTTP {st}{' ' + ch if ch else ''}"

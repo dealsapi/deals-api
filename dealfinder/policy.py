@@ -74,6 +74,10 @@ import os as _os
 SOURCE_URL_DEFAULT = "https://github.com/dealsapi/deals-api"   # public since 2026-12-16
 SOURCE_URL = (_os.environ.get("DEALSAPI_SOURCE_URL") or SOURCE_URL_DEFAULT).strip()
 
+# (2026-12-27) OpenAI's domain check for the ChatGPT directory: the token its portal shows, served as plain text at
+# api.dealsapi.dev/.well-known/openai-apps-challenge. Not a secret. Empty until the portal gives one: the path is 404.
+OPENAI_APPS_CHALLENGE = ""
+
 
 def source_line(prefix: str = "Source code: ") -> str:
     """'Source code: <url>' when SOURCE_URL is set, else ''."""

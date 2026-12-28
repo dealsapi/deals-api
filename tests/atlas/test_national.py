@@ -549,6 +549,11 @@ def test_metros_come_before_the_rest_whatever_the_city_limits():
         p3, p4 = ({"key": f"census:000000{i}", "priority": True} for i in (6, 4))
         assert got([p4, p3]) == ["004", "006", "003", "3.1", "002", "005", "007", "001", "008"], got([p4, p3])
         assert [c["key"][-1] for c in N.order(rows, [], [p4, p3]) if c["lead"]] == ["4", "6", "3", "1"]
+        # `next` areas' metros follow the priority ones, in the file's order, ahead of larger metros; none becomes `lead`
+        nxt = [{"key": f"census:000000{i}", "next": True} for i in (7, 4)]
+        out = N.order(rows, [], [nxt[0], nxt[1], p3])
+        assert [c["key"][-3:] for c in out][:5] == ["006", "003", "3.1", "007", "005"], [c["key"] for c in out]
+        assert [c["key"][-1] for c in out][5] == "4" and [c["key"][-1] for c in out if c["lead"]] == ["6", "3", "1"]
         # a named area that is not a priority city moves inside its metro and before the rest, never its metro
         assert got([{"key": "census:0000007"}]) == ["002", "003", "3.1", "006", "007", "005", "001", "004", "008"]
         assert [c["key"][-1] for c in N.order([rows[0], rows[4]], [], [])] == ["5", "1"]       # few areas, many metros

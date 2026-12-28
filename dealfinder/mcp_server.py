@@ -23,6 +23,7 @@ import sys
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from . import directory
 from . import logsafe
 from . import public as V
 
@@ -240,9 +241,10 @@ async def deals_near(near: Any = None, q: Any = None, filter: Any = None, radius
             k in aliased for k in ("lat", "lon", "place", "here", "location")):
         elicited = await _elicit_place(ctx)
     try:
-        out = await _thread(ctx, V.deals_near_v2, near=elicited or near, q=q, filter=filter, radius_mi=radius_mi,
-                                      at=at, limit=limit, exclude=exclude, ignored=ignored, hint=hint, **aliased)
-        if elicited:
+        out = await _thread(ctx, directory.deals_near if directory.ON.get() else V.deals_near_v2,
+                            near=elicited or near, q=q, filter=filter, radius_mi=radius_mi,
+                            at=at, limit=limit, exclude=exclude, ignored=ignored, hint=hint, **aliased)
+        if elicited and not directory.ON.get():
             out.setdefault("trace", {})["location_source"] = "asked the user (elicitation)"
     except V.BadInput as e:
         alts = [a.get("label") for a in e.extra.get("alternatives") or [] if isinstance(a, dict) and a.get("label")]
@@ -415,7 +417,8 @@ _apply_registry()
 async def _list_tools():
     """tools/list: the registry's listed tools (a hidden alias stays callable for old callers but is not shown)."""
     from . import tools as T
-    return [t for t in await _sdk_list_tools() if t.name not in T.HIDDEN]
+    out = [t for t in await _sdk_list_tools() if t.name not in T.HIDDEN]
+    return directory.listed(out) if directory.ON.get() else out
 
 
 _sdk_list_tools = mcp.list_tools
@@ -445,7 +448,16 @@ def _reject_unknown_arguments() -> None:
             from .atlas import market
             tok = market.VIA_MCP.set(True)
             try:
-                return await _inner(arguments, context, convert_result)
+                if not directory.ON.get():
+                    return await _inner(arguments, context, convert_result)
+                if _name not in directory.TOOLS:
+                    return _tool_error(f"This address offers {' and '.join(directory.TOOLS)} only.")
+                from . import growth
+                growth.note_ask(directory.TAG)          # the daily total: a count, no place, no client
+                out = await _inner(arguments, context, convert_result)
+                if getattr(out, "is_error", False):
+                    return _tool_error(directory.clean_error(out.content[0].text))
+                return out
             finally:
                 market.VIA_MCP.reset(tok)
 
@@ -453,6 +465,19 @@ def _reject_unknown_arguments() -> None:
 
 
 _reject_unknown_arguments()
+
+
+class _PerAddress(type(mcp._lowlevel_server)):
+    """What `initialize` and `server/discover` answer at the directory address (dealfinder/directory.py)."""
+    instructions = property(lambda s: directory.INSTRUCTIONS if directory.ON.get() else s._all_instructions,
+                            lambda s, v: setattr(s, "_all_instructions", v))
+    title = property(lambda s: directory.TITLE if directory.ON.get() else s._all_title,
+                     lambda s, v: setattr(s, "_all_title", v))
+
+
+mcp._lowlevel_server.__class__ = _PerAddress
+mcp._lowlevel_server.instructions = mcp._lowlevel_server.__dict__.pop("instructions")
+mcp._lowlevel_server.title = mcp._lowlevel_server.__dict__.pop("title")
 
 
 if __name__ == "__main__":

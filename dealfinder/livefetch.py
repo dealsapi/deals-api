@@ -531,7 +531,19 @@ STAY_AWAY_WHY = "asks bots to stay away"
 
 
 WALL_WHY = "waiting: wall"
-WALLS = ("cloudflare challenge", "sg-captcha", "firewall page", "unclear")
+WALLS = ("cloudflare challenge", "vercel challenge", "sg-captcha", "firewall page", "unclear")
+# (2026-12-27) Vercel's "are you human" page: HTTP 429 with `x-vercel-mitigated: challenge`, robots.txt included
+VERCEL_WHY = f"{WALL_WHY} (vercel challenge)"
+
+
+def vercel_challenge(headers) -> bool:
+    return any(k.lower() == "x-vercel-mitigated" and "challenge" in str(v).lower() for k, v in (headers or {}).items())
+
+
+def answered(status: int, headers) -> int:
+    """The status a response is acted on: Vercel's challenge is a wall, not the throttle its 429 says, so it is read as
+    the 403 a Cloudflare challenge is."""
+    return 403 if vercel_challenge(headers) else status
 
 
 def wall_kind(status: int, challenge, edge, body) -> str | None:
@@ -583,6 +595,8 @@ def hold_of(status: int, headers, text: str | None, ctype: str = "") -> tuple[st
     if status not in (202, 401, 403, 405, 406, 503) and not titled:
         return None
     wall = wall_kind(status, challenge_of(status, headers, text), edge_of(headers), body_kind(text, ctype)) or titled and "unclear"
+    if vercel_challenge(headers):
+        wall = "vercel challenge"
     if (wall or status in (401, 403, 406)) and _STAY_AWAY.search(_visible(text or "")):
         return "never", f"{'bot wall, ' if wall else ''}HTTP {status}, {STAY_AWAY_WHY}"
     return ("wall", f"{WALL_WHY} ({wall})") if wall else None
@@ -1220,7 +1234,7 @@ def edge_of(headers) -> str | None:
         return "cloudfront"
     if "x-served-by" in h and "cache-" in h["x-served-by"] or "fastly" in srv or "x-fastly-request-id" in h:
         return "fastly"
-    if srv.startswith("vercel") or "x-vercel-id" in h:
+    if srv.startswith("vercel") or "x-vercel-id" in h or "x-vercel-mitigated" in h:
         return "vercel"
     return None
 
@@ -1232,6 +1246,8 @@ def challenge_of(status: int, headers, text: str | None) -> str | None:
     h = {k.lower(): str(v).lower() for k, v in (headers or {}).items()}
     if "challenge" in h.get("cf-mitigated", ""):
         return "cloudflare"
+    if vercel_challenge(headers):
+        return "vercel"
     if "sg-captcha" in h or (status == 202 and "/.well-known/sgcaptcha" in (text or "")[:4000]):
         return "siteground"
     head = (text or "")[:60_000]
@@ -1850,6 +1866,10 @@ async def _robots_check(client, url: str, deadline: float, timeout_s: float | No
                 robots_url = urljoin(robots_url, r.headers["location"])
             else:
                 why = "robots.txt: too many redirects"
+                CACHE.robots[h] = (time.time(), "fail:" + why)
+                return False, why
+            if vercel_challenge(r.headers):      # (a wall, not a rate limit and not "no file": verify._get rests the host)
+                why = f"robots.txt: {VERCEL_WHY}"
                 CACHE.robots[h] = (time.time(), "fail:" + why)
                 return False, why
             if r.status_code == 200:

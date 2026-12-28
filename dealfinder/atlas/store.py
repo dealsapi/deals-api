@@ -1254,7 +1254,8 @@ def upsert_deal(con: sqlite3.Connection, d: dict, tags: dict[str, list[str]], ev
     row = {c: d.get(c) for c in cols}
     con.execute(f"INSERT OR REPLACE INTO deals ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                 [row[c] for c in cols])
-    con.execute("DELETE FROM tags WHERE deal_id=?", (did,))
+    # (the alcohol answer outlives a re-read: the job asks again only when the words changed)
+    con.execute(f"DELETE FROM tags WHERE deal_id=? AND {SHOWN_DIMS}", (did,))
     for dim, values in (tags or {}).items():
         for v in dict.fromkeys(values or []):
             if v:
@@ -1271,12 +1272,18 @@ def upsert_deal(con: sqlite3.Connection, d: dict, tags: dict[str, list[str]], ev
     return did
 
 
+# (2026-12-27) the dims of the stored alcohol answer (discover.llm_only_alcohol; read by directory.rows alone). Every read
+# that puts a deal's tags on a row leaves them out with SHOWN_DIMS: they are in no answer, ontology page or export
+ALCOHOL_DIM, ALCOHOL_OF_DIM = "only_alcohol", "only_alcohol_of"
+SHOWN_DIMS = f"dim NOT IN ('{ALCOHOL_DIM}','{ALCOHOL_OF_DIM}')"
+
+
 def deal_tags(con: sqlite3.Connection, deal_ids: list[str]) -> dict[str, dict[str, list[str]]]:
     out: dict[str, dict[str, list[str]]] = {}
     for i in range(0, len(deal_ids), 500):
         chunk = deal_ids[i:i + 500]
-        for r in con.execute(f"SELECT deal_id, dim, value FROM tags WHERE deal_id IN ({','.join('?' * len(chunk))})",
-                             chunk):
+        for r in con.execute(f"SELECT deal_id, dim, value FROM tags WHERE deal_id IN ({','.join('?' * len(chunk))}) "
+                             f"AND {SHOWN_DIMS}", chunk):
             out.setdefault(r["deal_id"], {}).setdefault(r["dim"], []).append(r["value"])
     return out
 

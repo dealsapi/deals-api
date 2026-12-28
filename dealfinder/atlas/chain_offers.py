@@ -285,7 +285,7 @@ def offer_from_deal(con, d: dict) -> dict:
     ev = [dict(e) for e in con.execute("SELECT url, kind, quote, source_date, page_confirmed, checked_at FROM evidence "
                                        "WHERE deal_id=?", (did,))]
     tags: dict = {}
-    for dim, val in con.execute("SELECT dim, value FROM tags WHERE deal_id=?", (did,)):
+    for dim, val in con.execute(f"SELECT dim, value FROM tags WHERE deal_id=? AND {store.SHOWN_DIMS}", (did,)):
         tags.setdefault(dim, []).append(val)
     from . import windows as _windows
     # (review of PR #38) only windows derived from this version of the row, as search reads them (windows.attach):

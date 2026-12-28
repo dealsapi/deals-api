@@ -49,6 +49,7 @@ import time
 from collections import OrderedDict
 from urllib.parse import parse_qsl, urlencode
 
+from . import directory
 from . import logsafe
 
 client_ip: contextvars.ContextVar[str | None] = contextvars.ContextVar("client_ip", default=None)
@@ -322,7 +323,9 @@ class Harden:
         vtok = _via_assistant(headers, scope)
         # (2026-12-21, dealfinder/growth.py) usage attribution: one hit line per request, written after the answer.
         # /mcp/<tag> is the per-channel MCP URL a listing carries: the same endpoint as /mcp
-        hit = _growth_begin(scope, headers, ip)
+        # (the directory address writes no hit line: dealfinder/directory.py)
+        dtok = directory.ON.set(directory.matches(path))
+        hit = None if directory.ON.get() else _growth_begin(scope, headers, ip)
         if path.startswith("/mcp/") and path.rstrip("/") != "/mcp/server-card":   # SEP-2127 keeps that path
             path = "/mcp"
             scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
@@ -397,6 +400,7 @@ class Harden:
             if hit is not None:
                 _growth_finish(hit, status["st"], internal)
             client_ip.reset(token)
+            directory.ON.reset(dtok)
             _market_internal().reset(mtok)
             if vtok is not None:
                 vtok.var.reset(vtok)

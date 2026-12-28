@@ -50,6 +50,7 @@ from itertools import groupby
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
+from .. import directory
 from .. import who as _who
 from .once import read_once
 from . import free_from as _free_from
@@ -67,6 +68,7 @@ from . import town as _town
 from . import menu_prices as _menu
 from . import ontology
 from . import own_source as _own_source
+from . import price_terms as _price_terms
 from . import places as _places
 from . import plain as _plain
 from . import rank as _rank
@@ -478,6 +480,8 @@ def read_graph(lat: float, lon: float, radius_m: float, default_state: str | Non
     cache holds it (the request itself has just changed it), and cache that read. ONLY_OFFERS (graph_query) keeps
     only those offers."""
     venues, deals = _read_graph_cached(lat, lon, radius_m, default_state, country, fresh)
+    if directory.ON.get():
+        venues, deals = directory.rows(venues, deals)
     only = ONLY_OFFERS.get()
     if only is not None:
         deals = [d for d in deals if d["deal_id"] in only]
@@ -919,7 +923,7 @@ def _load_content(con, ids: list) -> dict:
     for i in range(0, len(have), 500):
         chunk = have[i:i + 500]
         marks = ",".join("?" * len(chunk))
-        for t in _agg(con, ("deal_id", "dim", "value"), "tags", f"deal_id IN ({marks})", chunk):
+        for t in _agg(con, ("deal_id", "dim", "value"), "tags", f"deal_id IN ({marks}) AND {store.SHOWN_DIMS}", chunk):
             tags.setdefault(t["deal_id"], {}).setdefault(t["dim"], []).append(t["value"])
         for e in _agg(con, _ECOLS, "evidence", f"deal_id IN ({marks})", chunk):
             evidence.setdefault(e["deal_id"], []).append(e)
@@ -1105,7 +1109,7 @@ def _read_graph(lat: float, lon: float, radius_m: float, default_state: str | No
         for i in range(0, len(dids), 500):
             chunk = dids[i:i + 500]
             marks = ",".join("?" * len(chunk))
-            for t in _agg(con, ("deal_id", "dim", "value"), "tags", f"deal_id IN ({marks})", chunk):
+            for t in _agg(con, ("deal_id", "dim", "value"), "tags", f"deal_id IN ({marks}) AND {store.SHOWN_DIMS}", chunk):
                 tags.setdefault(t["deal_id"], {}).setdefault(t["dim"], []).append(t["value"])
             for e in _agg(con, _ECOLS, "evidence", f"deal_id IN ({marks})", chunk):
                 evidence.setdefault(e["deal_id"], []).append(e)
@@ -1280,7 +1284,7 @@ def _record_seen(client: str | None, ids: list[str]) -> None:
 def _log(lat: float, lon: float, intent: dict, n: int, coverage: str, t0: float) -> None:
     # (2026-12-21, dealfinder/growth.py) the public server's ask counts by cell and surface, kept out of the snapshot
     from .. import growth
-    if growth.SURFACE.get() == growth.FOLLOW_UP:
+    if growth.SURFACE.get() == growth.FOLLOW_UP or directory.ON.get():
         return
     growth.note_ask(store.cell_of(round(lat, 2), round(lon, 2)))
     _enqueue_write("INSERT INTO requests (at, lat2, lon2, cell, intent, n_deals, coverage, wall_ms) VALUES (?,?,?,?,?,?,?,?)",
@@ -2736,6 +2740,46 @@ def _title_states(title: str, items: list[dict]) -> bool:
 _AREA_WORDS = re.compile(r"(?:prices?|participation)[^.;]{0,40}(?:vary|higher|differ)[^.;]{0,60}|"
                          r"(?:excludes?|not (?:valid|available) in)\s+(?:alaska|hawaii|ak|hi)[^.;]{0,40}|"
                          r"(?:at|in) (?:select|participating) (?:locations?|restaurants?|stores?)[^.;]{0,40}", re.I)
+
+
+@lru_cache(maxsize=20000)
+def _kinds(text: str, brand: str | None = None, skip: str | None = None) -> tuple[set[str], set[str]]:
+    """(the dishes a piece of text names, which of "food" and "drinks" they are), by the taxonomy; `skip`: the venue."""
+    ids = {i for i, _ in ontology.dishes_in(text, brand=brand, skip=skip)}
+    up = ontology.closure_up(ids)
+    return ids, {k for k, roots in (("food", {"food", "dessert"}), ("drinks", {"drinks"})) if up & roots}
+
+
+def food_first(row: dict, d: dict, drinks_ask: bool) -> None:
+    """(2026-12-27, docs/DECISIONS.md "The row shown names the food") A row's title that leaves the food out names it
+    first, as `say` does: "$7 personal deep dish pizza (part of: <title>)". Two cases: the asked food is in the item
+    list and not the title (`matched_item`), or the title names drinks and no food while an item is food (not for a
+    drinks ask). Only an item with its own positive price is named (an unpriced or free one often hangs on a purchase
+    or on the drinks' terms), in the stored words; no price is added to a name that states its own money terms."""
+    brand = d.get("brand_key") or (d.get("venue") or {}).get("brand_key")
+    title, mi = row["title"], row.get("matched_item")
+    named, kinds = _kinds(title, brand, row["venue"].get("name"))
+    if mi and _kinds(mi["name"], brand)[1] == {"food"}:
+        item = None if ontology.closure_up(named) >= _kinds(mi["name"], brand)[0] else mi
+    elif kinds == {"drinks"} and not drinks_ask:
+        food = [x for x in _items(d, 40) if x.get("price") and _kinds(x["name"], brand)[1] == {"food"}]
+        item = min(food, key=lambda x: "$" in x["name"], default=None)
+    else:
+        item = None
+    if not item or not item.get("price") or row.get("branch_note"):   # (a branch price: the row already says it)
+        return
+    if item["price"] in {a for a, how in _price_terms._money(f"{title} {d.get('summary') or ''}") if how == "off"}:
+        return                                       # (an amount off, not the item's price)
+    name = item["name"]
+    if len(name) > 52 and "," in name and not name.endswith(")"):   # (stored names are trimmed at 60)
+        name = name[:name.rindex(",")]
+    if name.count("(") > name.count(")"):
+        name = name[:name.rindex("(")]
+    name = _DANGLING.sub("", name)
+    if not re.search(r"[$%]|\boff\b", name, re.I):
+        said = _price_said(item, _currency(d))
+        name = name if name.lower().startswith(said.lower()) else f"{said} {name}"
+    row["title"] = f"{name[:1].upper()}{name[1:]} (part of: {title})"
 
 
 def area_note(d: dict) -> str | None:
@@ -4652,42 +4696,36 @@ def menu_say(say: str, menu: list[dict], raws: dict, intent: dict, tz_name: str)
 
 
 def tier_lead(rows: list[dict]) -> list[dict]:
-    """(2026-11-20, tiered serving) A `stated` local row never leads over a `confirmed` local row or a chain offer
-    (one the table does not hold as uncertain, not a third party's report) that answers the ask that day: the first
-    such row moves to the top, the rest keep their order. Applied before the page is cut, so `limit` stays a prefix.
-    A row the ask named (focus) keeps its place; another day's row never takes the lead.
+    """(2026-11-20, tiered serving) A `stated` local row never leads over a `confirmed` one that answers the ask that
+    day: the first such row moves to the top, the rest keep their order. Applied before the page is cut, so `limit`
+    stays a prefix. A row the ask named (focus) keeps its place; another day's row never takes the lead.
+    (2026-12-26) A chain offer no longer does: chain rows are filler (rank.locals_first).
 
     (review of #44) Fit to the ask comes first, trust second: the row moved up must fit at least as well as the
-    stated head (its rank tier no worse: on now and walkable beats "likely on" or farther; its time fit and intent
-    fit no lower; not "not the asked kind" or a venue-only match where the head is a direct one), and when it fits
-    only as well, not past a ten-minute walk while the head is within one. On the panel diff the old rule had lifted
-    a 1.2 km bar not yet open, a 1.6 km vague 20%-off and a 900 m generic McDonald's meal over walkable local rows
-    whose sites state the asked happy hour or lunch special (judged worse each time)."""
+    stated head (its rank tier no worse: on now beats "likely on"; its time fit and intent fit no lower; not "not the
+    asked kind" or a venue-only match where the head is a direct one), and when it fits only as well, not past a
+    ten-minute walk while the head is within one. On the panel diff the old rule had lifted a 1.2 km bar not yet open
+    and a 1.6 km vague 20%-off over walkable local rows whose sites state the asked happy hour or lunch special
+    (judged worse each time)."""
     if not rows or rows[0].get("serve_tier") != "stated" or rows[0].get("rank_tier") == _rank.TIER_FOCUS:
         return rows
     head = rows[0]
-    sure = lambda d: (d.get("serve_tier") == "confirmed" or (  # noqa: E731
-        _rank.is_chain_offer(d) and not d.get("third_party") and (d.get("offer") or {}).get("status") != "uncertain")) \
-        and d.get("at_status") not in ("other_day", "conditional") and d.get("group") not in ("another_day", "gated")
+    sure = lambda d: d.get("serve_tier") == "confirmed" and d.get("at_status") not in ("other_day", "conditional") \
+        and d.get("group") not in ("another_day", "gated")  # noqa: E731
 
-    def fit(d: dict, chain: bool) -> tuple:
+    def fit(d: dict) -> tuple:
         w = d.get("why") or {}
-        # the rank tier says on now / later / another day. Between two local rows the near tier counts as the now
-        # tier (it adds a larger saving and a shorter walk: value, not fit). Against a chain offer it stands: a
-        # walkable local deal on now by its stated hours is what the ask is for, and no chain offer is in that tier.
-        # A chain offer's time fit is always "hours not listed" (the branch's hours are not read), so that count
-        # cannot compare it with a local row.
+        # the rank tier says on now / later / another day. The near tier counts as the now tier (it adds a larger
+        # saving and a shorter walk: value, not fit)
         rt = d.get("rank_tier") if d.get("rank_tier") is not None else 99
-        if not chain and rt == _rank.TIER_NOW_NEAR:
+        if rt == _rank.TIER_NOW_NEAR:
             rt = _rank.TIER_NOW
         # (2026-11-21) an offer for a group fits one person's ask worse than any one-person row (rank `_for_group`)
-        ask = (0 if d.get("_for_group") else 1, -d.get("_feeds", 1), w.get("intent_fit", 1.0), 0 if d.get("dtype_note") else 1,
-               0 if d.get("venue_match") else 1, -rt)
-        return ask if chain else ask + (w.get("time_fit", 1.0),)
+        return (0 if d.get("_for_group") else 1, -d.get("_feeds", 1), w.get("intent_fit", 1.0), 0 if d.get("dtype_note") else 1,
+                0 if d.get("venue_match") else 1, -rt, w.get("time_fit", 1.0))
 
     def as_good(d: dict) -> bool:
-        c = d.get("serve_tier") != "confirmed"
-        a, b = fit(d, c), fit(head, c)
+        a, b = fit(d), fit(head)
         if any(x < y - 1e-9 for x, y in zip(a, b)):
             return False                         # fits the ask worse on some count: the stated head keeps the lead
         better = any(x > y + 1e-9 for x, y in zip(a, b))
@@ -4977,6 +5015,8 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         read_graph(lat, lon, min(radii[-1], town["load_m"]) if town else radii[-1], country=country, fresh=bool(mapped.get("tiles")))
     if town:
         venues_all, deals_all = _town.rows(town, lat, lon, country, venues_all, deals_all)
+        if directory.ON.get():                               # (town.rows adds rows from the store)
+            venues_all, deals_all = directory.rows(venues_all, deals_all)
     con = store.connect()
 
     # ---- venues and chains the ask rules out by name ("cheeseburger not mcdonalds"), then a follow-up's reading
@@ -5244,6 +5284,8 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     if _menu_items.on():                             # (2026-12-23, atlas/menu_items.py) pilot
         try:
             menu_own = keep(_menu_items.rows_near(con, venues_all, parsed, now))
+            if directory.ON.get():
+                menu_own = directory.rows([], menu_own)[1]
         except Exception:  # noqa: BLE001 - an extra, never a reason to fail the answer
             menu_own = []
     if _menu.on():
@@ -5310,7 +5352,10 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         radius = radii[-1]
         dense = sum(1 for v in venues_all if (v.get("distance_m") or 0) <= _rank.FIND_NEAR_M) >= _rank.FIND_DENSE_VENUES
         near_m = min(radius, _rank.FIND_NEAR_M if dense else DEFAULT_RADIUS_M)
+        ctx["reach_m"] = _rank.reach_m(_within(deals_all, radius), near_m, min(MAX_RADIUS_M, radius))
         extra = name_price_rows(venues_all, deals_all, intent) if not paging and _typed is None else []
+        if directory.ON.get():
+            extra = directory.rows([], extra)[1]
         res = _rank.rank_find(_within(deals_all + extra, radius), {**ctx, "near_m": near_m})
         if intent.get("items"):
             # (2026-12-04, strict item relevance; owner: "If they want cheeseburgers, it shouldn't be showing anything
@@ -5565,7 +5610,7 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
     vcounts = VS.counts(vstate) if vstate is not None else None
     if vs_on and vcounts is not None:
         coverage["venue_states"] = {k: n for k, n in vcounts.items() if n}     # a state not listed: none here
-    if vcounts and vcounts.get("not_yet_checked") and not paging and not _probe and VS.demand_enabled():
+    if vcounts and vcounts.get("not_yet_checked") and not paging and not _probe and VS.demand_enabled() and not directory.ON.get():
         # the demand log: this area has venue sites nobody has read, and someone asked here (a coarse grid square,
         # the kind of ask in a closed vocabulary; no words, no client, no IP). Store only: nothing is fetched for it
         try:
@@ -6191,6 +6236,14 @@ def search(lat, lon, when=None, intent=None, radius_m=None, limit=None, exclude=
         out["debug"] = {"skipped_rows": int(res.get("skipped") or 0)}   # rows that could not be scored (never fatal)
         if res.get("skip_reasons"):
             out["debug"]["skip_reasons"] = res["skip_reasons"]          # by cause (review of PR #52)
+    if not _probe or _named:     # last, over the words only: rows and order are chosen (a follow-up's probe reads prices)
+        held = {**{d["deal_id"]: d for d in other_r}, **raws}
+        for key in ("deals", "chains", "also", "again", "nearby_other", "alternatives", "nearest_local"):
+            for row in out.get(key) or []:
+                if row["id"] in held:
+                    food_first(row, held[row["id"]], drinks_ask)
+        if out.get("farther") and farther["id"] in held:
+            food_first(out["farther"], held[farther["id"]], drinks_ask)
     if full:
         # (evidence v2, atlas/lineage.py) per served row that has it: each field's exact text on its page, the page
         # snapshot hash, when it was read and by which extractor. Rows extracted before v2 have none (nothing added)

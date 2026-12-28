@@ -12,6 +12,7 @@ import re
 import time
 from datetime import datetime
 
+from . import directory
 from . import who
 from .atlas import plain as _plain
 
@@ -203,7 +204,8 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
         # never the one airfield of that name ("Sky Harbor Airport" is Anchorage's), nor a city in the words
         raise BadInput(f"'{t[:60]}' needs its city, as in \"Sky Harbor Airport, Phoenix, AZ\"; or send lat and lon", place_text=t)
     if city and city["place"] is not None and not city["head"] and \
-            (city["place"].get("alias") or city["place"].get("kind") == "a" or city["state"]):
+            (city["place"].get("alias") or city["place"].get("kind") == "a" or
+             city["state"] and city["place"]["kind"] in ("i", "c")):
         # (and a city named with its state, "Long Beach, CA": the Census place, offline, before the gazetteer, whose
         # hit would cost a Nominatim refinement)
         # (2026-11-30, the owner: "if someone puts Vegas, it should know") a nickname or short form ("Vegas", "NYC",
@@ -220,6 +222,10 @@ def resolve_place(v, name: str = "place", near: tuple[float, float] | None = Non
         hit = _landmark(t)
     except ValueError:
         hit = None
+    if hit and city and city["place"] and city["place"]["kind"] == "t":
+        from .geo import whole_name
+        if not whole_name(_pl.split(t)[0][-1], t):
+            hit = None                   # "North Hollywood, CA" is a town, not the Hollywood inside its name
     if hit and near is not None:
         from .atlas import store as _st
         if _st.haversine_m(near[0], near[1], float(hit[0]), float(hit[1])) > NEAR_PLACE_KM * 1000:
@@ -391,7 +397,8 @@ TOWN_WIDE_KM = 1.5       # a town of New York State this wide outweighs a neighb
 
 
 def _in_new_york(t: str, city: dict | None, info: dict | None) -> tuple[float, float, str] | None:
-    """"X, New York" (or NY, or "X in New York"): the state and its big city share the name. X is the city's
+    """"X, New York" (or NY, or "X in New York"): the state and its big city share the name. A town here is a Census
+    place: a township or a postal name (places.py "towns") is no rival of what the city or its metro has. X is the city's
     neighbourhood or spot, unless a town of the state has the name and the city has no neighbourhood of it (Ithaca), or
     the town is clearly larger (Rochester; Middletown). With both, info["alternatives"] lists the other. None when X
     is neither, or is the city itself."""
@@ -400,7 +407,7 @@ def _in_new_york(t: str, city: dict | None, info: dict | None) -> tuple[float, f
     if not m or not (city is None or m[2] or (city["state"] == "NY" and not city["head"])):
         return None
     x, big = _pl.bare(m[1]), _pl.alias("nyc")
-    town, near = next(iter(_pl.find(x, "NY")), None), _pl.metro_town(x, big)
+    town, near = next((p for p in _pl.find(x, "NY") if p["kind"] in ("i", "c")), None), _pl.metro_town(x, big)
     if near and (near["pop"] or not town):       # Hoboken; Newark is New Jersey's, not the village upstate
         town = near
     if _pl.alias(x) or (town and town["name"] == big["name"]):
@@ -1780,7 +1787,7 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
     # offers all sit on its nearest branch); a local venue named in the words and not found in the circle widens too
     steps = [r_mi] if r_mi is not None else [max(RADIUS_LADDER_MI[0], far / MILE_M)] if town else list(RADIUS_LADDER_MI)
     need = 1 if brand else min(want, RADIUS_MIN_OPTIONS)
-    tried, got, n_last, first, named_at, meant = [], None, 0, None, 0, []
+    tried, got, n_last, first, named_at, meant, word = [], None, 0, None, 0, [], "options"
     for mi in steps:
         rm = int(round(mi * MILE_M))
         tok = S.NEEDED.set(0 if brand or mi == steps[-1] else need)
@@ -1794,6 +1801,11 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
             S.NEEDED.reset(tok)
         meant = meant or got.get("meant") or []
         n_last = len(got["res"]["deals"]) + len(got["res"]["chains"])     # the rows of the answer: nothing else is counted
+        if not tried and n_last >= need and r_mi is None and not brand and typed.get("chain") != "chain" \
+                and (got["out"]["coverage"].get("local_deals") or 0) < S._rank.CHAIN_FILL_LOCALS:
+            # a sparse area's page full of chain rows (rank.locals_first): fewer than SHORT local ones that day, one circle more
+            n = sum(not d.get("chain") and (d.get("when") or {}).get("window") != "other" for d in got["res"]["deals"])
+            n_last, word = (n, "local options") if n < S._rank.SHORT else (n_last, word)
         tried.append({"mi": mi, "options": n_last if n_last < need or brand else f"{need}+"})
         unknown = (got["out"].get("match") or {}).get("unknown") if not typed else None
         if unknown and r_mi is None:
@@ -1844,7 +1856,7 @@ def _deals_near_v2(near, q, filter, radius_mi, at, limit, exclude, ignored, defa
         mv = (out.get("match") or {}).get("venue")
         note = (f"{mv} is not within {RADIUS_LADDER_MI[0]:g} miles, so this looks out to {used_mi:g} miles."
                 if mv and named_at > 1 else
-                f"Fewer than {RADIUS_MIN_OPTIONS} options within {RADIUS_LADDER_MI[0]:g} miles, so this looks out to "
+                f"Fewer than {RADIUS_MIN_OPTIONS} {word} within {RADIUS_LADDER_MI[0]:g} miles, so this looks out to "
                 f"{used_mi:g} miles.")
     if not enough and not brand:
         wider = next((x for x in RADIUS_LADDER_MI if x > used_mi), None)
@@ -2124,6 +2136,9 @@ def locate(place=None, lat=None, lon=None) -> dict:
     if miss:
         from .atlas import places as _pl
         miss = _pl.not_near(miss)
+    if directory.ON.get():                                   # no alcohol among what is around
+        dish = Counter({k: n for k, n in dish.items() if not directory.alcohol_id(k)})
+        cuis = Counter({k: n for k, n in cuis.items() if not directory.alcohol_id(k)})
     return {**({"note": miss} if miss else {}),
             "here": H.issue(lat, lon, label), "expires_in_s": H.HERE_TTL_S, "label": label,
             **({"other_readings": alts} if alts else {}),
