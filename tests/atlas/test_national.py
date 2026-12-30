@@ -441,6 +441,21 @@ def test_shell_loop_backs_off_and_stops_after_max_restarts():
     assert "failed run 1 of 3: retrying in 0s" in log and "3 failed runs in a row: the loop stops" in log, log
 
 
+def test_a_scheduled_run_that_crashed_is_retried_once_it_can_start():
+    import subprocess
+    fake = TMP / "fakepy2.sh"      # next_start.py: 6 hours; the run: the exit codes in order
+    fake.write_text('#!/bin/sh\ncase "$1" in *next_start.py) echo 6; exit 0;; esac\n'
+                    'echo run >> "$ATLAS_LOG_DIR/runs.txt"\n'
+                    'exit $(echo $CODES | cut -d" " -f$(wc -l < "$ATLAS_LOG_DIR/runs.txt"))\n')
+    fake.chmod(0o755)
+    for codes, plist, runs, want in (("1 1 0", "x.plist", 3, 0), ("3 0", "x.plist", 1, 3), ("1 0", "", 1, 1)):
+        logs = TMP / f"sched-{runs}-{want}"
+        env = {**os.environ, "ATLAS_PYTHON": str(fake), "ATLAS_LOG_DIR": str(logs), "ATLAS_NATIONAL_PLIST": plist,
+               "ATLAS_NATIONAL_LOOP": "0", "ATLAS_NATIONAL_BACKOFF_S": "0", "ATLAS_WEB_BOT_AUTH": "0", "CODES": codes}
+        rc = subprocess.run(["/bin/zsh", str(ROOT / "ops" / "atlas-national.sh")], env=env, timeout=60).returncode
+        assert (rc, (logs / "runs.txt").read_text().count("run")) == (want, runs), (logs / "national.log").read_text()
+
+
 def test_big_cities_first_by_population_then_the_rest():
     big = [{"geoid": "0600002", "name": "Bigtown", "state": "CA", "pop2024": 250000},
            {"geoid": "0600001", "name": "Smallville", "state": "CA", "pop2024": 120000},

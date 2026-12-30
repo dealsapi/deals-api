@@ -68,7 +68,6 @@ from . import town as _town
 from . import menu_prices as _menu
 from . import ontology
 from . import own_source as _own_source
-from . import price_terms as _price_terms
 from . import places as _places
 from . import plain as _plain
 from . import rank as _rank
@@ -2768,8 +2767,6 @@ def food_first(row: dict, d: dict, drinks_ask: bool) -> None:
         item = None
     if not item or not item.get("price") or row.get("branch_note"):   # (a branch price: the row already says it)
         return
-    if item["price"] in {a for a, how in _price_terms._money(f"{title} {d.get('summary') or ''}") if how == "off"}:
-        return                                       # (an amount off, not the item's price)
     name = item["name"]
     if len(name) > 52 and "," in name and not name.endswith(")"):   # (stored names are trimmed at 60)
         name = name[:name.rindex(",")]

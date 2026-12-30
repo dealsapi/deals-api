@@ -3693,8 +3693,6 @@ def test_the_row_shown_names_the_food():
     assert said("$4 lagers", [{"name": "lagers", "price": 4}, {"name": "fry basket"}, {"name": "empanadas", "price": 8}]) \
         == "$8 empanadas (part of: $4 lagers)"
     assert said("$6 drafts", drafts, drinks_ask=True) == "$6 drafts"
-    assert said("$1 off drafts", [{"name": "appetizers", "price": 3}], summary="$3 off appetizers") \
-        == "$1 off drafts"
     assert said("$6 drafts", [{"name": "empanadas (beef, chicken, spinach &", "price": 4}]) \
         == "$4 empanadas (part of: $6 drafts)"
     for title, items in (("$5 wings and drafts", [{"name": "nachos", "price": 9}]),      # the title names food

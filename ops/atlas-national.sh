@@ -16,7 +16,7 @@
 # A scheduled run stops
 # ATLAS_NATIONAL_MARGIN_MIN (20) minutes before the plist's next start, which launchd would otherwise skip; with less
 # than ATLAS_NATIONAL_MIN_HOURS (0.5) left it leaves the work to that start.
-# In the loop a failed run (nonzero exit) is retried after ATLAS_NATIONAL_BACKOFF_S (60) seconds, doubling each time
+# In the loop a failed run (nonzero exit; a scheduled run: exit 1 only) is retried after ATLAS_NATIONAL_BACKOFF_S (60) seconds, doubling each time
 # up to an hour, and the loop ends after ATLAS_NATIONAL_MAX_RESTARTS (8) failures in a row.
 set -u
 REPO=${0:A:h:h}
@@ -68,7 +68,8 @@ while true; do
   rc=$?
   print -r -- "$out" | tail -40
   say "national run end (exit $rc)"
-  [[ "${ATLAS_NATIONAL_LOOP:-0}" == "1" ]] || exit $rc
+  # (2026-12-29) a scheduled run that crashed (1: the store was locked at its start) is retried as in the loop
+  [[ "${ATLAS_NATIONAL_LOOP:-0}" == "1" || ( -n "$PLIST" && $rc == 1 ) ]] || exit $rc
   if (( rc != 0 )); then
     fails=$(( fails + 1 ))
     if (( fails >= MAX_RESTARTS )); then
