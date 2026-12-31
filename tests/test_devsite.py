@@ -355,7 +355,7 @@ def test_no_personal_or_secret_material_in_output():
     out = _build()
     for root, _dirs, names in os.walk(out):
         for name in names:
-            if name.endswith((".png", ".woff2", ".ico")):
+            if name.endswith((".png", ".jpg", ".woff2", ".ico")):
                 continue
             text = _read(root, name)
             assert "/Users/" not in text and "BEGIN PRIVATE" not in text and "Bearer " not in text, name

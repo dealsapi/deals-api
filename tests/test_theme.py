@@ -46,7 +46,7 @@ def test_the_system_setting_never_picks_the_page_colours():
 def test_one_dark_palette_per_sheet_and_both_themes_are_readable():
     for name, css in SHEETS.items():
         assert css.count("color-scheme: dark") + css.count("color-scheme:dark") == 1, name
-        dark_sel = ':root[data-theme="dark"]' if name == "app.css" else ":root[data-theme=dark]"
+        dark_sel = ':root[data-theme="dark"]' if name == "app.css" else ":root:is([data-theme=dark],:has(.photo.dark))"
         light, dark = _palette(css, ":root"), _palette(css, dark_sel)
         assert set(light) == set(dark), name
         paper, ink = ("--surface", "--ink") if name == "app.css" else ("--paper", "--fg")

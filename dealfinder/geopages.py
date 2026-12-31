@@ -853,12 +853,12 @@ def n_(ds: list[dict]) -> str:
 
 
 def switches(on: list[dict]) -> str:
-    """Two switches on three radio buttons (both, food, drinks), so one is always on. A label turns its own side off, or
-    back on; the words are drawn by the stylesheet, and the buttons are named for screen readers."""
+    """All, Food or Drinks: three radio buttons and a label each. The words are drawn by the stylesheet, and the buttons
+    are named for screen readers."""
+    kinds = (("b", "Food and drinks"), ("f", "Food only"), ("d", "Drinks only"))
     radio = "".join(f'<input type=radio name=fd id=fd-{k} value={k} aria-label="{t}" autocomplete=off{" checked" if k == "b" else ""}>'
-                    for k, t in (("b", "Food and drinks"), ("f", "Food only"), ("d", "Drinks only")))
-    label = "".join(f'<label for=fd-{to} class="{c}" aria-hidden=true></label>'
-                    for to, c in (("d", "lf on"), ("b", "lf"), ("f", "ld on"), ("b", "ld")))
+                    for k, t in kinds)
+    label = "".join(f"<label for=fd-{k} aria-hidden=true></label>" for k, _ in kinds)
     count = f' data-n="{len(on):,} deals on today" {shares(on)}' if on else ""
     return f'<div class=fd role=radiogroup aria-label="Show"{count}>{radio}{label}</div>'
 
@@ -1043,6 +1043,44 @@ def faq(name: str, ds: list[dict], now: datetime, zone: str = "New York") -> lis
 
 def faq_html(items: list[tuple[str, str]]) -> str:
     return "<h2 id=faq>Questions</h2>" + "".join(f"<h3>{e(q)}</h3><p>{e(a)}</p>" for q, a in items)
+
+
+# The photo behind a city's page, for people: (file in site/assets/city, with a -tall one for phones; the receipt's glass over
+# it in site/style.css: clear, cool, warm or dark; alt text; and where the licence asks for a credit: title, page id on
+# Wikimedia Commons, author, licence).
+# CC0 or public domain: New York by Luca Bravo (Panorama_of_Brooklyn_bridge_and_Manhattan.jpg on Wikimedia Commons),
+# San Francisco by Rainer Theuer (GoldenGateFeb2012.JPG there), Los Angeles by Levi Meir Clancy
+# (A_motorcyclist_along_a_bike_lane_in_Downtown_Los_Angeles.jpg there), Tucson by the National Park Service, Todd M. Edgar
+# (Saguaro_National_Park_Photo_by_NPS-Todd_M_Edgar there).
+PHOTOS = {
+    "/nyc": ("nyc", "warm", "Lower Manhattan skyline at dusk", None),
+    "/ca/san-diego": ("san-diego", "clear", "San Diego skyline at night from Point Loma",
+                      ("Downtown SD", 106198761, "Agha Zain", "2.0")),
+    "/ca/san-francisco": ("san-francisco", "cool", "The Golden Gate Bridge at dusk", None),
+    "/ca/oakland": ("oakland", "cool", "The Cathedral of Christ the Light beside Lake Merritt, Oakland",
+                    ("Cathedral of Christ the Light", 128592792, "John Martinez Pavliga", "2.0")),
+    "/il/chicago": ("chicago", "dark", "The Chicago River and the Wrigley Building at night",
+                    ("Chicago", 53907792, "Conal Gallagher", "2.0")),
+    "/fl/miami": ("miami", "dark", "Biscayne Boulevard and the Freedom Tower at night, Miami",
+                  ("Biscayne Boulevard night", 12350293, "Marc Averette", "3.0")),
+    "/az/phoenix": ("phoenix", "warm", "A saguaro on Camelback Mountain at sunset, above Phoenix",
+                    ("Saguaro cactus on Camelback Mountain", 185564509, "Quintin Soloviev", "4.0")),
+    "/az/tucson": ("tucson", "cool", "A saguaro under a cloudy sky in Saguaro National Park, Tucson", None),
+    "/ca/los-angeles": ("los-angeles", "warm", "Palms and old buildings along a street in downtown Los Angeles", None),
+    "/ca/san-jose": ("san-jose", "dark", "Lit palm trees at night in San Jose",
+                     ("San Jose palm trees", 8927302, "Michael from San Jose", "2.0")),
+}
+
+
+def photo(path: str) -> str:
+    if path not in PHOTOS:
+        return ""
+    name, glass, alt, by = PHOTOS[path]
+    credit = by and (f'Photo: <a href="https://commons.wikimedia.org/?curid={by[1]}">{e(by[0])}</a> by {e(by[2])}, '
+                     f'<a href="https://creativecommons.org/licenses/by/{by[3]}/">CC BY {by[3]}</a>, cropped')
+    return (f'<figure class="photo {glass}"><picture><source media="(max-aspect-ratio:1/1)" srcset="/assets/city/{name}-tall.jpg">'
+            f'<img src="/assets/city/{name}.jpg" alt="{e(alt)}" fetchpriority=high></picture>'
+            + (f"<figcaption><small>{credit}</small></figcaption>" if credit else "") + "</figure>\n")
 
 
 def crumbs(trail: list[tuple[str, str]]) -> tuple[str, dict]:
@@ -1343,7 +1381,7 @@ def page_hub(m: dict) -> tuple:
     items = faq("New York City", every, now)
     boros = " · ".join(f'<a href="{path_of(m, boro=b)}">{e(b)}</a>' for b in BOROUGHS
                        if any(p["borough"] == b for p in m["pages"].values()) or m["thin"].get(b))
-    body = f"""<div class=paper>{cr}
+    body = f"""{photo("/nyc")}<div class=paper>{cr}
 <h1 id=ptitle>NYC food deals <span class=sub>{e(dayname)}, {e(today.strftime('%B %-d, %Y'))}</span></h1>
 <p class=lead>{e(today_text(on_, today, "New York City"))}</p>
 <p class=asof>As of {asof_html(now)}. All week: {m['deals']:,} deals at {m['venues']:,} bars and restaurants, each read on the venue's own website.</p>

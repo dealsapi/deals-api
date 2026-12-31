@@ -6,7 +6,7 @@
 :root{color-scheme:light;--bg:#c4c7c9;--paper:#fdfdfb;--fg:#1b1b1d;--muted:#55565a;--line:#77787c;
 --text:Iosevka,ui-monospace,Menlo,Consolas,"Liberation Mono",monospace;--strip:25.5rem;--pad:14px;--gap:20px}
 /* dark only by the switch under the footer's "Settings" (theme.js), never by the system setting */
-:root[data-theme=dark]{color-scheme:dark;--bg:#0c0d0e;--paper:#222326;--fg:#ececea;--muted:#b2b3b6;--line:#8d8e92}
+:root:is([data-theme=dark],:has(.photo.dark)){color-scheme:dark;--bg:#0c0d0e;--paper:#222326;--fg:#ececea;--muted:#b2b3b6;--line:#8d8e92}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 html{-webkit-text-size-adjust:100%}
@@ -21,6 +21,20 @@ ul,ol{padding-left:2ch;margin:.8em 0}ul{list-style:"* "}li{margin:.35em 0}
 :where(p>a:only-child:not(.button)){padding-block:.6em}
 :is(.links,.crumbs) a{display:inline-block;line-height:44px}
 
+/* ---- a city's photo: it stays put behind the page, and the receipt slides up over it as glass in the photo's own colours.
+   Text keeps 4.5:1 or more on the glass over any pixel, black or white (tests/test_receipt_look.py) ---- */
+body:has(.photo){padding-top:62vh;padding-top:62svh}
+.photo{position:absolute;inset:0 0 auto;height:62vh;height:62svh;margin:0;pointer-events:none}.photo img{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:-2}
+.photo figcaption{pointer-events:auto;position:absolute;right:10px;bottom:4px;left:10px;text-align:right;font-size:10px;opacity:.8;text-shadow:0 0 2px #000,0 0 5px #000,0 0 9px #000}.photo figcaption :is(small,a){color:#fff;text-decoration:none}
+:root:has(.photo.clear){--glass:rgba(214,226,232,.64);--muted:#242529;--line:#3c3d42}
+:root:has(.photo.warm){--glass:rgba(250,226,203,.8);--muted:#3f4045;--line:#5f6064}
+:root:has(.photo.cool){--glass:rgba(215,227,234,.8);--muted:#3f4045;--line:#5f6064}
+:root:is([data-theme=dark]:has(.photo),:has(.photo.dark)){--glass:rgba(20,24,36,.74);--muted:#d6d6d9;--line:#a5a6aa}
+/* one sheet of glass behind the whole receipt, so no seam shows; beside a map (below) each piece carries its own */
+body:has(.photo){position:relative}body:has(.photo) :is(.top,.paper,.strip,footer){background:none}
+body:has(.photo)::before{background:var(--glass);-webkit-backdrop-filter:blur(24px) saturate(1.4);backdrop-filter:blur(24px) saturate(1.4)}
+body:has(.photo)::before{content:"";position:absolute;z-index:-1;inset:62vh 8px 8px;inset:62svh 8px 8px;max-width:31rem;margin-inline:auto}
+
 /* ---- paper ---- */
 .top,.paper,.strip,.doc main,footer{background:var(--paper);padding-inline:var(--pad);max-width:31rem;margin-inline:auto}
 .paper,.strip,.doc main{display:flow-root;padding-bottom:1px}
@@ -28,7 +42,7 @@ ul,ol{padding-left:2ch;margin:.8em 0}ul{list-style:"* "}li{margin:.35em 0}
 .brand{display:inline-block;font-size:26px;line-height:44px;font-weight:700;text-transform:uppercase;text-decoration:none;transform:scaleY(1.7);margin-block:8px 10px}
 /* the logo is drawn by the stylesheet: decoration beside the name, nothing for a reader of the text */
 .brand::before{content:"";display:inline-block;width:40px;height:40px;margin-right:.6ch;vertical-align:middle;background:url(/assets/logo.svg) center/contain no-repeat;transform:scaleY(calc(1/1.7));margin-block:-10px}
-:root[data-theme=dark] .brand::before{filter:invert(1)}
+:root:is([data-theme=dark],:has(.photo.dark)) .brand::before{filter:invert(1)}
 nav{display:flex;flex-wrap:wrap;justify-content:center;gap:0 1.5ch;font-size:clamp(13px,3.7vw,15px)}
 nav a{display:inline-flex;align-items:center;min-height:44px}
 nav a[aria-current]{font-weight:700;text-decoration:none}
@@ -110,11 +124,11 @@ tbody.now[data-n]::before{content:"On today: " attr(data-n);background:var(--fg)
 .stack td[data-l="Last checked"]::before{content:"Checked "}
 
 /* the Food and Drinks switches: which radio is on hides the other kind's rows, and what then has none left */
-.fd{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}.fd input{position:absolute;opacity:0;width:1px;height:1px}
-.fd label{display:none;align-items:center;gap:1ch;min-height:44px;padding:0 1.5ch;border:1px solid var(--fg);cursor:pointer}
-.fd :is(#fd-b:checked~.on,#fd-f:checked~:is(.lf.on,.ld:not(.on)),#fd-d:checked~:is(.ld.on,.lf:not(.on))){display:inline-flex}
-.fd .on{background:var(--fg);color:var(--paper)}.lf::after{content:"Food"}.ld::after{content:"Drinks"}
-.fd label::before{content:"[ ]"}.fd .on::before{content:"[x]"}.fd:has(:focus-visible) label{outline:3px solid var(--fg);outline-offset:2px}
+.fd{display:grid;grid-template-columns:repeat(3,1fr);margin:12px 0}.fd input{position:absolute;opacity:0;width:1px;height:1px}
+.fd label{display:flex;align-items:center;justify-content:center;min-height:44px;border-bottom:1px dashed var(--line);color:var(--muted);cursor:pointer}
+.fd label::after{content:"All"}.fd [for=fd-f]::after{content:"Food"}.fd [for=fd-d]::after{content:"Drinks"}.fd label:hover{color:var(--fg)}
+.fd :is(#fd-b:checked~[for=fd-b],#fd-f:checked~[for=fd-f],#fd-d:checked~[for=fd-d]){color:var(--fg);font-weight:700;border-bottom:3px solid var(--fg)}
+.fd:has(:focus-visible) label{outline:3px solid var(--fg);outline-offset:2px}.fd[data-n]::after{grid-column:1/-1;margin-top:10px;text-align:center}
 .fd[data-n]::after{content:attr(data-n)}.fd[data-n]:has(#fd-f:checked)::after{content:attr(data-f) " of " attr(data-n)}.fd[data-n]:has(#fd-d:checked)::after{content:attr(data-d) " of " attr(data-n)}
 body:has(#fd-f:checked) :is(.od,[data-f="0"]:not(.fd),tbody:has(.g):not(:has(.t:not(.od)))),
 body:has(#fd-d:checked) :is(.of,[data-d="0"]:not(.fd),tbody:has(.g):not(:has(.t:not(.of)))){display:none!important}
@@ -133,6 +147,9 @@ body:has(#fd-f:checked) tbody.now[data-n]::before{content:"On today: " attr(data
 
 /* ---- a wider screen lays strips side by side instead of stretching one ---- */
 @media(min-width:760px){
+body:has(.photo)::before{content:none}
+body:has(.photo) :is(.top,.paper,.strip,footer){background:var(--glass);-webkit-backdrop-filter:blur(24px) saturate(1.4);backdrop-filter:blur(24px) saturate(1.4)}
+body:has(.photo) .top{border-bottom:1px dashed var(--line)}
 body{display:grid;justify-content:center;column-gap:var(--gap);padding:var(--gap);grid-template-rows:repeat(5,auto) 1fr;align-items:start}
 .top,.paper,footer{grid-column:1;width:100%;max-width:none}
 .cols{grid-template-columns:repeat(2,minmax(0,var(--strip)))}.cols main{display:contents}
@@ -150,3 +167,4 @@ body{display:grid;justify-content:center;column-gap:var(--gap);padding:var(--gap
 }
 @media(max-width:300px){h1,h2,h3{overflow-wrap:anywhere;hyphens:auto}.slip p{flex-wrap:wrap}table.sums :is(th,td){overflow-wrap:anywhere}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media print{.photo img{display:none}}

@@ -321,7 +321,7 @@ def page_city(c: dict, others: list[dict], topics: str = "") -> tuple:
         if c["areas"] else "")
     what, ref = G.kinds_text(ds), city_ref(c["path"])
     mapped = c["path"] in MAPS
-    body = f"""<div class=paper>{cr}
+    body = f"""{G.photo(c["path"])}<div class=paper>{cr}
 <h1>{e(full)} food deals today</h1>
 <p class=lead>{e(G.today_text(on, today, c['name']))} They come from {len(ds)} deals at
 {c['venues']} restaurants and bars, each read on the place's own website in the last {FRESH_DAYS} days.{chain_line}</p>
