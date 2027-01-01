@@ -1014,7 +1014,7 @@ def _onboard_close(con, area, tiles, started, t0, st, st0, mp, vs, before, rows,
     from .. import livefetch as lf
     from . import refresh, tiers
     tot = st.get("totals") or {}
-    lk = refresh.link(con)
+    lk = {} if shared else refresh.link(con)       # areas read at once: once, after the last (run_parallel)
     deals1 = _active_deals(con, ids)
     new = sorted(deals1 - deals0)
     # every new row carries a tier (ingest tiers it on the page it read; a row it could not tier gets one now, from
@@ -1150,7 +1150,7 @@ def write_report(o: dict, report_dir: str | None = None) -> str:
         f"- Offer sites in the boundary (pages the morning refresh reads): {o['offer_sites']}",
         f"- Deals: {o['deals_new']} new, by tier {o['deals_new_by_tier']} ({o['tiered_late']} tiered after ingest); "
         f"all active deals in the boundary by tier {o['deals_area_by_tier']}",
-        f"- Refresh links: {o['link']}",
+        *([f"- Refresh links: {o['link']}"] if o["link"]["deals"] is not None else []),
         "- Refusals by status and host: " + ("; ".join(
             f"{s}: " + ", ".join(f"{h} {n}" for h, n in sorted(hs.items(), key=lambda x: -x[1])[:15])
             + (f" (+{len(hs) - 15} more hosts)" if len(hs) > 15 else "") for s, hs in sorted(ref.items())) or "none"),
@@ -1337,7 +1337,7 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, stop_
     if feed is not None and total != float("inf"):
         raise ValueError("run_parallel: a feed of areas takes no usd ceiling")
 
-    from . import national               # (it imports this module)
+    from . import national, refresh      # (national imports this module)
 
     def admit(spec: str):
         """(spec, area) to run, or None (recorded in out when it is not simply a repeat)."""
@@ -1445,6 +1445,8 @@ def run_parallel(specs: list[str], parallel: int = 2, log=_log, feed=None, stop_
                 over.set()
                 lf.NET_PACE_S, store.ISOLATION = pace0, iso0
             _settle_shared(con, todo, out)
+            refresh.link(con)        # (2026-12-31) it goes over every stored deal: after each area it was half the run's work
+            con.commit()
     except Busy as ex:
         out["error"] = f"busy: {ex}"
         return out

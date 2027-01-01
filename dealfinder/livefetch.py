@@ -35,6 +35,7 @@ import time
 import urllib.robotparser
 import zlib
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from urllib.parse import urljoin, urlparse
 
 from dealfinder import crawl_rules, webbotauth
@@ -88,9 +89,11 @@ NET_PACE_S = 0.5
 # (2026-12-26, docs/DECISIONS.md "The national job beside the morning") requests one shared network (/24) gets in a crawl day
 # (from 03:00 local, when the morning job starts), every job and every kind of request together (robots.txt, redirects): the
 # 1,500 pages a day the refresh was held to, at 2.24 requests a page (its seven runs of 12-19 to 12-25: 681,047 requests,
-# 303,841 pages). The two Squarespace networks: what each answered in the 12-26 ramp with no 429, 5xx or refusal (7,319 and 6,879 requests)
+# 303,841 pages). (2026-12-31, docs/DECISIONS.md "A host's daily limit grows while it answers cleanly") That is where a network
+# starts: it gets NET_DAY_GROW times its best clean day of the last NET_DAY_BACK. A 429, or 5xx and refusals past
+# NET_DAY_BAD of its requests, stops it at that best day, for as long as the complaint is in that window.
 NET_DAY_CAP = round(1500 * 2.24)
-NET_DAY_CAPS: dict[str, int] = {"198.185.159.0/24": 7300, "198.49.23.0/24": 6800}
+NET_DAY_GROW, NET_DAY_BACK, NET_DAY_BAD = 3, 14, 0.05
 NET_DAY_H = 3
 # ... and, while it is set, sites of one shared network being read at once (the sweep's site_slot): a site waits for
 # its network's room BEFORE its own time budget starts, so the spacing above queues at most this many sites' requests
@@ -993,6 +996,12 @@ def _day_sql(sql: str, *args):
                               "e429 INT DEFAULT 0, e5xx INT DEFAULT 0, PRIMARY KEY (day, net)) WITHOUT ROWID;"
                               "CREATE TABLE IF NOT EXISTS net_wait (day TEXT, net TEXT, site TEXT, "
                               "PRIMARY KEY (day, net, site)) WITHOUT ROWID;")
+            if "refused" not in [c[1] for c in con.execute("PRAGMA table_info(net_day)")]:
+                try:
+                    con.execute("ALTER TABLE net_day ADD COLUMN refused INT DEFAULT 0")
+                except sqlite3.OperationalError as e:                  # another process added it first
+                    if "duplicate column" not in str(e):
+                        raise
             _DAYS.update(path=path, con=con)
         return _DAYS["con"].execute(sql, args).fetchone()
 
@@ -1012,8 +1021,13 @@ def net_left(net: str | None) -> float:
     if not net or not rest_file():
         return math.inf
     try:
-        n = _day_sql("SELECT requests FROM net_day WHERE day=? AND net=?", crawl_day(), net)
-        return max(0, NET_DAY_CAPS.get(net, NET_DAY_CAP) - (n[0] if n else 0))
+        today = crawl_day()
+        days = [str(date.fromisoformat(today) - timedelta(days=n)) for n in range(NET_DAY_BACK + 1)]
+        sent, best, bad = _day_sql(
+            "SELECT SUM(requests * (day = ?)), MAX(requests * (day < ? AND NOT bad)), MAX(bad) FROM (SELECT day, requests, "
+            "e429 > 0 OR e5xx + refused > MAX(30, ? * requests) AS bad FROM net_day "
+            f"WHERE net = ? AND day IN ({','.join('?' * len(days))}))", today, today, NET_DAY_BAD, net, *days)
+        return max(0, max(NET_DAY_CAP, (best or 0) * (1 if bad else NET_DAY_GROW)) - (sent or 0))
     except Exception:  # noqa: BLE001 - sqlite3.Error, OSError
         PACE_LOST = True
         return 0
@@ -1033,11 +1047,11 @@ def net_waits(url: str, net: str | None = None) -> bool:
 
 
 def note_status(url: str, status: int) -> None:
-    """A 429 or 5xx answer, on its network's daily count (what a cap is set by)."""
+    """A 429, 5xx or refusal, on its network's daily count (what its limit of the day is set by)."""
     net = (_NET_OF.get(host_of(url)) or (0, None))[1]
-    if net and (status == 429 or status >= 500):
+    if net and (status in (401, 403, 406, 429, 451) or status >= 500):
         try:
-            _day_add(net, "e429" if status == 429 else "e5xx")
+            _day_add(net, "e429" if status == 429 else "e5xx" if status >= 500 else "refused")
         except Exception:  # noqa: BLE001 - a note only
             pass
 

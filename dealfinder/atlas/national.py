@@ -65,6 +65,7 @@ MAINT_HOURS = float(os.environ.get("ATLAS_NATIONAL_MAINT_HOURS") or 3)   # maint
 MAINT_SHARES = {"rescreen": 0.45, "find_sites": 0.2}
 DONE_SHARE = 0.95               # an area with this share of its sites screened counts as onboarded
 RETRY_D = 7                     # ... and the loop takes it again (its leftover sites) after this many days
+LEFTOVER_EVERY = 4               # one area in so many is one opened before, while there are areas never opened
 # (2026-12-16) an area whose last run read its whole pool uncut and found next to nothing left to read (at most this
 # many sites, or SETTLED_SHARE of its sites) is "settled": its leftovers are refused, dead or resting sites, and it
 # also waits RETRY_D days. On 12-16, 76 areas under 95% had ended their last run uncut; each run took them again
@@ -815,11 +816,17 @@ def to_read(con, q: dict, tried: set[str], min_venues: int) -> list[dict]:
     """The areas to take now, in queue order, but one already `onboarded` (only leftovers and re-reads, due again after
     RETRY_D) after every area that is not: each week the largest cities' leftovers went before all new ground. An area
     `reopened` for due sites keeps its place, and so does one in a priority city's metro (`lead`): only an area's own
-    run maps and first reads its new venues. (2026-12-25) Ahead of all: the areas with a turn (`weakest_first`)."""
+    run maps and first reads its new venues. (2026-12-25) Ahead of all: the areas with a turn (`weakest_first`).
+    (2026-12-31) An area never opened comes before all of these but every LEFTOVER_EVERY-th: the leftovers (sites that
+    wait for a full network, a few an area) come due again each day and took nearly the whole run."""
     done, again = done_areas(con), onboarded(con) - reopened(con)
     left = [c for c in q["queue"] if c["key"] not in done and c["key"] not in tried and c["venues_est"] >= min_venues]
     turn = q.get("turn") or {}
-    return sorted(left, key=lambda c: (turn.get(c["key"], math.inf), c["key"] in again and not c.get("lead")))
+    left.sort(key=lambda c: (turn.get(c["key"], math.inf), c["key"] in again and not c.get("lead")))
+    opened = {k for k, in con.execute("SELECT area_key FROM onboarded_area")}
+    new = [c for c in left if c["key"] not in opened]
+    old = [c for c in left if c["key"] in opened]
+    return old + new if len(tried) % LEFTOVER_EVERY == 0 else new + old
 
 
 def open_files() -> str:

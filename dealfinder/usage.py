@@ -396,7 +396,7 @@ def meter(now: datetime | None = None, do_probe: bool = True, rows: list[dict] |
     burn, burn_src = None, None
     reads = [r for r in win if r.get("util_pct") is not None]
     recent = [r for r in reads if (now - r["_t"]).total_seconds() <= 24 * 3600]
-    before = ([r for r in reads if r not in recent][-1:] or recent[:1] or [None])[0]      # the reading a day ago
+    before = ([r for r in reads if (now - r["_t"]).total_seconds() > 24 * 3600][-1:] or recent[:1] or [None])[0]      # the reading a day ago
     if len(recent) >= 2 and (recent[-1]["_t"] - recent[0]["_t"]).total_seconds() >= 3600:
         burn = (float(recent[-1]["util_pct"]) - float(recent[0]["util_pct"])) / \
             ((recent[-1]["_t"] - recent[0]["_t"]).total_seconds() / 3600)

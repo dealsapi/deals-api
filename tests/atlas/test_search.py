@@ -2729,6 +2729,13 @@ def test_a_reported_chain_promo_never_leads_the_sentence():
     say = S._say_find([far, qp], [], {}, {"status": "fresh"}, "Union Square", I.parse("cheap burgers", NOW), 1600, False,
                       "America/New_York", near_m=1200)
     assert say.startswith("No local burger deals known within 1.2 km; farther: "), say
+    # (2026-12-31) so was it above a chain's own offer nearby, and above a restaurant's: any near row on the page counts
+    said = lambda *rows: S._say_find(list(rows), [], {}, {"status": "fresh"}, "Union Square", I.parse("cheap burgers", NOW),  # noqa: E731
+                                     1600, False, "America/New_York", near_m=1200)
+    own = dict(qp, third_party=None, trust="confirmed", group="match_later")
+    assert said(far, own).startswith("No local burger deals known within 1.2 km; farther: "), said(far, own)
+    assert said(far, dict(local, group="everyday")).startswith("Few burger deals known within 1.2 km; farther: ")
+    assert said(far).startswith("No burger deals known within 1.2 km; farther: "), said(far)
 
 
 def test_round12_a_city_in_the_words_is_searched_there():

@@ -255,7 +255,7 @@ def test_loop_yields_quiet_window_morning_wait_hold_and_default_hours():
         # one batch = --parallel areas, its stop time the run's end; a wall-cut area resumes
         r = N.run(parallel=2, log=lambda *_: None, report=False, now=noon)
         assert r["hours"] == N.DEFAULT_HOURS and r["stopped"] == "queue done", r
-        assert [c[0] for c in calls] == [["census:0700000", "census:0700010"], ["census:0700000", "census:0700020"]], calls
+        assert [c[0] for c in calls] == [["census:0700000", "census:0700010"], ["census:0700020", "census:0700000"]], calls
         assert calls[0][1] in ("17:59", "18:00"), calls               # noon + 6 h
         # the stop time stays before the quiet window
         calls.clear()
@@ -380,10 +380,11 @@ def test_the_feed_gives_the_next_areas_under_the_same_stops():
         assert calls == [K] and r["stopped"] == "queue done" and r["sites_read"] == 6, (calls, r)
         r = go("all", max_areas=3)
         assert calls == [K[:3]] and r["stopped"] == "max_areas", (calls, r)
-        r = go("mapped", max_areas=3)
-        assert calls[0] == K[:2] and calls[1][0] == K[0], calls
-        r = go("locked", max_areas=2)      # the store's lock cut an area off: taken once more this run, not for ever
-        assert calls == [K[:2], K[:1]] and r["stopped"] == "max_areas", (calls, r)
+        r = go("mapped")
+        assert calls[0] == K[:2] and sum(calls[1:], []).count(K[0]) == 1, calls
+        r = go("locked")                   # the store's lock cut an area off: taken once more this run, not for ever
+        took = sum(calls, [])
+        assert took.count(K[0]) == 2 and max(map(took.count, K)) == 2 and r["stopped"] == "queue done", (calls, r)
         clock[0] = datetime(2026, 12, 15, 2, 20)
         r = go("quiet")
         assert calls == [K[:2]] and r["stopped"].startswith("quiet window"), (calls, r)
@@ -616,9 +617,11 @@ def test_an_unread_area_comes_before_one_already_read():
     con.commit()
     q = {"queue": [{"key": f"census:{k}", "venues_est": 9} for k in ("r1", "r2", "r3", "new", "small")]}
     q["queue"][-1]["venues_est"] = 1
-    # r1 is read but for its leftovers: last. r2 was cut short and r3 was reopened: both keep their place
-    assert [c["key"][7:] for c in N.to_read(con, q, set(), 0)] == ["r2", "r3", "new", "small", "r1"]
-    assert [c["key"][7:] for c in N.to_read(con, q, {"census:r2"}, 5)] == ["r3", "new", "r1"]
+    # never opened first; of the opened, r1 is read but for its leftovers: after r2 (cut short) and r3 (reopened)
+    assert [c["key"][7:] for c in N.to_read(con, q, {"census:r2"}, 5)] == ["new", "r3", "r1"]
+    # every LEFTOVER_EVERY-th area is an opened one, so their sites are read too
+    first = [N.to_read(con, q, {f"t{i}" for i in range(n)}, 0)[0]["key"][7:] for n in range(2 * N.LEFTOVER_EVERY)]
+    assert first == (["r2"] + ["new"] * (N.LEFTOVER_EVERY - 1)) * 2, first
     # in a priority city's metro it keeps its place: only its own run maps and first reads its new venues
     q["queue"][0]["lead"] = True
     assert [c["key"][7:] for c in N.to_read(con, q, set(), 0)] == ["r1", "r2", "r3", "new", "small"]
@@ -648,7 +651,7 @@ def test_reopened_areas_are_read_weakest_metro_first():
     finally:
         path.unlink(missing_ok=True)
     got = lambda: [c["key"][7:] for c in N.to_read(con, q, set(), 0)]
-    assert got() == ["c1", "a0", "d2", "new3", "out", "b0"], got()
+    assert got() == ["c1", "a0", "d2", "out", "b0", "new3"], got()
     # cut short by the end of a hold: no longer reopened, but it keeps its turn for the rest of the run
     con.execute("UPDATE onboarded_area SET last_run_at=?, screened=5 WHERE area_key='census:c1'", (store.now_iso(),))
     con.commit()

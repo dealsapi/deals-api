@@ -281,7 +281,7 @@ If this is useful to you, a star helps other people find it.
 
 ## License
 
-Code: GNU Affero General Public License v3.0 (`AGPL-3.0-only`), copyright (c) 2026 Creosote LLC. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Code: GNU Affero General Public License v3.0 (`AGPL-3.0-only`), copyright (c) 2027 Creosote LLC. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 If you run a modified version as a network service, the AGPL requires you to offer its source to its users.
 
 The code license does not cover data or deal content. Deal content is not in the repository, apart from the dated example

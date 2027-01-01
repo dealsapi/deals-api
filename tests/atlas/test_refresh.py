@@ -655,6 +655,71 @@ def test_304_carries_a_deal_found_on_that_page_version_and_saves_validators():
     assert all(x[2] == lf.UA for x in site.log)
 
 
+def test_a_row_served_on_a_verdict_is_redated_only_by_an_unchanged_read_of_the_page_it_was_made_on():
+    """(2026-12-31) A row held as still on the page and served by the machine readers' verdict takes the date of an
+    unchanged read (200 or 304) and its page is read daily; its hold stays. With no verdict, or one from before the page
+    changed or on another page, nothing moves; nor on a changed page. What is served is the same before and after."""
+    from dealfinder.atlas import page_set, tiers
+    url, old, t0, t1, t2 = ("https://bar.test/hh", "2026-11-01", "2026-11-02T00:00:00+00:00",
+                            "2026-11-03T00:00:00+00:00", "2026-11-04T00:00:00+00:00")
+    os.environ["ATLAS_PAGE_SET"] = "1"
+    try:
+        for name, etag, verdict, changed_page, dated in (
+                ("unchanged", False, (url, t2), False, True), ("304", True, (url, t2), False, True),
+                ("no verdict", False, None, False, False), ("older version", False, (url, t0), False, False),
+                ("another page", False, ("https://bar.test/menu", t2), False, False),
+                ("changed page", False, (url, t2), True, False)):
+            con = fresh_db()
+            add_deal(con)
+            site = Site({"/hh": page()}, etag=etag)
+            run(site, extract=False)
+            con.execute("UPDATE deal_refresh SET verdict='absent', how=?, first_miss_at=?", (page_set.STILL_ON_PAGE_HOW, t0))
+            con.execute("UPDATE page_watch SET changed_at=?, interval_h=100", (t1,))
+            con.execute("UPDATE deals SET last_checked=?, last_confirmed=?", (old, old))
+            if verdict:
+                con.execute("INSERT INTO adjudication (deal_id, verdict, url, at) VALUES ('d1', 'serve', ?, ?)", verdict)
+            con.commit()
+            before = tiers.load(con, ["d1"])["d1"]["tier"]
+            if changed_page:
+                site.pages["/hh"] = page(extra="<p>New: $9 burgers every Monday</p>")
+            out = run(site, extract=False)
+            d, r = deal_row(con)
+            assert (d["last_checked"] > old, d["last_confirmed"] > old) == (dated, dated), (name, d, out["outcomes"])
+            assert out["not_modified"] == (name == "304"), (name, out)
+            assert r["verdict"] == "absent" and r["how"] == page_set.STILL_ON_PAGE_HOW, (name, r)
+            assert tiers.load(con, ["d1"])["d1"]["tier"] == before, name
+            if not changed_page:
+                assert (watch._row(con, url)["interval_h"] <= refresh.DAILY_H) == dated, name
+    finally:
+        os.environ["ATLAS_PAGE_SET"] = "0"
+
+
+def test_a_page_our_own_queue_held_back_is_tried_once_more_and_never_judged():
+    """(2026-12-31) own_wait: nothing was sent, so it is no answer of the site's. Read at the end of the run if it can be,
+    else left due as it was, counted as capped."""
+    real = watch.fetch
+    for waits in (1, 2):
+        con = fresh_db()
+        add_deal(con)
+        site = Site({"/hh": page()})
+        run(site)
+        before, asked = watch._row(con, "https://bar.test/hh"), []
+
+        def fetch(items, **kw):
+            asked.append(1)
+            if len(asked) <= waits:
+                return {i["url"]: {"status": 0, "error": "its shared host is busy", "own_wait": True} for i in items}
+            return real(items, **kw)
+        watch.fetch = fetch
+        try:
+            out = run(site)
+        finally:
+            watch.fetch = real
+        assert len(asked) == 2 and "failed" not in out["outcomes"], out
+        assert (out["pages"], out["capped"], out["left_due"]) == ((1, 0, 0) if waits == 1 else (0, 1, 1)), out
+        assert (watch._row(con, "https://bar.test/hh") == before) == (waits == 2), waits
+
+
 def test_page_store_keeps_each_page_read_redates_on_304_and_stores_nothing_when_off():
     """(2026-12-07, atlas/page_store.py) with ATLAS_PAGE_STORE=1 the refresh keeps the visible text of each page it
     reads (page_read; the snapshot has no url, so page_set.stored_text is unchanged); a 304 re-dates it; off: nothing."""

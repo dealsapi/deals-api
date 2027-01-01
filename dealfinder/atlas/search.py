@@ -4088,11 +4088,15 @@ def _say_find(deals: list[dict], also: list[dict], raws: dict, cov: dict, area: 
         # never the lead of the sentence
         lead = f"A {w} chain offer nearby: " if plain else \
             f"No confirmed {w} deals known within {km}; an unconfirmed chain offer: "
-    elif lead.startswith(f"No {w} deal") and any(d.get("third_party") and d.get("chain") and d.get("group") in
-                                                 ("match_now", "match_later", "everyday") for d in deals):
-        # (review of #27) a reported chain promo on then sits last on the page: "No burger deals known within 1.6 km;
-        # farther: ..." above McDonald's reported $8 Quarter Pounder meal 900 m away said something false
-        lead = f"No {'local' if plain else 'confirmed'} {w} deal" + lead[len(f"No {w} deal"):]
+    elif lead.startswith(f"No {w} deal") and (near := [d for d in deals if not miss(d) and d.get("group") != g0
+                                                       and d.get("group") in ("match_now", "match_later", "everyday")]):
+        # (review of #27; 2026-12-31: any near row, 8 of 24 live answers) nearby chain rows sit low on the page: "No taco
+        # deals known within 1.6 km; farther: ..." above Del Taco's Thursday deal 45 m away said something false
+        if all(d.get("chain") for d in near):
+            word = "local" if plain or not any(d.get("third_party") for d in near) else "confirmed"
+            lead = f"No {word} {w} deal" + lead[len(f"No {w} deal"):]
+        elif g0 == "farther":
+            lead = "Few" + lead[2:]
     if intent.get("for_two") and "; " in lead and any(_rank.FIND_GROUPS.index(d["group"]) < _rank.FIND_GROUPS.index(g0) for d in deals):
         lead = _cap(lead.rsplit("; ", 1)[1])         # (a row moved down may be on now: never "no dinner deal is on")
     first_group = [d for d in deals if d.get("group") == g0]

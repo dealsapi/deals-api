@@ -857,6 +857,18 @@ def _linked(con) -> dict[str, list[dict]]:
     return out
 
 
+def served_on_verdict(con) -> set[str]:
+    """(2026-12-31) Deals held as still on the page that are served all the same, on the machine readers' `serve` verdict
+    (atlas/adjudicate.py), when that verdict was made on the page version we have now: an unchanged read confirms
+    them. A verdict on another page, or from before the page last changed, does not count. Reads only."""
+    from . import tiers
+    ids = [r[0] for r in con.execute(
+        "SELECT r.deal_id FROM deal_refresh r JOIN page_watch p ON p.url=r.url AND p.page_hash=r.page_hash "
+        "JOIN adjudication a ON a.deal_id=r.deal_id AND a.url=r.url AND a.verdict='serve' "
+        "AND a.at >= COALESCE(p.changed_at, '') WHERE r.verdict='absent' AND r.how=?", (page_set.STILL_ON_PAGE_HOW,))]
+    return {d for d, t in tiers.load(con, ids).items() if t["tier"] != "unserved"}
+
+
 def held_reread_cut(now: datetime) -> str:
     """A held site last read by the LLM before this is due its fortnightly re-read (half a weekly check of slack, so
     the second weekly check after a re-read is the one that re-reads)."""
@@ -1159,6 +1171,9 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages,
     res: dict = {"started": started, "link": link(con)}
     tg = targets(con, due_only)
     linked = _linked(con)
+    on_verdict = served_on_verdict(con)
+    for d in (d for ds in linked.values() for d in ds):
+        d["_on_verdict"] = d["deal_id"] in on_verdict
     prevs = {t["url"]: watch._row(con, t["url"]) or {} for t in tg}
     skip = watch.rest_skip(con)
     res.update(pages_targeted=len(tg), pages=0, left_due=0, capped=0, outcomes={}, status={}, conditional=0,
@@ -1185,6 +1200,7 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages,
         import sqlite3
         pc = sqlite3.connect(save_pages)
         pc.execute("CREATE TABLE IF NOT EXISTS page (url TEXT PRIMARY KEY, text TEXT, blocks TEXT, at TEXT)")
+    waited: list[dict] = []          # pages our own queue held back (nothing sent): tried once more at the end
     queue: list[tuple] = []          # (target, text for extraction, second-miss deals waiting on it or None, raw page)
     now_dt = datetime.now(timezone.utc)
 
@@ -1192,7 +1208,7 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages,
         p = prevs[t["url"]]
         full = int(p.get("checks") or 0) % watch.FULL_EVERY == watch.FULL_EVERY - 1
         # a deal not found on this very page version needs the body: no conditional request
-        if any(not (d["r_verdict"] == "present" and d["r_hash"] and d["r_hash"] == p.get("page_hash"))
+        if any(not (d["_on_verdict"] or d["r_verdict"] == "present" and d["r_hash"] and d["r_hash"] == p.get("page_hash"))
                for d in linked.get(t["url"], [])):
             full = True
         if p.get("needs_extract") or (not p.get("blocks") and not t["held"]) or t.get("reread") or t.get("forced"):
@@ -1221,7 +1237,10 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages,
     def write(chunk, got):
         for t in chunk:
             g = got.get(t["url"]) or {"status": 0, "error": "not fetched", "skipped": True}
-            if g.get("capped"):
+            if g.get("own_wait") and not t.get("waited"):
+                waited.append({**t, "waited": True})
+                continue
+            if g.get("capped") or g.get("own_wait"):
                 res["capped"] += 1
                 res["left_due"] += 1
                 continue                         # never sent: stays due, its state untouched
@@ -1255,6 +1274,11 @@ def _run(con, due_only, extract, usd, max_run_s, report, save_pages,
         res["pages_targeted"] += len(chunk)
         res["subpages"]["read"] += len(chunk)
         read(chunk)
+    for i in range(0, len(waited), SLICE):
+        if time.monotonic() - t_start > max_run_s:
+            res["left_due"] += len(waited) - i
+            break
+        read(waited[i:i + SLICE])
     res["fetch_wall_s"] = round(time.monotonic() - t_start, 1)
     if PAGE_RAW != "0":
         # (2026-11-27, "Pacing limits removed") every page queued for a model reading this run, and every rolling list
@@ -1777,11 +1801,13 @@ def _page(con, t, g, prev, deals, res, queue, rep, pc, tiers) -> None:
                     ((datetime.now(timezone.utc) + timedelta(hours=HELD_HOLD_H)).isoformat(timespec="seconds"),
                      int(reread_empty), now, prev.get("checked_at") or now,
                      int(unread), prev.get("checked_at"), prev.get("checked_at"), int(unread), u))
-    elif [d for d in deals if not (d.get("r_how") == page_set.STILL_ON_PAGE_HOW and d.get("r_verdict") == "absent")] \
+    elif [d for d in deals if d.get("_on_verdict") or
+          not (d.get("r_how") == page_set.STILL_ON_PAGE_HOW and d.get("r_verdict") == "absent")] \
             and outcome not in ("refused", "skipped"):
         # a page that supports a stored deal is read every morning, whatever its change rate. (review of #88) A row
-        # held as still on the page (absent twice, its quote still there) does not count: its page keeps the interval
-        # its change rate gives, and a read that finds the quote gone retires the row then
+        # held as still on the page (absent twice, its quote still there) does not count unless it is served
+        # (served_on_verdict): its page keeps the interval its change rate gives, and a read that finds the quote gone
+        # retires the row then
         due = (datetime.now(timezone.utc) + timedelta(hours=DAILY_H)).isoformat(timespec="seconds")
         con.execute("UPDATE page_watch SET next_due=MIN(COALESCE(next_due, ?), ?), interval_h=MIN(COALESCE(interval_h, ?), ?) "
                     "WHERE url=?", (due, due, DAILY_H, DAILY_H, u))
@@ -1799,6 +1825,8 @@ def _page(con, t, g, prev, deals, res, queue, rep, pc, tiers) -> None:
         for d in deals:
             if outcome == "unchanged_304" and d["r_verdict"] == "present" and d["r_hash"] == prev.get("page_hash"):
                 _present(con, d, u, "carried", page_hash, now, None, res, tiers)
+            elif outcome == "unchanged_304" and d.get("_on_verdict"):
+                _redate(con, d, u, now, res)
             elif thin and d.get("r_verdict") in (None, "present") and \
                     judge_deal(d, d.get("r_quote"), raw, ttext, ttight, tnorm, tvb, tfmap.get(d["deal_id"]))[0]:
                 # (2026-12-10, THIN_MATCH) a script shell to the change checker can still carry the deal's own words
@@ -1859,6 +1887,9 @@ def _page(con, t, g, prev, deals, res, queue, rep, pc, tiers) -> None:
             # read (never confirmed by the quote matcher meanwhile: the two would undo each other), which is due once
             # MISS_GAP_H has passed since that absence. (review of #81) A row held because the venue's other page
             # states its terms (pageset:held_sibling) waits for the page's next change: no read of its own each morning
+            if outcome == "unchanged_hash" and d.get("_on_verdict") and not past_dated(d.get("r_quote"), text):
+                _redate(con, d, u, now, res)
+                continue
             res["deals"]["pageset_held"] = res["deals"].get("pageset_held", 0) + 1
             if d.get("r_how") == page_set.ABSENT_HOW and page_set._gap_ok(
                     {"r_misses": d.get("r_misses"), "r_last_miss": d.get("r_last_miss"),
@@ -2150,6 +2181,16 @@ def _present(con, d, u, how, page_hash, now, text, res, tiers) -> None:
         # (rule v7) a tier of RULE_V_ACCEPT or later is still valid under the current rule (tiers.RULE_V_ACCEPT)
         con.execute("UPDATE deal_tier SET page_checked=? WHERE deal_id=? AND src='page' AND rule_v>=?",
                     (now, did, tiers.RULE_V_ACCEPT))
+
+
+def _redate(con, d, u, now, res) -> None:
+    """An unchanged read of a row served_on_verdict: its dates move as a carried row's do, its hold stays as it is."""
+    c = res["deals"]["confirmed"]
+    c["on_verdict"] = c.get("on_verdict", 0) + 1
+    writer.seen_present(con, d["deal_id"], u, now)
+    # (never a row its tier alone keeps out: a verdict older than page_checked no longer lifts it, adjudicate.tier_lifts)
+    con.execute("UPDATE deal_tier SET page_checked=? WHERE deal_id=? AND src='page' AND tier!='unserved'",
+                (now, d["deal_id"]))
 
 
 # ---- the gate's verdict (2026-11-23 "Retirement fails safe"). The first live morning retired 143 deals; blind readers

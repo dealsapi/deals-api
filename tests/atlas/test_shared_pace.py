@@ -217,6 +217,31 @@ def test_two_processes_share_one_networks_requests_of_the_day():
     assert out[0] == "4", out
 
 
+def test_a_networks_day_grows_from_its_best_clean_day_and_stops_at_a_complaint():
+    from datetime import date, timedelta
+    from dealfinder import livefetch as lf
+    net, cap, grow, real = "192.0.2.0/24", lf.NET_DAY_CAP, lf.NET_DAY_GROW, os.environ.get("ATLAS_REST_FILE")
+    day = lambda n: str(date.fromisoformat(lf.crawl_day()) - timedelta(days=n))  # noqa: E731
+    try:
+        for rows, want in (
+                ([], cap),
+                ([(1, cap, 0, 0, 0)], grow * cap),                                  # a clean day: grown from that
+                ([(1, cap, 0, 0, 0), (0, cap, 0, 0, 0)], (grow - 1) * cap),         # ... less what went out today
+                ([(1, 100, 0, 0, 0)], cap),                                         # never under the start
+                ([(1, 2 * cap, 0, 0, 0), (0, 3 * cap, 1, 0, 0)], 0),                # a 429 today: nothing more
+                ([(3, cap, 0, 0, 0), (2, 2 * cap, 1, 0, 0)], cap),                  # a 429 this fortnight: no growth
+                ([(3, 2 * cap, 0, 0, 0), (1, 2 * cap, 0, 0, cap)], 2 * cap),        # refusals past the share: the same
+                ([(1, cap, 0, 9, 9)], grow * cap),                                    # a few broken sites are no complaint
+                ([(lf.NET_DAY_BACK + 1, 9 * cap, 1, 0, 0)], cap)):                  # forgotten after the window
+            os.environ["ATLAS_REST_FILE"] = str(Path(tempfile.mkdtemp(prefix="atlas-pace-")) / "rests.json")
+            assert lf.net_left(net) == cap
+            for ago, *n in rows:
+                lf._day_sql("INSERT INTO net_day (day, net, requests, e429, e5xx, refused) VALUES (?,?,?,?,?,?)", day(ago), net, *n)
+            assert lf.net_left(net) == want, (rows, lf.net_left(net), want)
+    finally:
+        os.environ.pop("ATLAS_REST_FILE") if real is None else os.environ.update(ATLAS_REST_FILE=real)
+
+
 def test_two_processes_share_the_four_places_of_a_network_and_a_killed_one_gives_its_back():
     path = str(Path(tempfile.mkdtemp(prefix="atlas-pace-")) / "rests.json")
     a = holder(path, 3, 20)

@@ -186,8 +186,8 @@ def test_class_b_and_c_values_are_mains():
     assert watch.BACKFILL_MAX_LEVEL == 2 and watch.SCREENED_NONE_H == 30 * 24
     # per-run request counts per network and per site, revisit periods
     assert refresh.SUBPAGES_PER_SITE == 3 and refresh.DAILY_H == 20.0
-    # (2026-12-26) requests a shared network gets in a crawl day, every job together; more only after a ramp answered it
-    assert lf.NET_DAY_CAP == 3360 and lf.NET_DAY_CAPS == {"198.185.159.0/24": 7300, "198.49.23.0/24": 6800}
+    # (2026-12-26) requests a shared network gets in a crawl day, every job together; more only after a clean day
+    assert lf.NET_DAY_CAP == 3360 and (lf.NET_DAY_GROW, lf.NET_DAY_BACK, lf.NET_DAY_BAD) == (3, 14, 0.05)
     assert refresh.HELD_CHECK_H == 24 * 7 and refresh.HELD_HOLD_H == 24 * 30 and refresh.HELD_REREAD_H == 24 * 14.0
     assert refresh.REREAD_MAX_FAILS == 3 and refresh.DEAD_READS == 3 and refresh.DEAD_H == 72.0
     assert siblings.FETCH_PER_VENUE == 2 and siblings.PER_VENUE == 4 and siblings.HELD_FRESH_H == 24.0 * 7
